@@ -2,7 +2,125 @@
 
 # Project Context: AI Ops Assistant for Small Businesses (iMessage / SMS / WhatsApp)
 
-Status: planning only. No code exists yet. Everything below is the agreed design and the decisions made so far. Items marked OPEN are not decided; ask before building anything that depends on them.
+Status: **Milestone 1 (harness core) is built.** The message pipeline runs locally against a fake channel. It has no LLM and no real messaging provider. Section 0 describes what exists. Sections 1–17 are the agreed design. Items marked OPEN are not decided; ask before building anything that depends on them.
+
+---
+
+## 0. Current state (Milestone 1)
+
+### How to run
+
+Prerequisites: Node 26 (`.nvmrc`; `nvm use`), pnpm 10, and Docker (OrbStack on the dev Mac).
+
+```bash
+cp .env.example .env        # defaults work with docker compose
+pnpm install
+pnpm db:up                  # Postgres 16 + pgvector; creates roles and the along_test DB on first start
+pnpm db:migrate             # owner role: tables, RLS, grants
+pnpm db:seed                # demo tutoring center (wipes the dev DB)
+pnpm sim                    # REPL: "as maria: can't work friday", :help for commands
+pnpm sim < apps/sim/scripts/demo.txt   # scripted tour of every flow
+pnpm dev                    # Hono server on :3000, POST /webhooks/fake (HMAC-signed)
+pnpm test                   # unit + integration tests (needs the DB container running)
+pnpm lint && pnpm typecheck
+```
+
+`pnpm db:generate` regenerates SQL from `packages/db/src/schema.ts`. RLS, grants and functions are hand-written custom migrations (see `0001_rls.sql`). Every new tenant table needs its policy added there. A test fails if a table with a `tenant_id` column lacks forced RLS.
+
+### Layout
+
+| Path                | What                                                                                                                                                                                    |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/config`   | zod-validated env loader (incl. `MODEL_*` keys, unused yet)                                                                                                                             |
+| `packages/channels` | `ChannelAdapter` interface, normalized `InboundMessage`/`OutboundMessage` schemas, `AdapterRegistry`, `FakeAdapter`, `normalizePhone`                                                   |
+| `packages/core`     | Domain types, ports (`Database`, `TenantStore`, `Clock`, `Logger`, `IntentRouter`), pipeline, actions, state machine, permissions, guard, outbound dispatcher, copy. No DB or HTTP deps |
+| `packages/db`       | Drizzle schema, migrations, `createDatabase()` (app role, `withTenant`), `DrizzleTenantStore`, admin helpers, seed                                                                      |
+| `apps/server`       | Hono: `GET /health`, `POST /webhooks/:provider`; in-process queue; 5s dispatch ticker                                                                                                   |
+| `apps/sim`          | Terminal simulator against FakeAdapter and the real local Postgres                                                                                                                      |
+| `test/`             | Integration tests (real Postgres, app role, FakeAdapter, `ManualClock`). Harness in `test/harness.ts`                                                                                   |
+
+### Pipeline as built (`packages/core/src/pipeline`)
+
+1. **Gateway** (`receiveWebhook`): adapter lookup → zod-validate the raw webhook → `verifySignature` → `parseInbound` → zod-validate each message → `resolveChannelLine(provider, to)` → insert with `ON CONFLICT (provider, provider_message_id) DO NOTHING`. Duplicates are dropped silently. It returns jobs and does no processing.
+2. **Processor** (`processInbound`): one `withTenant` transaction. It claims the message (`processed_at IS NULL`), and every effect (state changes, audit rows, queued outbound) commits with the claim or not at all. Order of steps:
+   - identity (unknown sender → staff-only reply, at most once a day per number, plus an audit row)
+   - consent keywords
+   - opt-in gate
+   - fast path
+   - router
+   - intent handler
+3. **Consent:** STOP/START/HELP are matched only as the whole message, on every message. Pending users get only the opt-in prompt (at most once an hour). Replying YES or START opts them in.
+4. **Fast path:** yes/no variants, numbers, and text tapbacks, matched against open, unexpired prompts.
+   - The reply-to ID is used if it matches.
+   - Otherwise, if exactly one prompt fits, it is resolved.
+   - Otherwise a `disambiguation` prompt with a numbered list is created.
+   - Lapsed prompts are marked `expired` (with an audit row) before matching.
+5. **Router:** `IntentRouter` interface. `RuleBasedRouter` uses keywords plus chrono-node (tenant timezone). Its output is always validated with `routerResultSchema` because the M2 LLM router will produce it. Below `ROUTER_CONFIDENCE_THRESHOLD` (default 0.6), the message is escalated.
+6. **Intents:**
+   - `late`: a request created straight into `applied`, plus an urgent owner alert naming the shift.
+   - `call_out`: a `coverage` request in `pending_manager`, plus an owner approval prompt (urgent).
+   - `time_off`: a request in `pending_manager`, plus an owner approval prompt (normal urgency).
+   - `availability`, `question` and `unknown`: an `escalation` request, plus an owner alert.
+   - A shift is linked only when exactly one is on that date.
+7. **Prompt handlers:**
+   - `coverage_offer` yes: the system moves the request `pending_peer → pending_manager` (with `coverUserId`) and the owner gets an approval prompt.
+   - `manager_approval`: approved or rejected, plus an `approvals` row, and the requester (and coverer) are notified.
+8. **Outbound:** `enqueueOutbound` applies the guard and stores the message with an idempotency key (`<inbound msg id>:<purpose>:<recipient>:<n>`). `dispatchDue` runs after commit:
+   - It claims each due row (`queued|scheduled → sending`, committed) before calling `adapter.send`, then marks it `sent`, or retries with backoff up to 5 attempts, or marks it `failed`.
+   - It re-checks consent at send time.
+   - A row stuck in `sending` is never re-sent automatically (at-most-once).
+
+### Decisions made in Milestone 1
+
+- **Toolchain:**
+  - TypeScript **6.0**, not 7. typescript-eslint supports up to 6.0.
+  - postgres-js **3.4.9**, not 4.x, which Drizzle doesn't support yet.
+  - Packages export TS source directly (`tsx`/Vitest); there is no build step yet.
+- **Database roles:**
+  - `along_owner` owns the schema and runs migrations. Locally it is a superuser.
+  - `along_app` is the runtime role (no superuser, no BYPASSRLS, not an owner).
+  - RLS is `ENABLE` + `FORCE` on every tenant table, with the policy `tenant_id = app_current_tenant()`.
+  - With no tenant set, no rows are visible.
+  - `audit_log` is append-only for `along_app`, and `along_app` cannot insert or delete tenants.
+- **Two cross-tenant lookups only,** as `SECURITY DEFINER` functions that return ids only: `resolve_channel_line` and `tenants_with_due_outbound`. Caveat for Supabase: they must be owned by a role that bypasses RLS (`FORCE` applies to non-superuser owners).
+- **Seed and test setup** use the owner connection (`createAdminDb`). App code only gets `createDatabase()`, whose only path to tenant data is `withTenant`.
+- **Composite `(tenant_id, id)` foreign keys,** so a row can't reference another tenant's row even if the code has a bug.
+- **Request types** are `time_off | coverage | swap | late | escalation`. A call-out is a `coverage` request. Escalations are requests (agreed).
+- **State machine** (`state-machine.ts`):
+  - `draft → pending_peer | pending_manager | cancelled`
+  - `draft → applied` only for `late`
+  - `pending_peer → pending_manager | cancelled | expired`
+  - `pending_manager → approved | rejected | cancelled | expired`
+  - `approved → applied | cancelled`
+  - Requests are created in `draft` and moved through `transitionRequest`, so both steps are audited.
+  - Nothing reaches `applied` except `late` yet. Applying schedule changes comes with the workflows.
+- **Permissions:**
+  - Employees may only create, submit or cancel their own requests and answer their own prompts. Approve and reject are owner/manager only.
+  - A `system` actor is used for deterministic follow-ups, e.g. a coworker accepting an offer advances someone else's request. It is recorded in the audit log with a reason.
+- **What gets audited:** every domain state change (requests, approvals, prompts including expiry and cancellation, consent, unknown sender). Outbound delivery status is not audited; `outbound_messages` is its own log.
+- **Guard:**
+  - Consent beats everything. Opted-out users can receive only the STOP confirmation and HELP. Pending users can receive only opt-in, confirmations and HELP. Unknown numbers can receive only the staff-only reply.
+  - Quiet hours (default 21:00–08:00 tenant-local) defer only normal-urgency messages that aren't direct replies to the recipient's own text.
+  - Urgent: late alerts, call-out approvals, coverage approvals.
+  - Rate limits are not built yet.
+- **A bare "yes"/number with nothing pending** gets "nothing is waiting on you" rather than going to the router. This avoids escalating noise.
+- **Owner/manager free text** gets "can't handle that yet" (the M2 agent will handle it). Owners are never escalated to themselves.
+- **Processing is serial and in-process** (`InboundQueue`), which prevents races on one user's prompts. Inngest with a per-user concurrency key replaces it later.
+- **Seed data:**
+  - Brightside Tutoring (placeholder), America/Los_Angeles, line `+13105550100`.
+  - Dana (owner) `…0101`, Maria `…0102`, Sam `…0103`, Jordan `…0104`, Alex `…0105` (minor, consent pending).
+  - Two 3–7 PM tutor shifts each weekday and 10–2 on Saturday, for 7 days from the seed time.
+  - An open coverage offer to Maria for Jordan's first shift that is at least a day out, on a day Maria isn't working.
+
+### Known gaps and next steps (Milestone 2+)
+
+- LLM router and agent behind `IntentRouter`. Route before opening the DB transaction so a connection isn't held during model latency.
+- Coverage search and offers to coworkers, and applying approved changes to `shift_assignments`.
+- Inngest for durable waits and timeouts, replacing `InboundQueue` and the dispatch ticker.
+- Real adapters (Photon, then Twilio) implementing `ChannelAdapter`.
+- Outbound rate limits per line (Photon new-conversation caps).
+- Recovery for rows stuck in `sending`.
+- Asking "which shift?" when a date has several shifts.
 
 ---
 

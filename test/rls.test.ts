@@ -1,5 +1,6 @@
 import { loadConfig } from '@along/config';
 import { createAdminDb, createDatabase, schema, truncateAll } from '@along/db';
+import { TENANT_TABLES } from '@along/db/schema';
 import { sql } from 'drizzle-orm';
 import postgres from 'postgres';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
@@ -120,6 +121,22 @@ describe('row-level security', () => {
       channelLineId: expect.any(String) as string,
     });
     expect(await app.db.resolveChannelLine('fake', '+19999999999')).toBeNull();
+  });
+
+  it('every table with a tenant_id column has forced RLS and a policy', async () => {
+    const rows = await admin.db.execute(sql`
+      select c.relname as table, c.relrowsecurity as rls, c.relforcerowsecurity as forced,
+             exists (select 1 from pg_policy p where p.polrelid = c.oid) as has_policy
+      from pg_class c join pg_namespace n on n.oid = c.relnamespace
+      where n.nspname = 'public' and c.relkind = 'r'
+        and (exists (select 1 from information_schema.columns col
+                     where col.table_schema = 'public' and col.table_name = c.relname
+                       and col.column_name = 'tenant_id')
+             or c.relname = 'tenants')
+    `);
+    expect(rows.length).toBe(TENANT_TABLES.length + 1);
+    for (const r of rows)
+      expect(r, String(r.table)).toMatchObject({ rls: true, forced: true, has_policy: true });
   });
 
   it('withTenant rejects non-uuid tenant ids', async () => {

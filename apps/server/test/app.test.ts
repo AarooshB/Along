@@ -21,6 +21,7 @@ function stubDb(): Database {
           seen.add(m.providerMessageId);
           return Promise.resolve({ id: `msg-${m.providerMessageId}` });
         },
+        // Partial store: the gateway only inserts.
       } as never),
   };
 }

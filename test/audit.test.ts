@@ -1,4 +1,5 @@
 import { sql } from 'drizzle-orm';
+import { z } from 'zod';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHarness } from './harness';
 import { secondCoverageOfferToMaria } from './helpers';
@@ -7,17 +8,20 @@ const h = createHarness();
 beforeEach(() => h.reset());
 afterAll(() => h.close());
 
-interface AuditRow {
-  action: string;
-  entity_type: string;
-  entity_id: string;
-  actor_type: string;
-  actor_id: string | null;
-  after: { state?: string; status?: string; consentStatus?: string } | null;
-}
+const auditRowSchema = z.object({
+  action: z.string(),
+  entity_type: z.string(),
+  entity_id: z.string(),
+  actor_type: z.string(),
+  after: z
+    .object({ state: z.string(), status: z.string(), consentStatus: z.string() })
+    .partial()
+    .nullable(),
+});
+type AuditRow = z.infer<typeof auditRowSchema>;
 
 const audit = async (): Promise<AuditRow[]> =>
-  (await h.admin.db.execute(sql`select * from audit_log order by id`)) as unknown as AuditRow[];
+  z.array(auditRowSchema).parse(await h.admin.db.execute(sql`select * from audit_log order by id`));
 
 describe('audit log', () => {
   it('records every state change in a full coverage flow', async () => {

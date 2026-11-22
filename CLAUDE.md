@@ -2,7 +2,18 @@
 
 # Project Context: AI Ops Assistant for Small Businesses (iMessage / SMS / WhatsApp)
 
-Status: **Milestone 1 (harness core) is built.** The message pipeline runs locally against a fake channel. It has no LLM and no real messaging provider. Section 0 describes what exists. Sections 1–17 are the agreed design. Items marked OPEN are not decided; ask before building anything that depends on them.
+Status: **Milestone 1 (harness core) and Milestone T (persistent tickets) are built.** The message pipeline runs locally against a fake channel. It has no LLM and no real messaging provider. Section 0 describes what exists and section 0T covers tickets. Sections 1–17 are the agreed design. Items marked OPEN are not decided; ask before building anything that depends on them.
+
+**First vertical: a tutoring company.** One of our team tutors math there and is our design partner.
+
+### Tutoring domain notes
+
+- Subjects are qualifications (`users.qualifications`, e.g. `['math', 'algebra 2']`).
+- A shift may be a tutoring session or a block of sessions.
+- Some tutors may be minors (`is_minor`), so minor work-hour limits matter.
+- Student cancellations and reschedules are common.
+- Availability changes each semester.
+- Day-to-day operations run through a manager (Dana in the seed); the owner (Morgan) handles equipment, facilities and escalations.
 
 ---
 
@@ -20,7 +31,10 @@ pnpm db:migrate             # owner role: tables, RLS, grants
 pnpm db:seed                # demo tutoring center (wipes the dev DB)
 pnpm sim                    # REPL: "as maria: can't work friday", :help for commands
 pnpm sim < apps/sim/scripts/demo.txt   # scripted tour of every flow
-pnpm dev                    # Hono server on :3000, POST /webhooks/fake (HMAC-signed)
+pnpm sim:tickets            # scripted ticket scenario (tickets-tutoring.txt)
+pnpm dev                    # Hono server on :3000, POST /webhooks/fake (HMAC-signed), /api/inngest
+pnpm inngest:dev            # Inngest dev server (UI on :8288) for durable ticket reminders
+                            # or set TICKET_SCHEDULER=poll to run reminders in-process instead
 pnpm test                   # unit + integration tests (needs the DB container running)
 pnpm lint && pnpm typecheck
 ```
@@ -29,15 +43,16 @@ pnpm lint && pnpm typecheck
 
 ### Layout
 
-| Path                | What                                                                                                                                                                                    |
-| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `packages/config`   | zod-validated env loader (incl. `MODEL_*` keys, unused yet)                                                                                                                             |
-| `packages/channels` | `ChannelAdapter` interface, normalized `InboundMessage`/`OutboundMessage` schemas, `AdapterRegistry`, `FakeAdapter`, `normalizePhone`                                                   |
-| `packages/core`     | Domain types, ports (`Database`, `TenantStore`, `Clock`, `Logger`, `IntentRouter`), pipeline, actions, state machine, permissions, guard, outbound dispatcher, copy. No DB or HTTP deps |
-| `packages/db`       | Drizzle schema, migrations, `createDatabase()` (app role, `withTenant`), `DrizzleTenantStore`, admin helpers, seed                                                                      |
-| `apps/server`       | Hono: `GET /health`, `POST /webhooks/:provider`; in-process queue; 5s dispatch ticker                                                                                                   |
-| `apps/sim`          | Terminal simulator against FakeAdapter and the real local Postgres                                                                                                                      |
-| `test/`             | Integration tests (real Postgres, app role, FakeAdapter, `ManualClock`). Harness in `test/harness.ts`                                                                                   |
+| Path                | What                                                                                                                                                                                                                                   |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/config`   | zod-validated env loader (incl. `MODEL_*` keys, unused yet)                                                                                                                                                                            |
+| `packages/channels` | `ChannelAdapter` interface, normalized `InboundMessage`/`OutboundMessage` schemas, `AdapterRegistry`, `FakeAdapter`, `normalizePhone`                                                                                                  |
+| `packages/core`     | Domain types, ports (`Database`, `TenantStore`, `Clock`, `Logger`, `IntentRouter`), pipeline, actions, state machine, permissions, guard, outbound dispatcher, copy. No DB or HTTP deps. `src/tickets/` holds Milestone T (section 0T) |
+| `packages/db`       | Drizzle schema, migrations, `createDatabase()` (app role, `withTenant`), `DrizzleTenantStore`, admin helpers, seed                                                                                                                     |
+| `apps/server`       | Hono: `GET /health`, `POST /webhooks/:provider`, `/api/inngest`; in-process queue; 5s dispatch ticker; Inngest ticket functions (`src/inngest.ts`)                                                                                     |
+| `apps/sim`          | Terminal simulator against FakeAdapter and the real local Postgres                                                                                                                                                                     |
+| `test/`             | Integration tests (real Postgres, app role, FakeAdapter, `ManualClock`). Harness in `test/harness.ts` (`h.advance(ms)` steps through every due timer)                                                                                  |
+| `docs/`             | `m1-reuse-map.md` (where each M1 building block lives), `plan-tickets.md` (Milestone T plan and self-check)                                                                                                                            |
 
 ### Pipeline as built (`packages/core/src/pipeline`)
 
@@ -46,7 +61,8 @@ pnpm lint && pnpm typecheck
    - identity (unknown sender → staff-only reply, at most once a day per number, plus an audit row)
    - consent keywords
    - opt-in gate
-   - fast path
+   - explicit ticket reference (`#14 done`, works with no prompt open)
+   - fast path (yes/no/number, and ticket replies like "done" or "snooze 2h")
    - router
    - intent handler
 3. **Consent:** STOP/START/HELP are matched only as the whole message, on every message. Pending users get only the opt-in prompt (at most once an hour). Replying YES or START opts them in.
@@ -82,7 +98,7 @@ pnpm lint && pnpm typecheck
   - RLS is `ENABLE` + `FORCE` on every tenant table, with the policy `tenant_id = app_current_tenant()`.
   - With no tenant set, no rows are visible.
   - `audit_log` is append-only for `along_app`, and `along_app` cannot insert or delete tenants.
-- **Two cross-tenant lookups only,** as `SECURITY DEFINER` functions that return ids only: `resolve_channel_line` and `tenants_with_due_outbound`. Caveat for Supabase: they must be owned by a role that bypasses RLS (`FORCE` applies to non-superuser owners).
+- **Three cross-tenant lookups only,** as `SECURITY DEFINER` functions that return ids only: `resolve_channel_line`, `tenants_with_due_outbound`, and (Milestone T) `tenants_with_open_tickets`. Caveat for Supabase: they must be owned by a role that bypasses RLS (`FORCE` applies to non-superuser owners).
 - **Seed and test setup** use the owner connection (`createAdminDb`). App code only gets `createDatabase()`, whose only path to tenant data is `withTenant`.
 - **Composite `(tenant_id, id)` foreign keys,** so a row can't reference another tenant's row even if the code has a bug.
 - **Request types** are `time_off | coverage | swap | late | escalation`. A call-out is a `coverage` request. Escalations are requests (agreed).
@@ -104,15 +120,21 @@ pnpm lint && pnpm typecheck
   - Urgent: late alerts, call-out approvals, coverage approvals.
   - Rate limits are not built yet.
 - **A bare "yes"/number with nothing pending** gets "nothing is waiting on you" rather than going to the router. This avoids escalating noise.
-- **Owner/manager free text** gets "can't handle that yet" (the M2 agent will handle it). Owners are never escalated to themselves.
+- **Owner/manager free text** gets "can't handle that yet" (the M2 agent will handle it). Owners are never escalated to themselves. Tickets are the exception: anyone can log one.
+- **Approvals, alerts and escalations go to `turn.approvers()`**: the tenant's managers if it has any, otherwise its owners (Milestone T; with no manager this is the original owner-only behaviour). Ticket escalation and reassign approval go to the owner.
 - **Processing is serial and in-process** (`InboundQueue`), which prevents races on one user's prompts. Inngest with a per-user concurrency key replaces it later.
 - **Seed data:**
-  - Brightside Tutoring (placeholder), America/Los_Angeles, line `+13105550100`.
-  - Dana (owner) `…0101`, Maria `…0102`, Sam `…0103`, Jordan `…0104`, Alex `…0105` (minor, consent pending).
+  - Brightside Tutoring (placeholder), America/Los_Angeles, line `+13105550100`, open 09:00–20:00 Mon–Sat, locations Room 1–3 and Front desk.
+  - Dana (**manager**) `…0101`, Maria `…0102`, Sam `…0103`, Jordan `…0104`, Alex `…0105` (minor, consent pending), Morgan (**owner**) `…0106`. Tutors carry subjects as qualifications.
   - Two 3–7 PM tutor shifts each weekday and 10–2 on Saturday, for 7 days from the seed time.
   - An open coverage offer to Maria for Jordan's first shift that is at least a day out, on a day Maria isn't working.
+  - Ticket routing: supplies and student_family → Dana; equipment and facilities → Morgan. Default reminder policies. The ticket counter starts so the first new ticket is #14.
+  - A second tenant, Lakeside Learning (America/New_York, line `+16175550100`, Olu owner, Kim tutor), for cross-tenant checks.
 
 ### Known gaps and next steps (Milestone 2+)
+
+- Ticket gaps: the LLM extractor/router; embeddings for duplicates; photos; a ticket reopen command; editing reminder policies and routing by text; per-person ping caps; outbound rate limits.
+- Inngest runs only ticket timers and the digest cron. `InboundQueue` and the 5 s dispatch ticker are unchanged.
 
 - LLM router and agent behind `IntentRouter`. Route before opening the DB transaction so a connection isn't held during model latency.
 - Coverage search and offers to coworkers, and applying approved changes to `shift_assignments`.
@@ -121,6 +143,101 @@ pnpm lint && pnpm typecheck
 - Outbound rate limits per line (Photon new-conversation caps).
 - Recovery for rows stuck in `sending`.
 - Asking "which shift?" when a date has several shifts.
+
+---
+
+## 0T. Milestone T: persistent tickets (built)
+
+Staff or the owner text a task or problem. Along turns it into a ticket, routes it, confirms to the reporter, and keeps reminding at a pace set by priority until it's done. Then it tells the reporter. The manager only sends short replies. The plan and Step-0 self-check are in `docs/plan-tickets.md`.
+
+### Data model (`packages/db/src/schema.ts`, RLS in `0003_tickets_rls.sql`)
+
+- `tickets`:
+  - `number` is sequential per tenant (`tenants.next_ticket_number`, under a row lock) and shown as `#14`.
+  - Content and routing: `title`, `details`, `location`, `category` (supplies / equipment / facilities / student_family / admin / other), `priority` (urgent / high / normal / low), `status`, `created_by`, `assignee_id`, `source_message_id`, `due_at`.
+  - Lifecycle: `snoozed_until`, `reminder_count`, `last_reminded_at`, `resolved_by`, `resolution_note`, `merged_into_ticket_id`.
+  - Scheduling state: `version` (compare-and-set, bumped on every write), `timer_at` (next wakeup), `reminder_anchor_at` / `reminder_step`, `escalated_at`, `due_reminded_at`, `held_for_digest_at`, `last_digest_mention_at`, `snooze_resume_status`.
+- `ticket_events`: per-ticket timeline. Append-only for `along_app`. It is in addition to `audit_log`, not a replacement.
+- `ticket_reminder_policies`: one row per tenant per priority.
+- `ticket_routing_rules`: category → assignee.
+- `pending_prompts.ticket_id`, and new prompt kinds `ticket_followup` (one open per ticket per participant), `ticket_note`, `ticket_reassign_approval`.
+- `tenants` gains `opens_at`, `closes_at`, `business_days`, `locations`, `ticket_ping_cap` (default 6).
+- `autonomy_rules.action_type` is now `autonomy_action` (request types + `ticket_reassign`).
+
+Status machine (`core/src/tickets/state-machine.ts`):
+
+- `open → acknowledged → in_progress → done`, plus `snoozed`, `blocked`, `cancelled`, `merged`.
+- Working states can move between each other. Reassigning resets the ticket to `open`.
+- A snooze resumes the previous working status.
+- `done`, `cancelled` and `merged` are terminal.
+- Every write goes through `saveTicket` (`tickets/actions.ts`), which re-plans the timer and writes `audit_log` plus a `ticket_events` row in the same transaction.
+
+### Workflows
+
+- **Capture:**
+  - Router intent `ticket` (out of, low on, broken, not working, need, can someone, remind me to, safety words). It runs after the shift patterns, and shift talk never becomes a ticket.
+  - `TicketExtractor` (rule-based stub, model-agnostic, output zod-validated) produces the fields.
+  - Priority stub: safety, an unsupervised student, or a blocker within 30 min of a session → urgent; out of / almost out / session in N min → high; "no rush" → low; otherwise normal. Confidence below 0.5 → normal.
+  - "remind me to …" makes a self-ticket for the sender.
+  - Assignee: routing rule, else an on-shift manager, else the owner.
+  - The reporter gets "Got it, logged #14: … I'll make sure Dana sees it."
+- **Duplicates:** `DuplicateDetector` (keyword overlap stub) checks open tickets in the same category from the last 48 h. A match adds a `linked_report` event and replies "Already on the list as #14, I added your note." Linked reporters are told when the ticket closes.
+- **Replies** (M1 fast path; ticket commands are an `Answer` kind):
+  - done / finished / got it (optional note; equipment and facilities ask for a one-line note)
+  - on it / ok → acknowledged (only when no yes/no prompt is open)
+  - working on it, blocked
+  - snooze 2h / tomorrow / monday (chrono-node, tenant tz; a bare day means opening time)
+  - give it to `<name>`: the owner approves unless the owner sent it or an autonomy rule allows it
+  - not needed / never mind → cancelled
+  - make it `<priority>`
+  - merge #15 into #14
+  - `#14 <command>` works anytime.
+  - An ambiguous reply gives numbered disambiguation keyed by ticket number.
+  - **A bare "cancel" stays a carrier STOP keyword.**
+  - Permissions (`tickets/permissions.ts`): owner/manager anything. An employee may work tickets assigned to them and close (done/cancel) tickets they reported. Reassign, priority and merge are owner/manager only.
+- **Reminders:**
+  - Each ticket has one durable timer (`timer_at` + `version`). Writes return `TicketWakeup`s, which `processInbound` hands to `TicketScheduler` after commit.
+  - `fireTicketTimer` locks the row, ignores stale versions, runs the due steps, and plans the next.
+  - Timer messages use the M1 outbound path with keys `ticket:<id>:<slot>:<version>:<recipient>`.
+- **Digests:** `runDigests` sends each owner/manager with open tickets one list on business days within 3 h of opening. Key `ticket-digest:<user>:<date>`. Sorted by priority then age, max 8 lines plus "+N more". Snoozed tickets are left out. Tickets held back by the ping cap are listed first.
+- **Ping cap:** 6 non-urgent notices/reminders per person per tenant-local day. Overflow is marked `held_for_digest`. Escalations and urgent tickets are exempt.
+- **Quiet hours:**
+  - Every message passes the M1 guard. Urgent tickets use `urgency: 'urgent'` only if the policy sets `break_quiet_hours` (default no).
+  - A recurring timer that comes due inside quiet hours pauses: time spent in quiet hours doesn't count, so re-pings resume after 08:00 at their usual spacing.
+- **Escalation:** goes to the owner(s) at most once per reminder cycle and never within 24 h of the last one. An owner's own ticket never escalates. Acknowledging cancels a pending escalation.
+- **Inngest** (apps/server only; core has no SDK dependency):
+  - `ticket-timer` (`along/ticket.timer` event → `sleepUntil` → fire → send the next event; event id `ticket-timer:<ticket>:<version>`; a newer version cancels a sleeping run; it re-sleeps if woken early).
+  - `ticket-sweep` cron every 5 min: the backstop for lost wakeups, plus digests.
+  - Tests and the sim use `pollingScheduler` + `runTicketSweep` / `advanceClock`, which step a `ManualClock` through every due time.
+
+### Default reminder policies (`DEFAULT_REMINDER_POLICIES`, seeded per tenant)
+
+| Priority | On create  | Then                                                    | Escalation                 | Quiet hours                                        |
+| -------- | ---------- | ------------------------------------------------------- | -------------------------- | -------------------------------------------------- |
+| urgent   | notify now | re-ping at 15 and 45 min                                | owner at 60 min, once      | respected unless `break_quiet_hours` (default off) |
+| high     | notify now | every 2 business hours                                  | owner after 1 business day | respected                                          |
+| normal   | notify now | morning digest; one reminder at opening on the due date | none                       | respected                                          |
+| low      | no ping    | morning digest only; after 7 days, weekly               | none                       | respected                                          |
+
+### Running the tickets-tutoring scenario
+
+`pnpm db:up && pnpm db:migrate && pnpm sim:tickets` (it reseeds the dev DB as of Mon Nov 23, 3:20 PM). The scenario:
+
+1. Maria reports the worksheets (#14, high, to Dana).
+2. A duplicate webhook is ignored.
+3. Sam's similar report is linked.
+4. Two business hours later Dana gets a reminder.
+5. Dana snoozes for 1 h. Nothing arrives until the snooze ends, then the ticket comes back.
+6. Dana sends "#14 done", and Maria and Sam are told.
+
+In the REPL: `:tickets`, `advance 2h` (or `:advance`), `:reset 2026-11-23 15:20`.
+
+### Decisions made in Milestone T
+
+- Two M1 assertions changed: "we're almost out of markers/cups" was the unknown-intent example and is now a ticket by spec. No other M1 test changed.
+- "I need Friday off" is now time off (it used to fall through to unknown).
+- Ticket prompts and yes/no prompts never compete for the same answer, so open tickets never make a "yes" to an approval ambiguous.
+- Reaching closing time counts as inside business hours (a 2-business-hour reminder can land at 20:00).
 
 ---
 
@@ -171,9 +288,13 @@ Core promise to the owner: "Stop managing the schedule in your head and your tex
 - Auto-generated draft schedules from a constraint solver (OR-Tools CP-SAT in a small Python service). Deferred because it needs clean availability and staffing data, which Phase 1 collects.
 - Company knowledge base (policies, procedures) with RAG.
 
+### Current scope, pulled forward: issue tracking (Milestone T, built)
+
+- Persistent tickets for tasks and problems ("we're out of printed algebra 2 worksheets for the 4pm group"), routed, reminded by priority until done. See section 0T.
+
 ### Later
 
-- Issue tracking ("we're almost out of cups"), onboarding Q&A, task tracking, group chats, WhatsApp, customer-facing support.
+- Onboarding Q&A, broader task tracking, group chats, WhatsApp, customer-facing support.
 
 ## 5. Architecture: message pipeline
 
@@ -236,6 +357,7 @@ Latency target: first reply within a few seconds. Avoid thinking mode on normal 
 - After that, when the owner has approved the same kind of request several times, the assistant **proposes** a rule by text, such as: "You've approved the last 5 time-off requests with 2+ weeks notice. Want me to approve those on my own from now on?" The owner must say yes. **Never promote autonomy silently.**
 - Rules are structured and editable by text ("stop auto-approving weekend swaps").
 - Consequential or irreversible actions always need explicit confirmation, whatever the autonomy level.
+- **Exempt from the 30-day suggest-only period (Milestone T):** creating tickets, confirming to requesters, reminders, digests, and escalations to the owner (`AUTONOMY_EXEMPT_ACTIONS`). They only record and remind. **Not exempt:** reassigning a ticket to another person (`ticket_reassign`) and anything that changes a shift or session. A manager's reassign needs the owner's YES, unless an owner-approved `autonomy_rules` row above `suggest` exists _and_ the business is past `trust_ramp_start + 30 days` (`autonomyAllows`). An owner's own instruction counts as the owner's confirmation.
 - When unsure or lacking authority, escalate to the owner.
 
 ## 10. Data model sketch
@@ -306,7 +428,7 @@ Store all times in UTC. Convert with the tenant's timezone at the edges.
 - **Server:** Node + Hono.
 - **Channels:** Photon `spectrum-ts` (iMessage, SMS/RCS fallback, WhatsApp later). Use Spectrum's terminal provider plus our own fake adapter for local dev and tests.
 - **LLM:** Vercel AI SDK with an OpenAI-compatible provider (OpenRouter). Thin custom harness. No LangChain. Tool schemas in zod.
-- **Durable workflows and cron:** Inngest (wait-for-event plus timeouts for human replies; scheduled reminders).
+- **Durable workflows and cron:** Inngest (wait-for-event plus timeouts for human replies; scheduled reminders). In use since Milestone T for ticket timers and the digest cron (`inngest@4.26.2`, CLI `1.50.0`).
 - **Database:** Postgres on Supabase, Drizzle ORM, RLS, pgvector (Phase 2).
 - **Date parsing:** chrono-node first, LLM fallback.
 - **Schedule link page:** server-rendered by Hono, mobile-first, signed expiring URLs.
@@ -337,7 +459,7 @@ Store all times in UTC. Convert with the tenant's timezone at the edges.
 
 ## 17. Open questions
 
-- First vertical and pilot business type (tutoring center, restaurant, retail?).
+- ~~First vertical~~: decided, a tutoring company (see the top of this file).
 - Design-partner notes from owner conversations (to be added here).
 - Photon: dedicated-line pricing, outbound limits, 10DLC handling on SMS fallback.
 - Whether owners need any editable web view later.

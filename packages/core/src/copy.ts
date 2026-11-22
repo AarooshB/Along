@@ -144,6 +144,6 @@ export const copy = {
   ticketDisambiguate: (labels: string[]) =>
     `Which ticket?\n${labels.join('\n')}\nReply with the ticket number, like ${labels[0]?.match(/#(\d+)/)?.[1] ?? '14'}.`,
   ticketSummary: (n: number, title: string) => `#${n} ${title}`,
-  ticketDigest: (name: string, total: number, lines: string[], more: number) =>
-    `Morning, ${name}. ${total} open ticket${total === 1 ? '' : 's'}:\n${lines.join('\n')}${more ? `\n+${more} more` : ''}\nReply like "#14 done".`,
+  ticketDigest: (name: string, total: number, lines: string[], more: number, example: number) =>
+    `Morning, ${name}. ${total} open ticket${total === 1 ? '' : 's'}:\n${lines.join('\n')}${more ? `\n+${more} more` : ''}\nReply like "#${example} done".`,
 };

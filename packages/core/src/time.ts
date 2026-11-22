@@ -37,6 +37,33 @@ export function quietHoursEnd(
   return new Date(endLocal.getTime());
 }
 
+/**
+ * If `now` falls inside quiet hours, the UTC instant the current quiet period started
+ * (yesterday evening when it's after midnight); otherwise null.
+ */
+export function quietHoursStart(
+  now: Date,
+  timezone: string,
+  start: string,
+  end: string,
+): Date | null {
+  if (!quietHoursEnd(now, timezone, start, end)) return null;
+  const s = toMinutes(start);
+  const local = new TZDate(now.getTime(), timezone);
+  const m = local.getHours() * 60 + local.getMinutes();
+  const dayOffset = m >= s ? 0 : -1;
+  const startLocal = new TZDate(
+    local.getFullYear(),
+    local.getMonth(),
+    local.getDate() + dayOffset,
+    Math.floor(s / 60),
+    s % 60,
+    0,
+    timezone,
+  );
+  return new Date(startLocal.getTime());
+}
+
 /** YYYY-MM-DD in the tenant's timezone. */
 export function localDate(at: Date, timezone: string): string {
   return format(new TZDate(at.getTime(), timezone), 'yyyy-MM-dd');

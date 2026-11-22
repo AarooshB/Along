@@ -3,7 +3,14 @@ import type { ChannelLine, Tenant, User } from '../domain';
 import { dispatchDue } from '../outbound';
 import { enqueueOutbound, outboundKey } from '../outbound';
 import type { Clock, Database, Logger, ManualClock, TenantStore } from '../ports';
-import { isBusinessDay, localDate, localTimeOn, nextOpening, quietHoursEnd } from '../time';
+import {
+  isBusinessDay,
+  localDate,
+  localTimeOn,
+  nextOpening,
+  quietHoursEnd,
+  quietHoursStart,
+} from '../time';
 import type { AdapterRegistry } from '@along/channels';
 import { businessHours, planContext, saveTicket, wakeTicket, type TicketContext } from './actions';
 import { PRIORITY_RANK, type Ticket } from './domain';
@@ -28,6 +35,8 @@ export interface TicketWorkflowDeps {
 
 const DAY = 24 * 3600_000;
 export const DIGEST_MAX_LINES = 8;
+/** A morning digest is only sent this long after opening (no 3 PM "morning" lists). */
+export const DIGEST_WINDOW_MS = 3 * 3600_000;
 
 /** Outbox for messages caused by a timer: keys come from the ticket version that fired. */
 function timerOutbox(
@@ -102,26 +111,27 @@ async function runDueSteps(ctx: TicketContext, start: Ticket): Promise<void> {
     return;
   }
 
-  // Quiet hours pause the clock for tickets that can't break them: shift the schedule so the
-  // due step lands when quiet hours end, instead of piling up messages for 8 AM.
-  const quietEnd = quietHoursEnd(
+  // Quiet hours pause the clock for tickets that can't break them: time spent inside quiet
+  // hours doesn't count, so re-pings resume after 8 AM at their usual spacing instead of
+  // piling up at 8 AM.
+  const qEnd = quietHoursEnd(now, tenant.timezone, tenant.quietHoursStart, tenant.quietHoursEnd);
+  const qStart = quietHoursStart(
     now,
     tenant.timezone,
     tenant.quietHoursStart,
     tenant.quietHoursEnd,
   );
   const canBreak = start.priority === 'urgent' && plan.policy.breakQuietHours;
-  if (quietEnd && !canBreak && due.some((k) => RECURRING.has(k))) {
-    const shift = quietEnd.getTime() - now.getTime();
+  if (qEnd && qStart && !canBreak && due.some((k) => RECURRING.has(k))) {
+    const paused = (d: Date) =>
+      new Date(d.getTime() + qEnd.getTime() - Math.max(d.getTime(), qStart.getTime()));
     await saveTicket(
       ctx,
       start,
       {
-        reminderAnchorAt: new Date(start.reminderAnchorAt.getTime() + shift),
-        ...(start.lastRemindedAt
-          ? { lastRemindedAt: new Date(start.lastRemindedAt.getTime() + shift) }
-          : {}),
-        ...(start.snoozedUntil && due.includes('snooze_end') ? { snoozedUntil: quietEnd } : {}),
+        reminderAnchorAt: paused(start.reminderAnchorAt),
+        ...(start.lastRemindedAt ? { lastRemindedAt: paused(start.lastRemindedAt) } : {}),
+        ...(start.snoozedUntil && due.includes('snooze_end') ? { snoozedUntil: qEnd } : {}),
       },
       { audit: 'ticket.timer_deferred' },
     );
@@ -206,7 +216,7 @@ async function escalate(
 }
 
 /**
- * Morning digests: on business days, from opening time, each owner/manager with open tickets
+ * Morning digests: on business days, in the hours after opening, each owner/manager with open tickets
  * assigned gets one list (idempotency key per person per local date). Sorted by priority then
  * age, at most 8 lines plus a count. Tickets held back by the ping cap are listed first, and
  * low tickets older than a week appear once a week. Snoozed tickets are left out.
@@ -216,7 +226,8 @@ export async function runDigests(ctx: TicketContext): Promise<TicketWakeup[]> {
   const bh = businessHours(tenant);
   const today = localDate(now, tenant.timezone);
   if (!isBusinessDay(today, bh)) return [];
-  if (now.getTime() < localTimeOn(today, bh.opensAt, tenant.timezone).getTime()) return [];
+  const opening = localTimeOn(today, bh.opensAt, tenant.timezone).getTime();
+  if (now.getTime() < opening || now.getTime() >= opening + DIGEST_WINDOW_MS) return [];
 
   const line = await store.getPrimaryChannelLine();
   for (const user of await store.listUsers(['owner', 'manager'])) {
@@ -241,7 +252,8 @@ export async function runDigests(ctx: TicketContext): Promise<TicketWakeup[]> {
 
     const byPriorityAge = (a: Ticket, b: Ticket) =>
       PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] ||
-      a.createdAt.getTime() - b.createdAt.getTime();
+      a.createdAt.getTime() - b.createdAt.getTime() ||
+      a.number - b.number;
     const held = eligible.filter((t) => t.heldForDigestAt).sort(byPriorityAge);
     const rest = eligible.filter((t) => !t.heldForDigestAt).sort(byPriorityAge);
     const shown = [...held, ...rest].slice(0, DIGEST_MAX_LINES).sort(byPriorityAge);
@@ -255,7 +267,13 @@ export async function runDigests(ctx: TicketContext): Promise<TicketWakeup[]> {
       tenant,
       {
         to: user,
-        body: copy.ticketDigest(user.name, eligible.length, lines, eligible.length - shown.length),
+        body: copy.ticketDigest(
+          user.name,
+          eligible.length,
+          lines,
+          eligible.length - shown.length,
+          shown[0]!.number,
+        ),
         purpose: 'ticket_digest',
         idempotencyKey: key,
         channelLineId: line.id,

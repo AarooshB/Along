@@ -68,7 +68,12 @@ export async function runFastPath(turn: Turn, input: Answer): Promise<string | n
 
   if (targets.length === 1) return applyOrReask(turn, targets[0]!, answer);
 
-  const candidates = targets.filter((p) => promptAccepts(p, answer));
+  const ticketNumber = (p: PendingPrompt) =>
+    p.payload.kind === 'ticket_followup' ? p.payload.ticketNumber : 0;
+  const candidates = targets
+    .filter((p) => promptAccepts(p, answer))
+    // Tickets are listed in number order; other prompts keep their creation order.
+    .sort((a, b) => (answer.kind === 'ticket' ? ticketNumber(a) - ticketNumber(b) : 0));
   if (candidates.length === 1) return answerPrompt(turn, candidates[0]!, answer);
   if (candidates.length === 0) {
     await turn.reply(copy.unmatchedAnswer(targets.map((p) => p.summary)));

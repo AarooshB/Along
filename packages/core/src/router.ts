@@ -64,7 +64,7 @@ const PATTERNS: { intent: Exclude<Intent, 'unknown' | 'question'>; re: RegExp }[
     // Milestone T: a task or problem. After the shift patterns, so "can someone cover Friday"
     // stays a call-out and "I need Friday off" stays time off.
     intent: 'ticket',
-    re: /\b(out of|low on|almost out|running (low|out)|short on|broken|broke|not working|(isn'?t|aren'?t|stopped) working|(doesn'?t|don'?t) work|leak(ing|s)?|need(s)?|can (someone|somebody|anyone)|could (someone|somebody|anyone)|remind me to|please (fix|order|print|call|check|clean|get|buy|restock)|unsupervised|injur(ed|y)|emergency)\b/,
+    re: /\b(out of|low on|almost out|running (low|out)|short on|broken|broke|not working|(isn'?t|aren'?t|stopped) working|(doesn'?t|don'?t) work|leak(ing|s)?|need(s)?|can (someone|somebody|anyone)|could (someone|somebody|anyone)|remind me to|please (fix|order|print|call|check|clean|get|buy|restock)|unsupervised|injur(ed|y)|hurt|fell|bleeding|fire|smoke|left alone|is alone|locked|emergency)\b/,
   },
 ];
 

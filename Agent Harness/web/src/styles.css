@@ -105,7 +105,7 @@ button.link { background: none; color: var(--accent); padding: 0 4px; font-weigh
 }
 .chip:hover:not(:disabled) { border-color: var(--accent); }
 
-.tabs { justify-content: flex-start; padding-bottom: 0; border-bottom: 1px solid var(--line); }
+.tabs { justify-content: flex-start; flex-wrap: wrap; row-gap: 0; padding-bottom: 0; border-bottom: 1px solid var(--line); }
 .tab {
   background: none; color: var(--muted); border-radius: 0; padding: 8px 4px 10px; margin-right: 14px;
   border-bottom: 2px solid transparent; font-weight: 550;

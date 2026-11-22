@@ -1,0 +1,141 @@
+{
+  "_notice": "FICTIONAL DEMONSTRATION DATA. BrightPath Learning Center is not a real business. Names, addresses and phone numbers are invented.",
+  "profile": {
+    "companyId": "brightpath-tutoring",
+    "dataClassification": "fictional_demo",
+    "businessName": "BrightPath Learning Center",
+    "businessType": "Small tutoring center (K-12 math, reading, science and SAT prep)",
+    "description": "Neighborhood tutoring center offering one-on-one and small-group (max 4 students) sessions after school and on Saturdays. Sessions are 50 minutes and start on the hour.",
+    "timezone": "America/Chicago",
+    "operatingHours": [
+      { "day": "monday", "open": "15:00", "close": "20:00" },
+      { "day": "tuesday", "open": "15:00", "close": "20:00" },
+      { "day": "wednesday", "open": "15:00", "close": "20:00" },
+      { "day": "thursday", "open": "15:00", "close": "20:00" },
+      { "day": "friday", "open": "15:00", "close": "20:00" },
+      { "day": "saturday", "open": "09:00", "close": "15:00" },
+      { "day": "sunday", "open": null, "close": null }
+    ],
+    "locations": [
+      {
+        "name": "Main center",
+        "address": "88 Willow Bend Road, Suite 4, Cedar Falls, IL 60000 (fictional)",
+        "phone": "(555) 013-8800"
+      }
+    ],
+    "companyPolicies": [
+      {
+        "topic": "cancellations",
+        "title": "Session cancellation",
+        "details": "Parents must cancel at least 24 hours before a session. Cancellations with less than 24 hours' notice are charged 50% of the session fee. No-shows are charged in full."
+      },
+      {
+        "topic": "make_up_sessions",
+        "title": "Make-up sessions",
+        "details": "One free make-up session per month is offered for sessions cancelled with proper notice. Make-ups must be used within 30 days."
+      },
+      {
+        "topic": "parent_communication",
+        "title": "Parent communication",
+        "details": "Tutors write a short progress note after every session in the parent portal. A written progress report is sent every 4 weeks. Staff reply to parent messages within 1 business day. Concerns about a tutor go to the Center Director."
+      },
+      {
+        "topic": "late_pickup",
+        "title": "Late pickup",
+        "details": "Students under 12 must be picked up within 10 minutes of the session end. A staff member stays with the student and the parent is called."
+      },
+      {
+        "topic": "billing",
+        "title": "Billing",
+        "details": "Sessions are billed monthly in advance on the 1st. Payment by card or bank transfer; no cash."
+      },
+      {
+        "topic": "tutor_scheduling",
+        "title": "Tutor availability changes",
+        "details": "Tutors must submit availability changes 2 weeks in advance through the Center Director."
+      }
+    ],
+    "relevantBusinessInformation": [
+      { "topic": "session_length", "details": "Standard sessions are 50 minutes, starting on the hour, with a 10-minute gap for notes and room changes." },
+      { "topic": "group_size", "details": "Small-group sessions have at most 4 students." },
+      { "topic": "subjects", "details": "Math (grades 3-12), reading and writing, middle/high school science, SAT/ACT prep." },
+      { "topic": "staffing_rule", "details": "An administrator must be on site whenever students are present." }
+    ]
+  },
+  "employees": [
+    {
+      "id": "tut-1", "name": "Dana Whitfield", "role": "Administrator", "qualifiedRoles": ["Tutor"], "maxHours": 40,
+      "availability": [
+        { "day": "monday", "start": "14:00", "end": "20:00" },
+        { "day": "tuesday", "start": "14:00", "end": "20:00" },
+        { "day": "wednesday", "start": "14:00", "end": "20:00" },
+        { "day": "thursday", "start": "14:00", "end": "20:00" },
+        { "day": "friday", "start": "14:00", "end": "20:00" },
+        { "day": "saturday", "start": "09:00", "end": "15:00" }
+      ]
+    },
+    {
+      "id": "tut-2", "name": "Elijah Brooks", "role": "Administrator", "maxHours": 30,
+      "availability": [
+        { "day": "monday", "start": "14:30", "end": "20:00" },
+        { "day": "tuesday", "start": "14:30", "end": "20:00" },
+        { "day": "wednesday", "start": "14:30", "end": "20:00" },
+        { "day": "thursday", "start": "14:30", "end": "20:00" },
+        { "day": "friday", "start": "14:30", "end": "20:00" },
+        { "day": "saturday", "start": "09:00", "end": "15:00" }
+      ]
+    },
+    {
+      "id": "tut-3", "name": "Sam Lee", "role": "Tutor", "maxHours": 25,
+      "availability": [
+        { "day": "monday", "start": "15:00", "end": "20:00" },
+        { "day": "tuesday", "start": "15:00", "end": "20:00" },
+        { "day": "wednesday", "start": "15:00", "end": "20:00" },
+        { "day": "thursday", "start": "15:00", "end": "20:00" },
+        { "day": "saturday", "start": "09:00", "end": "15:00" }
+      ]
+    },
+    {
+      "id": "tut-4", "name": "Sam Ortiz", "role": "Tutor", "maxHours": 20,
+      "availability": [
+        { "day": "tuesday", "start": "15:00", "end": "20:00" },
+        { "day": "thursday", "start": "15:00", "end": "20:00" },
+        { "day": "friday", "start": "15:00", "end": "20:00" },
+        { "day": "saturday", "start": "09:00", "end": "15:00" }
+      ]
+    },
+    {
+      "id": "tut-5", "name": "Nora Haddad", "role": "Tutor", "maxHours": 20,
+      "availability": [
+        { "day": "monday", "start": "15:00", "end": "20:00" },
+        { "day": "wednesday", "start": "15:00", "end": "20:00" },
+        { "day": "friday", "start": "15:00", "end": "20:00" },
+        { "day": "saturday", "start": "09:00", "end": "15:00" }
+      ]
+    },
+    {
+      "id": "tut-6", "name": "Ivy Tran", "role": "Tutor", "maxHours": 15,
+      "availability": [
+        { "day": "monday", "start": "15:00", "end": "20:00" },
+        { "day": "wednesday", "start": "15:00", "end": "20:00" },
+        { "day": "saturday", "start": "09:00", "end": "15:00" }
+      ]
+    }
+  ],
+  "shiftTemplates": [
+    {
+      "label": "Afternoon sessions", "days": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+      "start": "15:00", "end": "20:00", "requiredEmployees": 3,
+      "requiredRoles": [{ "role": "Administrator", "count": 1 }, { "role": "Tutor", "count": 2 }]
+    },
+    {
+      "label": "Saturday sessions", "days": ["saturday"],
+      "start": "09:00", "end": "15:00", "requiredEmployees": 4,
+      "requiredRoles": [{ "role": "Administrator", "count": 1 }, { "role": "Tutor", "count": 3 }]
+    }
+  ],
+  "testUsers": [
+    { "userId": "tutoring-manager", "displayName": "Dana Whitfield (Center Director)", "role": "manager", "employeeId": "tut-1" },
+    { "userId": "tutoring-employee", "displayName": "Ivy Tran (Tutor)", "role": "employee", "employeeId": "tut-6" }
+  ]
+}

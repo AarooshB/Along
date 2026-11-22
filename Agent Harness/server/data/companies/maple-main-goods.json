@@ -1,0 +1,133 @@
+{
+  "_notice": "FICTIONAL DEMONSTRATION DATA. Maple & Main Goods is not a real business. Names, addresses and phone numbers are invented.",
+  "profile": {
+    "companyId": "maple-main-goods",
+    "dataClassification": "fictional_demo",
+    "businessName": "Maple & Main Goods",
+    "businessType": "Small retail store (home goods, kitchenware and gifts)",
+    "description": "Independent shop on Main Street selling locally made home goods, kitchenware, candles and greeting cards. About 1,800 sq ft with one register and a small stockroom.",
+    "timezone": "America/New_York",
+    "operatingHours": [
+      { "day": "monday", "open": "10:00", "close": "19:00" },
+      { "day": "tuesday", "open": "10:00", "close": "19:00" },
+      { "day": "wednesday", "open": "10:00", "close": "19:00" },
+      { "day": "thursday", "open": "10:00", "close": "19:00" },
+      { "day": "friday", "open": "10:00", "close": "19:00" },
+      { "day": "saturday", "open": "10:00", "close": "19:00" },
+      { "day": "sunday", "open": "11:00", "close": "17:00" }
+    ],
+    "locations": [
+      {
+        "name": "Main Street store",
+        "address": "412 Main Street, Brookhaven, VT 05000 (fictional)",
+        "phone": "(555) 017-4120"
+      }
+    ],
+    "companyPolicies": [
+      {
+        "topic": "refunds",
+        "title": "Returns and refunds",
+        "details": "Unused items may be returned within 30 days with a receipt for a refund to the original payment method. Without a receipt, store credit only. Clearance and personalized items are final sale."
+      },
+      {
+        "topic": "employee_discount",
+        "title": "Employee discount",
+        "details": "Employees get 20% off regular-price items, not combinable with other discounts."
+      },
+      {
+        "topic": "cash_handling",
+        "title": "Cash handling",
+        "details": "The register opens with a $200 float. A manager counts the drawer at shift change and at close; differences over $5 are logged."
+      },
+      {
+        "topic": "staffing",
+        "title": "Staffing requirements",
+        "details": "A manager or assistant manager must be on the floor during all open hours. At least 2 people work every shift."
+      },
+      {
+        "topic": "time_off",
+        "title": "Time off",
+        "details": "Request time off at least 10 days ahead. No time off during the first two weeks of December."
+      }
+    ],
+    "relevantBusinessInformation": [
+      { "topic": "inventory_responsibilities", "details": "Deliveries arrive Thursday mornings and must be received and checked against the packing slip before noon. A cycle count of one department happens every Tuesday. Sales associates restock shelves at the start of each shift." },
+      { "topic": "opening_prep", "details": "The opening shift arrives 30 minutes before opening to count the drawer, tidy displays and turn on the lights and music." },
+      { "topic": "gift_wrap", "details": "Free gift wrapping on purchases over $25." }
+    ]
+  },
+  "employees": [
+    {
+      "id": "ret-1", "name": "Rosa Delgado", "role": "Manager", "qualifiedRoles": ["Sales Associate"], "maxHours": 40,
+      "availability": [
+        { "day": "monday", "start": "09:00", "end": "19:30" },
+        { "day": "tuesday", "start": "09:00", "end": "19:30" },
+        { "day": "wednesday", "start": "09:00", "end": "19:30" },
+        { "day": "thursday", "start": "09:00", "end": "19:30" },
+        { "day": "friday", "start": "09:00", "end": "19:30" }
+      ]
+    },
+    {
+      "id": "ret-2", "name": "Ben Carter", "role": "Manager", "qualifiedRoles": ["Sales Associate"], "maxHours": 36,
+      "availability": [
+        { "day": "wednesday", "start": "09:00", "end": "19:30" },
+        { "day": "thursday", "start": "09:00", "end": "19:30" },
+        { "day": "friday", "start": "09:00", "end": "19:30" },
+        { "day": "saturday", "start": "09:00", "end": "19:30" },
+        { "day": "sunday", "start": "10:00", "end": "18:00" }
+      ]
+    },
+    {
+      "id": "ret-3", "name": "Alex Kim", "role": "Sales Associate", "maxHours": 32,
+      "availability": [
+        { "day": "monday", "start": "09:00", "end": "19:30" },
+        { "day": "tuesday", "start": "09:00", "end": "19:30" },
+        { "day": "thursday", "start": "09:00", "end": "19:30" },
+        { "day": "saturday", "start": "09:00", "end": "19:30" },
+        { "day": "sunday", "start": "10:00", "end": "18:00" }
+      ]
+    },
+    {
+      "id": "ret-4", "name": "Mia Johnson", "role": "Sales Associate", "maxHours": 28,
+      "availability": [
+        { "day": "monday", "start": "14:00", "end": "19:30" },
+        { "day": "tuesday", "start": "14:00", "end": "19:30" },
+        { "day": "wednesday", "start": "14:00", "end": "19:30" },
+        { "day": "thursday", "start": "14:00", "end": "19:30" },
+        { "day": "friday", "start": "14:00", "end": "19:30" },
+        { "day": "saturday", "start": "09:00", "end": "19:30" }
+      ]
+    },
+    {
+      "id": "ret-5", "name": "Omar Farouk", "role": "Sales Associate", "maxHours": 30,
+      "availability": [
+        { "day": "tuesday", "start": "09:00", "end": "19:30" },
+        { "day": "wednesday", "start": "09:00", "end": "19:30" },
+        { "day": "friday", "start": "09:00", "end": "19:30" },
+        { "day": "saturday", "start": "09:00", "end": "19:30" },
+        { "day": "sunday", "start": "10:00", "end": "18:00" }
+      ]
+    }
+  ],
+  "shiftTemplates": [
+    {
+      "label": "Opening", "days": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday"],
+      "start": "09:30", "end": "14:30", "requiredEmployees": 2,
+      "requiredRoles": [{ "role": "Manager", "count": 1 }]
+    },
+    {
+      "label": "Closing", "days": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday"],
+      "start": "14:30", "end": "19:30", "requiredEmployees": 2,
+      "requiredRoles": [{ "role": "Manager", "count": 1 }]
+    },
+    {
+      "label": "Sunday", "days": ["sunday"],
+      "start": "10:30", "end": "17:30", "requiredEmployees": 2,
+      "requiredRoles": [{ "role": "Manager", "count": 1 }]
+    }
+  ],
+  "testUsers": [
+    { "userId": "retail-manager", "displayName": "Rosa Delgado (Store Manager)", "role": "manager", "employeeId": "ret-1" },
+    { "userId": "retail-employee", "displayName": "Alex Kim (Sales Associate)", "role": "employee", "employeeId": "ret-3" }
+  ]
+}

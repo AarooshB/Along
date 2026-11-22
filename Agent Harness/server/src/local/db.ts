@@ -1,0 +1,101 @@
+import Database from "better-sqlite3";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+
+export type DB = Database.Database;
+
+/**
+ * Open (or create) the local SQLite database and apply the schema. Use ":memory:" in tests.
+ *
+ * Every business table carries company_id; every query in the local services
+ * filters on it (company isolation is enforced in SQL, not in prompts).
+ */
+export function openDatabase(path: string): DB {
+  if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+  const db = new Database(path);
+  if (path !== ":memory:") db.pragma("journal_mode = WAL");
+  migrate(db);
+  return db;
+}
+
+function columns(db: DB, table: string): Set<string> {
+  return new Set((db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name));
+}
+
+function migrate(db: DB): void {
+  // v0 (single-company MVP) tables had no company_id. They held only test data, so
+  // instead of guessing an owner we move them aside and start clean.
+  for (const table of ["tickets", "schedule_drafts"]) {
+    const cols = columns(db, table);
+    if (cols.size > 0 && !cols.has("company_id")) {
+      db.exec(`ALTER TABLE ${table} RENAME TO ${table}_legacy_v0`);
+    }
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS company_profiles (
+      company_id   TEXT PRIMARY KEY,
+      profile_json TEXT NOT NULL,
+      version      INTEGER NOT NULL DEFAULT 1,
+      updated_at   TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS users (
+      user_id      TEXT PRIMARY KEY,
+      company_id   TEXT NOT NULL,
+      role         TEXT NOT NULL CHECK (role IN ('manager', 'employee')),
+      display_name TEXT NOT NULL,
+      employee_id  TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS tickets (
+      id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+      company_id           TEXT NOT NULL,
+      title                TEXT NOT NULL,
+      description          TEXT NOT NULL DEFAULT '',
+      assignee             TEXT NOT NULL,
+      assignee_employee_id TEXT,
+      due_date             TEXT,
+      due_time             TEXT,
+      status               TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'in_progress', 'done')),
+      created_by           TEXT NOT NULL DEFAULT '',
+      created_at           TEXT NOT NULL,
+      updated_at           TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS tickets_company ON tickets (company_id, id);
+
+    CREATE TABLE IF NOT EXISTS schedule_drafts (
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      company_id   TEXT NOT NULL,
+      status       TEXT NOT NULL DEFAULT 'draft',
+      week_start   TEXT,
+      created_at   TEXT NOT NULL,
+      request_json TEXT NOT NULL,
+      result_json  TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS drafts_company ON schedule_drafts (company_id, id);
+
+    -- Short-term conversation context. Keyed by (company, user, session) so a
+    -- session id reused under another company/identity starts empty.
+    CREATE TABLE IF NOT EXISTS conversation_messages (
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      company_id   TEXT NOT NULL,
+      user_id      TEXT NOT NULL,
+      session_id   TEXT NOT NULL,
+      message_json TEXT NOT NULL,
+      created_at   TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS conv_key ON conversation_messages (company_id, user_id, session_id, id);
+
+    -- Idempotency for inbound messages (e.g. Photon redelivering the same iMessage).
+    CREATE TABLE IF NOT EXISTS processed_messages (
+      company_id  TEXT NOT NULL,
+      user_id     TEXT NOT NULL,
+      session_id  TEXT NOT NULL,
+      message_id  TEXT NOT NULL,
+      result_json TEXT NOT NULL,
+      created_at  TEXT NOT NULL,
+      PRIMARY KEY (company_id, user_id, session_id, message_id)
+    );
+  `);
+}

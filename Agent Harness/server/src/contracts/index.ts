@@ -1,0 +1,364 @@
+/**
+ * Integration contracts.
+ *
+ * These are the ONLY things the tool layer knows about the services behind it.
+ * Today they are implemented by local mock code in `server/src/local/` (and by
+ * HTTP clients in `server/src/adapters/http/` for when the real engines exist):
+ *   - SchedulingService     -> Action Engine scheduling API
+ *   - TicketService         -> Action Engine task API
+ *   - EmployeeDirectory     -> Action Engine roster API
+ *   - CompanyProfileService -> Memory Engine
+ *   - IdentityService       -> whoever authenticates users (Photon maps phone -> userId)
+ *
+ * EVERY service call carries a `ServiceContext` whose `companyId` comes from the
+ * authenticated identity, never from model-generated tool arguments. Services
+ * must scope all reads and writes to that company.
+ *
+ * See docs/tool-contracts.md and docs/integration.md.
+ */
+
+// ───────────────────────────── Identity & request context ─────────────────────────────
+
+export type Role = "manager" | "employee";
+
+/** The authenticated (or, in the playground, simulated) person sending a message. */
+export interface Actor {
+  userId: string;
+  /** Trusted: resolved from the identity store, never from the model. */
+  companyId: string;
+  role: Role;
+  displayName: string;
+  /** Link to the roster when the user is also an employee (lets employees act on "their" tickets). */
+  employeeId?: string;
+}
+
+/** Passed to every service call. */
+export interface ServiceContext {
+  companyId: string;
+  actor: Pick<Actor, "userId" | "role" | "employeeId">;
+  /** Correlation id for logs / idempotency (e.g. the chat turn id). */
+  requestId?: string;
+}
+
+export interface IdentityService {
+  /** Returns null when the user is unknown. */
+  resolve(userId: string): Promise<Actor | null>;
+  /** Playground only: list testing identities. */
+  list(companyId?: string): Promise<Actor[]>;
+}
+
+// ───────────────────────────── Company profile (Memory Engine) ─────────────────────────────
+
+export type Weekday =
+  | "monday"
+  | "tuesday"
+  | "wednesday"
+  | "thursday"
+  | "friday"
+  | "saturday"
+  | "sunday";
+
+export interface OperatingHoursEntry {
+  day: Weekday;
+  /** "HH:MM", or null when closed that day. Days absent from the list are "not provided". */
+  open: string | null;
+  close: string | null;
+}
+
+export interface CompanyLocation {
+  name: string;
+  address: string;
+  phone?: string | null;
+}
+
+export interface CompanyPolicy {
+  /** Short machine-friendly key, e.g. "refunds", "cancellations", "time_off". */
+  topic: string;
+  title: string;
+  details: string;
+}
+
+export interface BusinessInfoItem {
+  topic: string;
+  details: string;
+}
+
+/**
+ * - fictional_demo: seeded test data, clearly not a real business.
+ * - customer_supplied: built from onboarding answers; only user-provided facts.
+ */
+export type DataClassification = "fictional_demo" | "customer_supplied";
+
+/**
+ * Stored onboarding data. `null` / empty arrays mean "not provided"; the agent
+ * must say so rather than guess.
+ */
+export interface CompanyProfile {
+  companyId: string;
+  dataClassification: DataClassification;
+  businessName: string;
+  businessType: string | null;
+  description: string | null;
+  /** IANA timezone, e.g. "America/Los_Angeles". Needed to interpret "today"/"tomorrow". */
+  timezone: string;
+  operatingHours: OperatingHoursEntry[];
+  locations: CompanyLocation[];
+  companyPolicies: CompanyPolicy[];
+  relevantBusinessInformation: BusinessInfoItem[];
+  updatedAt?: string;
+}
+
+/** Fields an onboarding conversation (or the dashboard) may set. */
+export interface CompanyProfilePatch {
+  businessName?: string;
+  businessType?: string;
+  description?: string;
+  timezone?: string;
+  operatingHours?: OperatingHoursEntry[];
+  locations?: CompanyLocation[];
+  /** Upserted by topic. */
+  companyPolicies?: CompanyPolicy[];
+  /** Upserted by topic. */
+  relevantBusinessInformation?: BusinessInfoItem[];
+}
+
+export interface CompanySummary {
+  companyId: string;
+  businessName: string;
+  businessType: string | null;
+  dataClassification: DataClassification;
+}
+
+export interface CompanyProfileService {
+  /** Returns null when no profile exists for ctx.companyId. */
+  getCompanyProfile(ctx: ServiceContext): Promise<CompanyProfile | null>;
+  /** Merge a patch into the current company's profile. Returns the new profile. */
+  updateCompanyProfile(ctx: ServiceContext, patch: CompanyProfilePatch): Promise<CompanyProfile>;
+  /** Replace the whole profile (dashboard editor). */
+  replaceCompanyProfile(ctx: ServiceContext, profile: CompanyProfile): Promise<CompanyProfile>;
+  /** Playground only. */
+  listCompanies(): Promise<CompanySummary[]>;
+}
+
+// ───────────────────────────── Roster (Action Engine) ─────────────────────────────
+
+/** A recurring weekly window when an employee can work. Times are "HH:MM" (24h). */
+export interface AvailabilityWindow {
+  day: Weekday;
+  start: string;
+  end: string;
+}
+
+export interface Employee {
+  id: string;
+  name: string;
+  role?: string;
+  /** Extra roles this person is qualified to fill (e.g. a manager who can also cover "barista"). */
+  qualifiedRoles?: string[];
+  /** Maximum hours this employee may work across the whole request (e.g. one week). */
+  maxHours: number;
+  availability: AvailabilityWindow[];
+}
+
+export type EmployeeMatch =
+  | { status: "matched"; employee: Employee }
+  | { status: "role"; role: string; employees: Employee[] }
+  | { status: "ambiguous"; candidates: Employee[] }
+  | { status: "not_found" };
+
+export interface EmployeeDirectory {
+  listEmployees(ctx: ServiceContext): Promise<Employee[]>;
+  /** Resolve "Alex", "alex kim", or a role like "manager" within the current company. */
+  resolveEmployee(ctx: ServiceContext, nameOrRole: string): Promise<EmployeeMatch>;
+}
+
+// ───────────────────────────── Scheduling (Action Engine) ─────────────────────────────
+
+export interface RoleRequirement {
+  role: string;
+  count: number;
+}
+
+/** A concrete shift. Same-day only (end must be after start). */
+export interface Shift {
+  id: string;
+  /** "YYYY-MM-DD" */
+  date: string;
+  start: string;
+  end: string;
+  requiredEmployees: number;
+  /** At least `count` of the assigned people must hold `role`. Sum of counts <= requiredEmployees. */
+  requiredRoles?: RoleRequirement[];
+  label?: string;
+}
+
+/** One-off unavailability on a specific date (e.g. "Alex is out Tuesday"). */
+export interface DateUnavailability {
+  /** Employee id or name (resolved within the current company). */
+  employee: string;
+  date: string;
+  /** Optional partial-day window; omit for the whole day. */
+  start?: string;
+  end?: string;
+}
+
+/**
+ * What a caller sends. `employees` / `shifts` are optional: when omitted the
+ * service uses the company's stored roster / weekly shift templates for
+ * `weekStart`. The agent-facing schema does NOT expose employees/shifts, so the
+ * model cannot invent a roster.
+ */
+export interface ScheduleRequest {
+  /** Monday of the week to schedule, "YYYY-MM-DD". Defaults to next Monday. */
+  weekStart?: string;
+  employees?: Employee[];
+  shifts?: Shift[];
+  unavailability?: DateUnavailability[];
+  /** Persist feasible schedules as drafts (default true). */
+  saveDraft?: boolean;
+}
+
+export interface ShiftAssignment {
+  shiftId: string;
+  date: string;
+  weekday: Weekday;
+  start: string;
+  end: string;
+  label?: string;
+  hours: number;
+  requiredEmployees: number;
+  requiredRoles?: RoleRequirement[];
+  employeeIds: string[];
+  employeeNames: string[];
+}
+
+export interface EmployeeHours {
+  employeeId: string;
+  name: string;
+  hours: number;
+  maxHours: number;
+}
+
+export interface UnfilledShift {
+  shiftId: string;
+  date: string;
+  start: string;
+  end: string;
+  label?: string;
+  required: number;
+  assigned: number;
+  /** Per-role shortfall, when the shift has role requirements. */
+  missingRoles?: { role: string; required: number; assigned: number }[];
+  reason: string;
+}
+
+export type ScheduleStatus =
+  /** Every shift fully staffed with all constraints respected. */
+  | "feasible"
+  /** Exhaustive search proved full staffing is impossible; best partial schedule returned. */
+  | "infeasible"
+  /** Search budget hit before a full schedule was found; best partial returned (not a proof). */
+  | "search_limit_reached"
+  /** Request exceeds the documented problem-size limit; nothing was solved. */
+  | "too_large";
+
+export interface ScheduleResult {
+  status: ScheduleStatus;
+  feasible: boolean;
+  message: string;
+  companyId?: string;
+  weekStart?: string;
+  /** Set when the schedule was saved as a draft. */
+  draftId?: number;
+  assignments: ShiftAssignment[];
+  totalHours: number;
+  requiredHours: number;
+  hoursByEmployee: EmployeeHours[];
+  unfilledShifts: UnfilledShift[];
+  /** Notes about inputs, e.g. which one-off unavailability was applied. */
+  notes?: string[];
+  stats: {
+    employees: number;
+    shifts: number;
+    slots: number;
+    nodesExplored: number;
+    searchComplete: boolean;
+    durationMs: number;
+  };
+}
+
+export interface ScheduleDraft {
+  id: number;
+  companyId: string;
+  status: "draft";
+  weekStart: string | null;
+  createdAt: string;
+  result: ScheduleResult;
+}
+
+export interface SchedulingService {
+  generateSchedule(ctx: ServiceContext, request: ScheduleRequest): Promise<ScheduleResult>;
+  listDrafts(ctx: ServiceContext, limit?: number): Promise<ScheduleDraft[]>;
+}
+
+// ───────────────────────────── Tickets (Action Engine) ─────────────────────────────
+
+export type TicketStatus = "open" | "in_progress" | "done";
+
+export interface Ticket {
+  id: number;
+  companyId: string;
+  title: string;
+  description: string;
+  /** Display name of the assignee (canonical employee name when resolved, else the role). */
+  assignee: string;
+  /** Set when the assignee resolved to a specific employee. */
+  assigneeEmployeeId: string | null;
+  /** "YYYY-MM-DD" or null when no due date was given. */
+  dueDate: string | null;
+  /** "HH:MM" in the company timezone, or null. */
+  dueTime: string | null;
+  status: TicketStatus;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateTicketInput {
+  title: string;
+  description?: string;
+  assignee: string;
+  assigneeEmployeeId?: string | null;
+  dueDate?: string | null;
+  dueTime?: string | null;
+  status?: TicketStatus;
+}
+
+export interface UpdateTicketInput {
+  ticketId: number;
+  status?: TicketStatus;
+  assignee?: string;
+  assigneeEmployeeId?: string | null;
+  dueDate?: string | null;
+  dueTime?: string | null;
+}
+
+export interface ListTicketsInput {
+  status?: TicketStatus;
+  assignee?: string;
+  limit?: number;
+}
+
+export interface CreateTicketResult {
+  ticket: Ticket;
+  /** True when an identical open ticket already existed and was returned instead of creating a copy. */
+  deduplicated: boolean;
+}
+
+export interface TicketService {
+  createTicket(ctx: ServiceContext, input: CreateTicketInput): Promise<CreateTicketResult>;
+  /** Returns null if the ticket doesn't exist IN THIS COMPANY. */
+  getTicket(ctx: ServiceContext, ticketId: number): Promise<Ticket | null>;
+  updateTicket(ctx: ServiceContext, input: UpdateTicketInput): Promise<Ticket | null>;
+  listTickets(ctx: ServiceContext, filter?: ListTicketsInput): Promise<Ticket[]>;
+}

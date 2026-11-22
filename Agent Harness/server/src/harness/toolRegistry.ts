@@ -1,0 +1,277 @@
+import { z } from "zod";
+import type {
+  HarnessActor,
+  LLMToolSpec,
+  ToolContext,
+  ToolErrorType,
+  ToolExecutionResult,
+  ValidationIssue,
+} from "./types";
+
+/**
+ * A tool the agent can call. Register new ones with `registry.register(defineTool({...}))`;
+ * the harness loop never needs to change.
+ */
+export interface ToolDefinition<TInput = any, TOutput = any> {
+  name: string;
+  description: string;
+  /** Zod schema for direct (dashboard / integration) calls. Also used for agent calls unless `agentInputSchema` is set. */
+  inputSchema: z.ZodType<TInput>;
+  /**
+   * Optional narrower schema for MODEL-generated calls (and the JSON schema the
+   * model sees). Use it to keep fields the model must never fill in (e.g. a
+   * roster) out of its reach.
+   */
+  agentInputSchema?: z.ZodType<Partial<TInput>>;
+  execute(input: TInput, ctx: ToolContext): Promise<TOutput> | TOutput;
+  /**
+   * Optional: what the model sees as the tool result. Defaults to JSON.stringify(output).
+   * Use it to give a small model a compact summary while the UI/trace keeps the full output.
+   */
+  formatForModel?(output: TOutput): string;
+  /** Roles allowed to use this tool. Omit = everyone. Enforced on every call AND used to hide the tool from the model. */
+  allowedRoles?: string[];
+  /** True if the tool changes state (used by the reply guard to catch false success claims). */
+  mutating?: boolean;
+  /** Optional hint so UIs know how to render the output (e.g. "schedule", "ticket"). */
+  resultKind?: string;
+  /** Optional example inputs, offered as presets in the playground's direct tool runner. */
+  examples?: { label: string; input: unknown }[];
+}
+
+/** Base class for errors a tool throws on purpose. The registry maps `code` to a structured tool error. */
+export class ToolError extends Error {
+  constructor(
+    readonly code: "invalid_input" | "permission_denied" | "not_found",
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * Input is well-formed but semantically unacceptable (e.g. not grounded in the
+ * user's request, ambiguous employee). Reported as validation_error so the model
+ * can fix the call or ask the user.
+ */
+export class ToolInputError extends ToolError {
+  constructor(message: string) {
+    super("invalid_input", message);
+  }
+}
+
+export class ToolPermissionError extends ToolError {
+  constructor(message: string) {
+    super("permission_denied", message);
+  }
+}
+
+/** Identity helper that preserves type inference between schema and execute(). */
+export function defineTool<TInput, TOutput>(
+  def: ToolDefinition<TInput, TOutput>,
+): ToolDefinition<TInput, TOutput> {
+  return def;
+}
+
+const TOOL_NAME = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
+
+/**
+ * Argument names that identify the tenant or the caller. They come from the
+ * authenticated identity only; if a model (or a direct caller) sends them they
+ * are dropped before validation and reported in the trace.
+ */
+export const TRUSTED_ARGUMENT_NAMES = ["companyId", "company_id", "company", "userId", "user_id", "actor", "role"];
+
+const ERROR_CODE_MAP: Record<string, ToolErrorType> = {
+  invalid_input: "validation_error",
+  conflict: "validation_error",
+  permission_denied: "permission_denied",
+  not_found: "not_found",
+};
+
+export class ToolRegistry {
+  private readonly tools = new Map<string, ToolDefinition>();
+
+  register(tool: ToolDefinition): this {
+    if (!TOOL_NAME.test(tool.name)) {
+      throw new Error(`Invalid tool name "${tool.name}" (letters, digits, _ and - only).`);
+    }
+    if (this.tools.has(tool.name)) {
+      throw new Error(`Tool "${tool.name}" is already registered.`);
+    }
+    this.tools.set(tool.name, tool);
+    return this;
+  }
+
+  /** Replace an existing registration (useful when swapping in a real engine at runtime). */
+  replace(tool: ToolDefinition): this {
+    this.tools.delete(tool.name);
+    return this.register(tool);
+  }
+
+  has(name: string): boolean {
+    return this.tools.has(name);
+  }
+
+  get(name: string): ToolDefinition | undefined {
+    return this.tools.get(name);
+  }
+
+  names(): string[] {
+    return [...this.tools.keys()];
+  }
+
+  isAllowed(name: string, actor: Pick<HarnessActor, "role">): boolean {
+    const tool = this.tools.get(name);
+    return !!tool && (!tool.allowedRoles || tool.allowedRoles.includes(actor.role));
+  }
+
+  /** Names of the tools this actor may use (and the ones they may not). */
+  partition(actor: Pick<HarnessActor, "role">): { allowed: string[]; denied: string[] } {
+    const allowed: string[] = [];
+    const denied: string[] = [];
+    for (const name of this.tools.keys()) (this.isAllowed(name, actor) ? allowed : denied).push(name);
+    return { allowed, denied };
+  }
+
+  /** Tool descriptions for the LLM, limited to what `actor` may use (all tools if no actor). */
+  toLLMTools(actor?: Pick<HarnessActor, "role">): LLMToolSpec[] {
+    return [...this.tools.values()]
+      .filter((t) => !actor || this.isAllowed(t.name, actor))
+      .map((t) => ({
+        name: t.name,
+        description: t.description,
+        parameters: toJsonSchema(t.agentInputSchema ?? t.inputSchema),
+      }));
+  }
+
+  /** Tool metadata for the playground UI. */
+  describe() {
+    return [...this.tools.values()].map((t) => ({
+      name: t.name,
+      description: t.description,
+      parameters: toJsonSchema(t.inputSchema),
+      agentParameters: t.agentInputSchema ? toJsonSchema(t.agentInputSchema) : undefined,
+      allowedRoles: t.allowedRoles ?? null,
+      mutating: !!t.mutating,
+      resultKind: t.resultKind,
+      examples: t.examples ?? [{ label: "Empty", input: {} }],
+    }));
+  }
+
+  /**
+   * Authorize, validate and run a tool. Never throws: every failure becomes a
+   * structured error result that can be fed back to the model and shown in the trace.
+   */
+  async execute(name: string, rawArgs: unknown, ctx: ToolContext): Promise<ToolExecutionResult> {
+    const started = performance.now();
+    const elapsed = () => Math.round(performance.now() - started);
+    const tool = this.tools.get(name);
+    const fail = (
+      errorType: ToolErrorType,
+      message: string,
+      extra: { issues?: ValidationIssue[]; hint?: string; ignoredArguments?: string[] } = {},
+    ): ToolExecutionResult => ({
+      ok: false,
+      tool: name,
+      errorType,
+      message,
+      ...(extra.issues ? { issues: extra.issues } : {}),
+      ...(extra.ignoredArguments?.length ? { ignoredArguments: extra.ignoredArguments } : {}),
+      modelContent: JSON.stringify({ error: errorType, message, ...(extra.hint ? { hint: extra.hint } : {}) }),
+      durationMs: elapsed(),
+    });
+
+    if (!tool) {
+      return fail("unknown_tool", `Unknown tool "${name}". Available tools: ${this.names().join(", ") || "(none)"}.`);
+    }
+
+    if (!this.isAllowed(name, ctx.actor)) {
+      return fail(
+        "permission_denied",
+        `The current user (role: ${ctx.actor.role}) is not allowed to use "${name}". ` +
+          `Allowed roles: ${tool.allowedRoles!.join(", ")}.`,
+        { hint: "Do not retry. Tell the user this action requires a manager." },
+      );
+    }
+
+    const { args, ignored } = stripTrustedArgs(normalizeArgs(rawArgs));
+    const schema = ctx.source === "agent" && tool.agentInputSchema ? tool.agentInputSchema : tool.inputSchema;
+    const parsed = schema.safeParse(args);
+    if (!parsed.success) {
+      const issues: ValidationIssue[] = parsed.error.issues.map((i) => ({
+        path: i.path.length ? i.path.join(".") : "(root)",
+        message: i.message,
+      }));
+      return fail(
+        "validation_error",
+        `Invalid arguments for "${name}": ${issues.map((i) => `${i.path}: ${i.message}`).join("; ")}`,
+        {
+          issues,
+          ignoredArguments: ignored,
+          hint: "Fix the arguments and call the tool again, or ask the user for the missing information.",
+        },
+      );
+    }
+
+    try {
+      const output = await tool.execute(parsed.data, ctx);
+      const modelContent = tool.formatForModel ? tool.formatForModel(output) : JSON.stringify(output);
+      return {
+        ok: true,
+        tool: name,
+        input: parsed.data,
+        output,
+        modelContent,
+        resultKind: tool.resultKind,
+        ...(ignored.length ? { ignoredArguments: ignored } : {}),
+        durationMs: elapsed(),
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const code = (err as { code?: unknown })?.code;
+      const mapped = typeof code === "string" ? ERROR_CODE_MAP[code] : undefined;
+      if (mapped) {
+        return fail(mapped, mapped === "validation_error" ? `Invalid arguments for "${name}": ${message}` : message, {
+          ignoredArguments: ignored,
+          hint:
+            mapped === "permission_denied"
+              ? "Do not retry. Explain to the user that they are not allowed to do this."
+              : "Do not guess. Fix the call only with information the user gave, or ask the user.",
+        });
+      }
+      return fail("execution_error", `Tool "${name}" failed: ${message}`, {
+        ignoredArguments: ignored,
+        hint: "The action did NOT complete. Tell the user it failed; do not claim success.",
+      });
+    }
+  }
+}
+
+/** Models sometimes send arguments as a JSON string, or null for "no arguments". */
+function normalizeArgs(raw: unknown): unknown {
+  if (raw === null || raw === undefined || raw === "") return {};
+  if (typeof raw === "string") {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return raw; // let Zod report it
+    }
+  }
+  return raw;
+}
+
+function stripTrustedArgs(args: unknown): { args: unknown; ignored: string[] } {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return { args, ignored: [] };
+  const copy = { ...(args as Record<string, unknown>) };
+  const ignored = TRUSTED_ARGUMENT_NAMES.filter((k) => k in copy);
+  for (const k of ignored) delete copy[k];
+  return { args: copy, ignored };
+}
+
+export function toJsonSchema(schema: z.ZodType): Record<string, unknown> {
+  // io: "input" => fields with defaults are not marked required.
+  const json = z.toJSONSchema(schema, { io: "input", unrepresentable: "any" }) as Record<string, unknown>;
+  delete json.$schema;
+  return json;
+}

@@ -1,0 +1,326 @@
+import { randomUUID } from "node:crypto";
+import { ToolRegistry } from "./toolRegistry";
+import { guardReply } from "./replyGuard";
+import { InMemorySessionStore, type ProcessedMessageStore, type SessionStore } from "./sessionStore";
+import type {
+  AgentTurnResult,
+  ChatMessage,
+  HarnessActor,
+  LLMClient,
+  LLMRequest,
+  LLMResponse,
+  SessionKey,
+  ToolResultSummary,
+  TraceEvent,
+  TraceEventData,
+} from "./types";
+
+/** What the app-specific context builder returns for one turn. */
+export interface TurnContext {
+  systemPrompt: string;
+  /** Shown in the trace's `context` event (company name, profile status, ...). */
+  info?: Record<string, unknown>;
+}
+
+export type ContextBuilder = (input: {
+  actor: HarnessActor;
+  sessionId: string;
+  now: Date;
+  allowedTools: string[];
+  deniedTools: string[];
+}) => Promise<TurnContext> | TurnContext;
+
+export interface AgentHarnessOptions {
+  llm: LLMClient;
+  registry: ToolRegistry;
+  /** Builds the per-turn system prompt from TRUSTED data (identity, stored profile, date). */
+  buildContext: ContextBuilder | string;
+  sessions?: SessionStore & Partial<ProcessedMessageStore>;
+  /** Max rounds of "LLM asks for tools -> harness runs them". Default 5. */
+  maxIterations?: number;
+  /** Extra attempts for LLM errors marked `retryable`. Default 1. */
+  llmRetries?: number;
+  /** Append a system note when the reply claims a success the tool results contradict. Default true. */
+  replyGuard?: boolean;
+  clock?: () => Date;
+  /** Called for every trace event as it happens (e.g. console logging). */
+  onTrace?: (sessionId: string, event: TraceEvent) => void;
+}
+
+export interface HandleMessageInput {
+  sessionId: string;
+  /** Trusted identity, resolved by the caller from authentication — never from the model. */
+  actor: HarnessActor;
+  text: string;
+  /** Optional idempotency key: the same messageId returns the stored result instead of re-running. */
+  messageId?: string;
+}
+
+const FINAL_ANSWER_NUDGE =
+  "You have reached the tool-call limit for this request. Do not call any more tools. " +
+  "Answer the user now using only the tool results above, and say clearly if something is incomplete.";
+
+/**
+ * The agent loop:
+ *   identity -> context (stored profile, permissions) -> LLM (with allowed tool schemas)
+ *   -> authorize + validate args (Zod) -> run tool with trusted companyId
+ *   -> feed result back -> ... -> reply guard -> natural-language reply.
+ */
+export class AgentHarness {
+  readonly llm: LLMClient;
+  readonly registry: ToolRegistry;
+  readonly sessions: SessionStore & Partial<ProcessedMessageStore>;
+  readonly maxIterations: number;
+  private readonly llmRetries: number;
+  private readonly replyGuard: boolean;
+  private readonly buildContext: AgentHarnessOptions["buildContext"];
+  private readonly clock: () => Date;
+  private readonly onTrace?: AgentHarnessOptions["onTrace"];
+
+  constructor(opts: AgentHarnessOptions) {
+    this.llm = opts.llm;
+    this.registry = opts.registry;
+    this.sessions = opts.sessions ?? new InMemorySessionStore();
+    this.maxIterations = opts.maxIterations ?? 5;
+    this.llmRetries = opts.llmRetries ?? 1;
+    this.replyGuard = opts.replyGuard ?? true;
+    this.buildContext = opts.buildContext;
+    this.clock = opts.clock ?? (() => new Date());
+    this.onTrace = opts.onTrace;
+  }
+
+  async handleMessage(input: HandleMessageInput): Promise<AgentTurnResult> {
+    const { sessionId, actor, text: userText, messageId } = input;
+    const key: SessionKey = { companyId: actor.companyId, userId: actor.userId, sessionId };
+    const turnId = randomUUID();
+    const turnStarted = performance.now();
+    const now = this.clock();
+    const trace: TraceEvent[] = [];
+    const record = (data: TraceEventData) => {
+      const event = { seq: trace.length + 1, timestamp: new Date().toISOString(), ...data } as TraceEvent;
+      trace.push(event);
+      this.onTrace?.(sessionId, event);
+    };
+
+    if (messageId && this.sessions.getProcessed) {
+      const previous = this.sessions.getProcessed(key, messageId);
+      if (previous) {
+        return {
+          ...previous,
+          replayed: true,
+          trace: [
+            ...previous.trace,
+            { seq: previous.trace.length + 1, timestamp: new Date().toISOString(), type: "turn_replayed", messageId },
+          ],
+        };
+      }
+    }
+
+    const toolResults: ToolResultSummary[] = [];
+    const turnMessages: ChatMessage[] = [{ role: "user", content: userText }];
+    let iterations = 0;
+    let reply: string | undefined;
+    const finish = (failed: boolean, finalReply: string): AgentTurnResult => ({
+      sessionId,
+      turnId,
+      actor,
+      reply: finalReply,
+      iterations,
+      trace,
+      toolResults,
+      durationMs: Math.round(performance.now() - turnStarted),
+      failed,
+    });
+
+    record({ type: "user_message", content: userText });
+
+    try {
+      const { allowed, denied } = this.registry.partition(actor);
+      const history = this.sessions.get(key);
+      const ctx =
+        typeof this.buildContext === "string"
+          ? { systemPrompt: this.buildContext }
+          : await this.buildContext({ actor, sessionId, now, allowedTools: allowed, deniedTools: denied });
+      record({
+        type: "context",
+        actor,
+        sessionId,
+        allowedTools: allowed,
+        deniedTools: denied,
+        historyMessages: history.length,
+        systemPromptChars: ctx.systemPrompt.length,
+        info: ctx.info ?? {},
+      });
+
+      const lastAssistant = [...history].reverse().find((m) => m.role === "assistant" && !m.toolCalls?.length);
+      const conversation = {
+        userMessage: userText,
+        lastAssistantMessage: lastAssistant?.content,
+        priorUserMessages: history.filter((m) => m.role === "user").map((m) => m.content),
+      };
+      const tools = this.registry.toLLMTools(actor);
+      const buildMessages = (): ChatMessage[] => [
+        { role: "system", content: ctx.systemPrompt },
+        ...history,
+        ...turnMessages,
+      ];
+
+      for (let round = 1; round <= this.maxIterations; round++) {
+        iterations++;
+        const messages = buildMessages();
+        record({
+          type: "llm_request",
+          iteration: iterations,
+          messageCount: messages.length,
+          tools: tools.map((t) => t.name),
+        });
+        const started = performance.now();
+        const response = await this.chatWithRetry({ messages, tools }, iterations, record);
+        const toolCalls = response.toolCalls.map((c, idx) => ({
+          ...c,
+          id: c.id || `call_${iterations}_${idx + 1}`,
+        }));
+        record({
+          type: "llm_response",
+          iteration: iterations,
+          content: response.content,
+          toolCalls: toolCalls.map(({ id, name, arguments: a }) => ({ id, name, arguments: a })),
+          durationMs: Math.round(performance.now() - started),
+          meta: response.meta,
+        });
+
+        if (toolCalls.length === 0) {
+          reply = response.content.trim() || "(The model returned an empty response.)";
+          break;
+        }
+
+        turnMessages.push({ role: "assistant", content: response.content, toolCalls });
+
+        // Run requested tools sequentially (order can matter, e.g. create then list).
+        for (const call of toolCalls) {
+          record({ type: "tool_call", iteration: iterations, callId: call.id, tool: call.name, arguments: call.arguments });
+          const result = await this.registry.execute(call.name, call.arguments, {
+            sessionId,
+            now,
+            actor,
+            source: "agent",
+            turnId,
+            conversation,
+          });
+          if (result.ok) {
+            record({
+              type: "tool_result",
+              iteration: iterations,
+              callId: call.id,
+              tool: call.name,
+              input: result.input,
+              output: result.output,
+              resultKind: result.resultKind,
+              ignoredArguments: result.ignoredArguments,
+              durationMs: result.durationMs,
+            });
+            toolResults.push({
+              callId: call.id,
+              tool: call.name,
+              ok: true,
+              resultKind: result.resultKind,
+              input: result.input,
+              output: result.output,
+            });
+          } else {
+            record({
+              type: "tool_error",
+              iteration: iterations,
+              callId: call.id,
+              tool: call.name,
+              errorType: result.errorType,
+              message: result.message,
+              issues: result.issues,
+              ignoredArguments: result.ignoredArguments,
+              durationMs: result.durationMs,
+            });
+            toolResults.push({
+              callId: call.id,
+              tool: call.name,
+              ok: false,
+              errorType: result.errorType,
+              error: result.message,
+            });
+          }
+          turnMessages.push({ role: "tool", content: result.modelContent, toolName: call.name, toolCallId: call.id });
+        }
+      }
+
+      if (reply === undefined) {
+        record({ type: "max_iterations_reached", iterations: this.maxIterations });
+        iterations++;
+        const messages: ChatMessage[] = [...buildMessages(), { role: "system", content: FINAL_ANSWER_NUDGE }];
+        record({ type: "llm_request", iteration: iterations, messageCount: messages.length, tools: [] });
+        const started = performance.now();
+        const response = await this.chatWithRetry({ messages, tools: [] }, iterations, record);
+        record({
+          type: "llm_response",
+          iteration: iterations,
+          content: response.content,
+          toolCalls: [],
+          durationMs: Math.round(performance.now() - started),
+          meta: response.meta,
+        });
+        reply =
+          response.content.trim() ||
+          `I stopped after ${this.maxIterations} rounds of tool calls without a final answer.`;
+      }
+
+      if (this.replyGuard) {
+        const guarded = guardReply(reply, toolResults, (t) => !!this.registry.get(t)?.mutating);
+        if (guarded.reason) {
+          record({ type: "reply_guard", reason: guarded.reason, originalReply: reply });
+          reply = guarded.reply;
+        }
+      }
+
+      turnMessages.push({ role: "assistant", content: reply });
+      record({ type: "final_response", content: reply, totalDurationMs: Math.round(performance.now() - turnStarted) });
+      this.sessions.append(key, turnMessages);
+      const result = finish(false, reply);
+      if (messageId && this.sessions.putProcessed) this.sessions.putProcessed(key, messageId, result);
+      return result;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      record({ type: "error", message });
+      // The failed turn is not persisted, so a transient LLM outage doesn't pollute context.
+      // Note: tools that already ran in this turn DID run; toolResults reports them.
+      const done = toolResults.filter((r) => r.ok && this.registry.get(r.tool)?.mutating).map((r) => r.tool);
+      return finish(
+        true,
+        `Sorry, the agent hit an error: ${message}` +
+          (done.length ? ` (Before the error, these actions completed: ${done.join(", ")}.)` : ""),
+      );
+    }
+  }
+
+  resetSession(key: SessionKey): void {
+    this.sessions.reset(key);
+  }
+
+  private async chatWithRetry(
+    req: LLMRequest,
+    iteration: number,
+    record: (e: TraceEventData) => void,
+  ): Promise<LLMResponse> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.llm.chat(req);
+      } catch (err) {
+        const retryable = (err as { retryable?: unknown })?.retryable === true;
+        if (!retryable || attempt >= this.llmRetries) throw err;
+        record({
+          type: "llm_retry",
+          iteration,
+          attempt: attempt + 1,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+}

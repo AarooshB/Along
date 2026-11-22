@@ -1,0 +1,161 @@
+{
+  "_notice": "FICTIONAL DEMONSTRATION DATA. Harbor Lane Café is not a real business. Names, addresses and phone numbers are invented.",
+  "profile": {
+    "companyId": "harbor-lane-cafe",
+    "dataClassification": "fictional_demo",
+    "businessName": "Harbor Lane Café",
+    "businessType": "Independent coffee shop and bakery (dine-in, takeaway, small catering orders)",
+    "description": "Neighborhood coffee shop serving espresso drinks, drip coffee and pastries baked on site each morning. Seats 28.",
+    "timezone": "America/Los_Angeles",
+    "operatingHours": [
+      { "day": "monday", "open": "06:30", "close": "17:00" },
+      { "day": "tuesday", "open": "06:30", "close": "17:00" },
+      { "day": "wednesday", "open": "06:30", "close": "17:00" },
+      { "day": "thursday", "open": "06:30", "close": "17:00" },
+      { "day": "friday", "open": "06:30", "close": "17:00" },
+      { "day": "saturday", "open": "07:30", "close": "16:00" },
+      { "day": "sunday", "open": "07:30", "close": "16:00" }
+    ],
+    "locations": [
+      {
+        "name": "Harbor Lane",
+        "address": "214 Harbor Lane, Port Alder, CA 95001 (fictional)",
+        "phone": "(555) 010-2214"
+      }
+    ],
+    "companyPolicies": [
+      {
+        "topic": "refunds",
+        "title": "Refunds",
+        "details": "Customers may get a full refund or a remake on any drink or food item within 30 minutes of purchase, no receipt required."
+      },
+      {
+        "topic": "shift_swaps",
+        "title": "Shift swaps",
+        "details": "Employees may swap shifts with a coworker if a shift manager approves at least 24 hours in advance."
+      },
+      {
+        "topic": "time_off",
+        "title": "Time off",
+        "details": "Submit time-off requests at least 2 weeks ahead. Requests are approved first-come, first-served; holidays need 4 weeks' notice."
+      },
+      {
+        "topic": "breaks",
+        "title": "Breaks",
+        "details": "Shifts of 5 hours or more include a paid 15-minute break and an unpaid 30-minute meal break."
+      },
+      {
+        "topic": "opening_procedure",
+        "title": "Opening procedure",
+        "details": "The morning shift arrives 30 minutes before opening: turn on and calibrate the espresso machines, bake the par-baked pastries, log fridge temperatures, count the cash drawer ($150 float)."
+      },
+      {
+        "topic": "closing_procedure",
+        "title": "Closing procedure",
+        "details": "After close: backflush and clean espresso machines, wipe and sanitize all surfaces, log fridge temperatures, count the drawer and drop cash in the safe, take out trash and recycling. Closing takes about 30 minutes."
+      },
+      {
+        "topic": "inventory",
+        "title": "Inventory",
+        "details": "Shift managers count milk, beans, cups and lids every Monday and Thursday morning. Orders go to the roaster by 2 pm the same day. Anything below par goes on the restock list."
+      },
+      {
+        "topic": "food_safety",
+        "title": "Food safety",
+        "details": "All staff must hold a current food handler card. Fridge temperatures are logged at opening and closing."
+      }
+    ],
+    "relevantBusinessInformation": [
+      { "topic": "catering", "details": "Catering orders over $200 require 48 hours' notice and a 50% deposit." },
+      { "topic": "staffing_rule", "details": "Every shift needs at least one shift manager on duty." },
+      { "topic": "wifi", "details": "Free customer Wi-Fi; password is printed on receipts." }
+    ]
+  },
+  "employees": [
+    {
+      "id": "cafe-1", "name": "Maya Chen", "role": "Shift Manager", "qualifiedRoles": ["Barista"], "maxHours": 40,
+      "availability": [
+        { "day": "monday", "start": "06:00", "end": "17:30" },
+        { "day": "tuesday", "start": "06:00", "end": "17:30" },
+        { "day": "wednesday", "start": "06:00", "end": "17:30" },
+        { "day": "thursday", "start": "06:00", "end": "17:30" },
+        { "day": "friday", "start": "06:00", "end": "17:30" }
+      ]
+    },
+    {
+      "id": "cafe-2", "name": "Jordan Ruiz", "role": "Shift Manager", "qualifiedRoles": ["Barista"], "maxHours": 32,
+      "availability": [
+        { "day": "wednesday", "start": "06:00", "end": "17:30" },
+        { "day": "thursday", "start": "06:00", "end": "17:30" },
+        { "day": "friday", "start": "06:00", "end": "17:30" },
+        { "day": "saturday", "start": "07:00", "end": "16:30" },
+        { "day": "sunday", "start": "07:00", "end": "16:30" }
+      ]
+    },
+    {
+      "id": "cafe-3", "name": "Priya Patel", "role": "Barista", "maxHours": 30,
+      "availability": [
+        { "day": "monday", "start": "06:00", "end": "17:30" },
+        { "day": "tuesday", "start": "06:00", "end": "17:30" },
+        { "day": "wednesday", "start": "06:00", "end": "17:30" },
+        { "day": "saturday", "start": "07:00", "end": "16:30" },
+        { "day": "sunday", "start": "07:00", "end": "16:30" }
+      ]
+    },
+    {
+      "id": "cafe-4", "name": "Sam Okafor", "role": "Barista", "maxHours": 25,
+      "availability": [
+        { "day": "tuesday", "start": "06:00", "end": "17:30" },
+        { "day": "thursday", "start": "06:00", "end": "17:30" },
+        { "day": "friday", "start": "12:00", "end": "17:30" },
+        { "day": "saturday", "start": "07:00", "end": "16:30" },
+        { "day": "sunday", "start": "07:00", "end": "16:30" }
+      ]
+    },
+    {
+      "id": "cafe-5", "name": "Lena Novak", "role": "Barista", "maxHours": 20,
+      "availability": [
+        { "day": "monday", "start": "06:00", "end": "12:00" },
+        { "day": "wednesday", "start": "06:00", "end": "12:00" },
+        { "day": "thursday", "start": "06:00", "end": "12:00" },
+        { "day": "friday", "start": "06:00", "end": "12:00" },
+        { "day": "sunday", "start": "07:00", "end": "16:30" }
+      ]
+    },
+    {
+      "id": "cafe-6", "name": "Theo Martins", "role": "Barista", "qualifiedRoles": ["Shift Manager"], "maxHours": 24,
+      "availability": [
+        { "day": "monday", "start": "12:00", "end": "17:30" },
+        { "day": "tuesday", "start": "12:00", "end": "17:30" },
+        { "day": "saturday", "start": "07:00", "end": "16:30" },
+        { "day": "sunday", "start": "07:00", "end": "16:30" }
+      ]
+    }
+  ],
+  "shiftTemplates": [
+    {
+      "label": "Morning", "days": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+      "start": "06:00", "end": "12:00", "requiredEmployees": 2,
+      "requiredRoles": [{ "role": "Shift Manager", "count": 1 }, { "role": "Barista", "count": 1 }]
+    },
+    {
+      "label": "Evening", "days": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+      "start": "12:00", "end": "17:30", "requiredEmployees": 2,
+      "requiredRoles": [{ "role": "Shift Manager", "count": 1 }, { "role": "Barista", "count": 1 }]
+    },
+    {
+      "label": "Weekend morning", "days": ["saturday", "sunday"],
+      "start": "07:00", "end": "12:00", "requiredEmployees": 2,
+      "requiredRoles": [{ "role": "Shift Manager", "count": 1 }, { "role": "Barista", "count": 1 }]
+    },
+    {
+      "label": "Weekend evening", "days": ["saturday", "sunday"],
+      "start": "12:00", "end": "16:30", "requiredEmployees": 2,
+      "requiredRoles": [{ "role": "Shift Manager", "count": 1 }, { "role": "Barista", "count": 1 }]
+    }
+  ],
+  "testUsers": [
+    { "userId": "cafe-manager", "displayName": "Maya Chen (Shift Manager)", "role": "manager", "employeeId": "cafe-1" },
+    { "userId": "cafe-employee", "displayName": "Lena Novak (Barista)", "role": "employee", "employeeId": "cafe-5" }
+  ]
+}

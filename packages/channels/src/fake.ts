@@ -164,4 +164,12 @@ export class FakeAdapter implements ChannelAdapter {
   clearSent(): void {
     this.sent.length = 0;
   }
+
+  /** Forgets everything, as if newly constructed. For test isolation. */
+  reset(): void {
+    this.sent.length = 0;
+    this.byKey.clear();
+    this.failures = [];
+    this.sendAttempts = 0;
+  }
 }

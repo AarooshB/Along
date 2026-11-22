@@ -52,7 +52,7 @@ export async function runFastPath(turn: Turn, answer: Answer): Promise<string | 
   const candidates = targets.filter((p) => promptAccepts(p, answer));
   if (candidates.length === 1) return answerPrompt(turn, candidates[0]!, answer);
   if (candidates.length === 0) {
-    await turn.reply(copy.disambiguate(targets.map((p) => p.summary)));
+    await turn.reply(copy.unmatchedAnswer(targets.map((p) => p.summary)));
     return 'fast_path_unmatched_answer';
   }
 

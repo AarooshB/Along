@@ -7,3 +7,12 @@ export {
   type AdminDb,
 } from './admin';
 export * as schema from './schema';
+export {
+  seedTenant,
+  seedDemo,
+  DEMO,
+  type DemoSeed,
+  type SeededTenant,
+  type TenantSpec,
+  type PersonSpec,
+} from './seed';

@@ -23,6 +23,8 @@ export const copy = {
   replyNumber: (max: number) => `Please reply with a number from 1 to ${max}.`,
   disambiguate: (labels: string[]) =>
     `Which one are you answering?\n${labels.map((l, i) => `${i + 1}) ${l}`).join('\n')}\nReply with the number.`,
+  unmatchedAnswer: (labels: string[]) =>
+    `Sorry, I didn't catch that. These are waiting on you:\n${labels.map((l, i) => `${i + 1}) ${l}`).join('\n')}\nReply YES or NO and I'll ask which one.`,
   noLongerOpen: () => `That one isn't open anymore, so there's nothing to answer.`,
 
   // coverage

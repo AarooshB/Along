@@ -14,7 +14,7 @@ import {
   type ImessageOutcome,
 } from "./api";
 import { ChatPanel, type ChatEntry } from "./components/ChatPanel";
-import { ImessageSimulator } from "./components/ImessageSimulator";
+import { ImessageStudio } from "./components/ImessageStudio";
 import { ResultsPanel } from "./components/ResultsPanel";
 import { SchedulePlanner } from "./components/SchedulePlanner";
 import { ScenarioPanel, type ScenarioRun } from "./components/ScenarioPanel";
@@ -35,7 +35,7 @@ export function App() {
       return "cafe-manager";
     }
   });
-  const [view, setView] = useState<"playground" | "schedule">("playground");
+  const [view, setView] = useState<"playground" | "schedule" | "imessage">("playground");
   const activeUser = useRef(userId);
   activeUser.current = userId;
   const [sessionId, setSessionId] = useState(newSessionId);
@@ -47,7 +47,7 @@ export function App() {
   const [schedule, setSchedule] = useState<ScheduleResult | null>(null);
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [profile, setProfile] = useState<ProfileResponse | null>(null);
-  const [middleTab, setMiddleTab] = useState<"trace" | "runner" | "scenarios" | "imessage">("trace");
+  const [middleTab, setMiddleTab] = useState<"trace" | "runner" | "scenarios">("trace");
   const [flash, setFlash] = useState<string | null>(null);
   const [scenarioRuns, setScenarioRuns] = useState<Record<string, ScenarioRun>>({});
 
@@ -331,12 +331,22 @@ export function App() {
           onClick={() => setView("playground")}>Playground</button>
         <button className={`tab ${view === "schedule" ? "active" : ""}`} aria-current={view === "schedule" ? "page" : undefined}
           onClick={() => setView("schedule")}>Schedule Planner</button>
+        <button className={`tab ${view === "imessage" ? "active" : ""}`} aria-current={view === "imessage" ? "page" : undefined}
+          onClick={() => setView("imessage")}>iMessage</button>
       </nav>
 
-      {view === "schedule" ? (
+      {view === "imessage" ? (
+        <ImessageStudio
+          companyId={actor?.companyId}
+          companyName={company?.businessName ?? ""}
+          identities={identities}
+          onOutcome={onImessage}
+          openPlanner={() => setView("schedule")}
+        />
+      ) : view === "schedule" ? (
         <SchedulePlanner key={userId} actor={actor} schedule={scopedSchedule}
           turns={scopedTurns.filter((turn) => turn.events.some((e) =>
-            e.type === "tool_call" && ["generate_schedule", "validate_schedule", "get_schedule", "schedule_from_messages"].includes(e.tool)))}
+            e.type === "tool_call" && ["generate_schedule", "validate_schedule", "get_schedule", "schedule_from_messages", "schedule_from_staff_texts"].includes(e.tool)))}
           onResult={onDirectResult}
           onSchedule={(result) => {
             if (activeUser.current !== userId) return;
@@ -366,9 +376,6 @@ export function App() {
             <button className={middleTab === "scenarios" ? "tab active" : "tab"} onClick={() => setMiddleTab("scenarios")}>
               Test scenarios
             </button>
-            <button className={middleTab === "imessage" ? "tab active" : "tab"} onClick={() => setMiddleTab("imessage")}>
-              iMessage
-            </button>
             {middleTab === "trace" && scopedTurns.length > 0 && (
               <button className="link" onClick={() => setTurns((all) => all.filter((turn) => turn.userId !== userId))}>
                 clear
@@ -377,11 +384,6 @@ export function App() {
           </div>
           {middleTab === "trace" && <TracePanel turns={scopedTurns} />}
           {middleTab === "runner" && <ToolRunner key={userId} tools={tools} actor={actor} onResult={onDirectResult} />}
-          {middleTab === "imessage" && (
-            <div className="scroll">
-              <ImessageSimulator companyId={actor?.companyId} viewer={actor} onOutcome={onImessage} />
-            </div>
-          )}
           {middleTab === "scenarios" && (
             <ScenarioPanel
               busy={busy}

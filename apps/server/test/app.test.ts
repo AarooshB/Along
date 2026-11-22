@@ -14,6 +14,7 @@ function stubDb(): Database {
         address === '+13105550100' ? { tenantId: TENANT, channelLineId: 'line' } : null,
       ),
     tenantsWithDueOutbound: () => Promise.resolve([]),
+    tenantsWithOpenTickets: () => Promise.resolve([]),
     withTenant: (_t, fn) =>
       fn({
         insertInboundMessage: (m: { providerMessageId: string }) => {

@@ -1,11 +1,16 @@
 import { AdapterRegistry, FakeAdapter, type RawWebhook, type SentRecord } from '@along/channels';
 import { loadConfig } from '@along/config';
 import {
+  KeywordOverlapDetector,
   ManualClock,
   RuleBasedRouter,
+  RuleBasedTicketExtractor,
+  advanceClock,
   dispatchDue,
+  pollingScheduler,
   processInbound,
   receiveWebhook,
+  runTicketSweep,
   silentLogger,
   type PipelineDeps,
   type TenantStore,
@@ -16,7 +21,7 @@ import { sql } from 'drizzle-orm';
 /** Monday 2026-11-23, noon in Los Angeles. Outside quiet hours. */
 export const MONDAY_NOON = new Date('2026-11-23T12:00:00-08:00');
 
-export type PersonKey = 'dana' | 'maria' | 'sam' | 'jordan' | 'alex';
+export type PersonKey = 'dana' | 'maria' | 'sam' | 'jordan' | 'alex' | 'morgan';
 /** A seeded person, or a raw phone number. */
 type Who = PersonKey | (string & Record<never, never>);
 
@@ -45,6 +50,10 @@ export function createHarness() {
     clock,
     logger: silentLogger,
     routerConfidenceThreshold: config.ROUTER_CONFIDENCE_THRESHOLD,
+    ticketExtractor: new RuleBasedTicketExtractor(),
+    duplicateDetector: new KeywordOverlapDetector(),
+    // Tests drive timers with the sweep (via advance), as the simulator does.
+    ticketScheduler: pollingScheduler,
   };
   let seed: DemoSeed | undefined;
 
@@ -98,6 +107,24 @@ export function createHarness() {
     },
 
     dispatch: () => dispatchDue(deps),
+
+    /**
+     * Moves the clock forward, firing every ticket timer, digest and deferred message at its
+     * own time on the way. Returns what reached any phone meanwhile.
+     */
+    async advance(ms: number): Promise<SentRecord[]> {
+      const before = adapter.sent.length;
+      await advanceClock({ ...deps }, clock, ms, [demo().tenantId, demo().neighbor.tenantId]);
+      return adapter.sent.slice(before);
+    },
+
+    /** Runs the ticket sweep (timers + digests) and the dispatcher at the current time. */
+    async sweep(): Promise<SentRecord[]> {
+      const before = adapter.sent.length;
+      await runTicketSweep(deps);
+      await dispatchDue(deps);
+      return adapter.sent.slice(before);
+    },
 
     /** Messages a person has received, as plain text. */
     inbox(who: Who): string[] {

@@ -3,7 +3,10 @@ import { AdapterRegistry, FakeAdapter } from '@along/channels';
 import { loadConfig } from '@along/config';
 import {
   InboundQueue,
+  KeywordOverlapDetector,
   RuleBasedRouter,
+  RuleBasedTicketExtractor,
+  pollingScheduler,
   consoleLogger,
   dispatchDue,
   processInbound,
@@ -32,6 +35,9 @@ const deps: PipelineDeps = {
   clock: systemClock,
   logger,
   routerConfidenceThreshold: config.ROUTER_CONFIDENCE_THRESHOLD,
+  ticketExtractor: new RuleBasedTicketExtractor(),
+  duplicateDetector: new KeywordOverlapDetector(),
+  ticketScheduler: pollingScheduler,
 };
 
 let dispatching = false;

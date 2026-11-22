@@ -3,7 +3,10 @@ import { AdapterRegistry, FakeAdapter, type RawWebhook, type SentRecord } from '
 import { loadConfig } from '@along/config';
 import {
   ManualClock,
+  KeywordOverlapDetector,
   RuleBasedRouter,
+  RuleBasedTicketExtractor,
+  pollingScheduler,
   dispatchDue,
   formatShift,
   processInbound,
@@ -52,6 +55,9 @@ const deps: PipelineDeps = {
   clock,
   logger: silentLogger,
   routerConfidenceThreshold: config.ROUTER_CONFIDENCE_THRESHOLD,
+  ticketExtractor: new RuleBasedTicketExtractor(),
+  duplicateDetector: new KeywordOverlapDetector(),
+  ticketScheduler: pollingScheduler,
 };
 
 const localNow = () => format(new TZDate(clock.now().getTime(), tz), 'EEE MMM d, h:mm a');

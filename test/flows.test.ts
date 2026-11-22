@@ -71,12 +71,14 @@ describe('message flows', () => {
     expect(h.inbox('dana').at(-1)).toBe("Done. I've let Jordan and Maria know.");
   });
 
+  // Milestone T: "we are almost out of markers" used to be the unknown-intent example; it is
+  // now a ticket (see tickets-capture.test.ts), so this uses a message nothing handles.
   it('unknown intent: escalates to the owner', async () => {
-    const res = await h.text('jordan', 'we are almost out of markers');
+    const res = await h.text('jordan', 'my cousin wants to apply to work here');
     expect(res.outcomes).toEqual(['escalated']);
     expect(h.inbox('jordan')).toEqual([copy.escalationAck('Dana')]);
     expect(h.inbox('dana')).toEqual([
-      copy.escalationToOwner('Jordan', 'we are almost out of markers'),
+      copy.escalationToOwner('Jordan', 'my cousin wants to apply to work here'),
     ]);
     const esc = (await requests()).find((r) => r.type === 'escalation');
     expect(esc).toMatchObject({ state: 'pending_manager', details: { reason: 'low_confidence' } });

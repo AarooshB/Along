@@ -1,3 +1,4 @@
 node_modules/
 .env
 cache/
+reports/*-mock.md

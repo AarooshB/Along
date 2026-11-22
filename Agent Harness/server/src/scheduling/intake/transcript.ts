@@ -11,6 +11,7 @@
  * sentAt is the thread's own wall-clock time written as "YYYY-MM-DDTHH:MM:00" WITHOUT an offset
  * (no timezone conversion). validate reads the date part of such a value as the local date.
  */
+import { INLINE_CHAT_CHARS } from "./limits";
 import type { IntakeMessage, IntakeMessageInput } from "./types";
 
 const NAME_WORD = String.raw`[\p{L}][\p{L}'’.\-]*`;
@@ -167,11 +168,28 @@ export function normalizeMessages(input: IntakeMessageInput[]): IntakeMessage[] 
 }
 
 export function looksLikeThread(text: string): boolean {
-  const speakers: string[] = [];
+  let firstSpeaker: string | undefined;
+  let count = 0;
   for (const line of text.split(/\r?\n/)) {
-    const start = line.trim() ? parseLineStart(line) : null;
-    if (start) speakers.push(start.speaker.toLowerCase());
+    const start = parseLineStart(line);
+    if (!start) continue;
+    const speaker = start.speaker.toLowerCase();
+    firstSpeaker ??= speaker;
+    if (++count >= 3 || speaker !== firstSpeaker) return true;
   }
-  if (speakers.length < 2) return false;
-  return new Set(speakers).size >= 2 || speakers.length >= 3;
+  return false;
+}
+
+export function threadPreamble(text: string): string {
+  const lines = text.split(/\r?\n/);
+  const firstMessage = lines.findIndex((line) => parseLineStart(line) !== null);
+  return firstMessage < 0 ? "" : lines.slice(0, firstMessage).join("\n").trim();
+}
+
+/** The routing model needs the manager's request. The tool reads the entire original thread. */
+export function projectScheduleThread(text: string): string {
+  if (text.length <= INLINE_CHAT_CHARS || !looksLikeThread(text)) return text;
+  const preamble = threadPreamble(text).slice(0, INLINE_CHAT_CHARS / 2);
+  return [preamble, "[Staff message thread. The full transcript is available through schedule_from_messages.]"]
+    .filter(Boolean).join("\n\n");
 }

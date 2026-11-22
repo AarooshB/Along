@@ -318,7 +318,8 @@ export function validateCandidates(
   const kept: (Omit<ExtractedConstraint, "id"> | null)[] = [];
   const slotByKey = new Map<string, number>();
   for (const c of candidates) {
-    const result = validateOne(c, byIndex.get(c.messageIndex), ctx, messages.filter((m) => m.index < c.messageIndex));
+    const prior = SAME_AS_RE.test(c.evidence.replace(/^\W+/, "")) ? messages.filter((m) => m.index < c.messageIndex) : [];
+    const result = validateOne(c, byIndex.get(c.messageIndex), ctx, prior);
     const who = result.employeeId ?? `ref:${result.employeeRef.toLowerCase()}`;
     const key = [result.kind, who, result.date ?? result.weekday ?? "", result.start ?? "", result.end ?? ""].join("|");
     const slot = slotByKey.get(key);
@@ -348,6 +349,7 @@ export function buildQuestions(constraints: ExtractedConstraint[]): IntakeQuesti
       const who = c.speaker ?? "Someone";
       const reason = c.reason ?? "please confirm";
       const ask = / could be /.test(reason) ? "Which one?" : "Should this apply?";
-      return { messageIndex: c.messageIndex, text: `${who} said "${c.evidence}" — ${reason}. ${ask}` };
+      const quote = c.evidence.length > 500 ? `${c.evidence.slice(0, 500)}…` : c.evidence;
+      return { messageIndex: c.messageIndex, text: `${who} said "${quote}" — ${reason}. ${ask}` };
     });
 }

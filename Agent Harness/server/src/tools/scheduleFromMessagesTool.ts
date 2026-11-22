@@ -4,10 +4,11 @@ import { ServiceError } from "../contracts/errors";
 import { schedulePeriodSchema } from "../contracts/schemas";
 import { defineTool } from "../harness/toolRegistry";
 import {
-  describeConstraint, intakeMessageInputSchema, type DroppedConstraint, type IntakeService,
+  describeConstraint, intakeMessagesSchema, intakeTextSchema, type DroppedConstraint, type IntakeService,
 } from "../scheduling/intake/service";
+import { INLINE_CHAT_CHARS } from "../scheduling/intake/limits";
 import type { IntakeResult } from "../scheduling/intake/types";
-import { looksLikeThread } from "../scheduling/intake";
+import { looksLikeThread, threadPreamble } from "../scheduling/intake/transcript";
 import { serviceCtx } from "./common";
 import { summarizeSchedule } from "./scheduleTool";
 
@@ -15,8 +16,8 @@ export const SCHEDULE_FROM_MESSAGES = "schedule_from_messages";
 
 /** Direct (dashboard/integration) input. The model only sees the period fields. */
 const directInputSchema = schedulePeriodSchema.extend({
-  text: z.string().trim().min(1).max(20_000).optional().describe("Pasted message thread or a manager's request."),
-  messages: z.array(intakeMessageInputSchema).min(1).max(200).optional().describe("Structured messages {speaker,text,sentAt?}."),
+  text: intakeTextSchema.optional().describe("Pasted message thread or a manager's request."),
+  messages: intakeMessagesSchema.optional().describe("Structured messages {speaker,text,sentAt?}."),
   useModel: z.boolean().optional().describe("Set false to use only the deterministic rules."),
   confirmedConstraintIds: z.array(z.string().min(1).max(100)).max(500).optional()
     .describe("needs_confirmation constraint ids the manager approved."),
@@ -57,7 +58,10 @@ export function createScheduleFromMessagesTool(intake: IntakeService) {
       }
       // The model may only choose the period when the user named it; otherwise use the
       // default (next Monday–Sunday). Live qwen picked a Thursday-start week for "saturday".
-      const period = fromAgent && !periodNamed(text ?? "", input.weekStart)
+      const periodText = fromAgent && text && text.length > INLINE_CHAT_CHARS && looksLikeThread(text)
+        ? threadPreamble(text)
+        : text ?? "";
+      const period = fromAgent && !periodNamed(periodText, input.weekStart)
         ? { weekStart: undefined, periodEnd: undefined }
         : { weekStart: input.weekStart, periodEnd: input.periodEnd };
       const result = await intake.analyze(service, {
@@ -78,13 +82,17 @@ export function createScheduleFromMessagesTool(intake: IntakeService) {
 }
 
 export function summarizeIntake(out: ScheduleFromMessagesOutput): string {
-  const applied = out.intake.constraints.filter((c) => c.status === "apply" && !out.dropped.some((d) => d.id === c.id));
+  const dropped = new Set(out.dropped.map((d) => d.id));
+  const applied = out.intake.constraints.filter((c) => c.status === "apply" && !dropped.has(c.id));
   const rejected = out.intake.constraints.filter((c) => c.status === "rejected");
   return JSON.stringify({
-    applied: applied.map(describeConstraint),
-    questions: out.intake.questions.map((q) => q.text),
+    appliedCount: applied.length,
+    applied: applied.slice(0, 8).map(describeConstraint),
+    questionCount: out.intake.questions.length,
+    questions: out.intake.questions.slice(0, 5).map((q) => q.text.slice(0, 240)),
     rejected: rejected.length,
-    rejectedReasons: rejected.slice(0, 5).map((c) => `${c.evidence}: ${c.reason ?? "not applied"}`),
+    rejectedReasons: rejected.slice(0, 5).map((c) => `${c.evidence.slice(0, 120)}: ${c.reason ?? "not applied"}`),
+    ...(out.intake.model.error ? { partialReview: "The model could not review the whole thread." } : {}),
     schedule: JSON.parse(summarizeSchedule(out.schedule)),
   });
 }

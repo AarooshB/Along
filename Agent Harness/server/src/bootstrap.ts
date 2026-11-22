@@ -20,6 +20,7 @@ import { SqliteSessionStore } from "./local/sqliteSessionStore";
 import { SqliteTicketService } from "./local/sqliteTicketService";
 import { createHttpServices } from "./adapters/http";
 import { SchedulingApi } from "./adapters/scheduling";
+import { projectScheduleThread } from "./scheduling/intake/transcript";
 import { createIntakeService, type IntakeService } from "./scheduling/intake/service";
 import { registerDefaultTools, type Services } from "./tools";
 import { checkSchedulingReply } from "./tools/scheduleTool";
@@ -143,6 +144,9 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     llmRetries: config.llmRetries,
     checkToolReply: checkSchedulingReply,
     focusTools: focusScheduleTools,
+    projectUserMessage: projectScheduleThread,
+    // Budget serialized bytes conservatively and leave room for completion tokens.
+    promptBudgetBytes: config.ollama.numCtx * 1.5,
     sessions: new SqliteSessionStore(db, 40, clock),
     buildContext: createContextBuilder({
       companyProfile: services.companyProfile,

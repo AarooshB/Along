@@ -915,7 +915,7 @@ function analyzeClause(evidence: string, sentenceHedge: boolean, refs: string[],
 /** Constraints a "same as Priya" / "me too" reply refers to: that person's (or the previous speaker's) own ones. */
 function copyFrom(tracked: Tracked[], msg: IntakeMessage, name: string | undefined): RawCandidate[] {
   const me = (msg.speaker ?? "").toLowerCase();
-  const own = tracked.filter((t) => t.cand.employeeRef === "self" && t.cand.messageIndex < msg.index && t.speaker !== me);
+  const own = tracked.filter((t) => t.cand.origin === "rule" && t.cand.employeeRef === "self" && t.cand.messageIndex < msg.index && t.speaker !== me);
   const source = name
     ? own.filter((t) => t.speaker.split(/\s+/).includes(name.toLowerCase()))
     : own;
@@ -926,11 +926,18 @@ function copyFrom(tracked: Tracked[], msg: IntakeMessage, name: string | undefin
 export function extractWithRules(
   messages: IntakeMessage[],
   ctx: IntakeContext,
+  modelCandidates: RawCandidate[] = [],
 ): { candidates: RawCandidate[]; uncovered: IntakeMessage[]; cancelledMessageIndexes: number[] } {
   const subjects = new SubjectReader(ctx);
   let tracked: Tracked[] = [];
   const uncovered: IntakeMessage[] = [];
   const cancelled = new Set<number>();
+  const modelByMessage = new Map<number, RawCandidate[]>();
+  for (const candidate of modelCandidates) {
+    const list = modelByMessage.get(candidate.messageIndex) ?? [];
+    list.push(candidate);
+    modelByMessage.set(candidate.messageIndex, list);
+  }
 
   for (const msg of messages) {
     const speaker = (msg.speaker ?? "").toLowerCase();
@@ -990,7 +997,9 @@ export function extractWithRules(
         // "actually I can't work Sunday instead": drop this person's absences from their previous message.
         const keys = new Set(refs.map((r) => personKey(r, msg.speaker, ctx)));
         const earlier = tracked.filter((t) => t.cand.kind === "unavailable" && t.speaker === speaker && keys.has(t.personKey) && t.cand.messageIndex < msg.index);
-        const last = Math.max(-1, ...earlier.map((t) => t.cand.messageIndex));
+        // A model proposal must not change which earlier rule-based absence gets replaced.
+        const ruleLast = earlier.reduce((last, t) => t.cand.origin === "rule" ? Math.max(last, t.cand.messageIndex) : last, -1);
+        const last = ruleLast >= 0 ? ruleLast : earlier.reduce((index, t) => Math.max(index, t.cand.messageIndex), -1);
         tracked = tracked.filter((t) => {
           const drop = earlier.includes(t) && t.cand.messageIndex === last;
           if (drop) cancelled.add(t.cand.messageIndex);
@@ -1016,6 +1025,9 @@ export function extractWithRules(
       if (!result.handled && (SCHEDULING_VOCAB_RE.test(evidence) || extractDays(evidence, ctx.period).days.length > 0)) {
         missed = true;
       }
+    }
+    for (const cand of modelByMessage.get(msg.index) ?? []) {
+      tracked.push({ cand, speaker, personKey: personKey(cand.employeeRef, msg.speaker, ctx), dayKey: dayKey(cand, ctx.period) });
     }
     if (missed) uncovered.push(msg);
   }

@@ -15,6 +15,7 @@ import { dateSchema, endTimeSchema, weekdaySchema } from "../../contracts/schema
 import type { LLMClient } from "../../harness/types";
 import { addDays, dateInTimezone, nextMonday } from "../../util/dates";
 import { looksLikeThread, runIntake, toScheduleRequest } from "./index";
+import { MAX_INTAKE_CHARS, MAX_INTAKE_CONSTRAINTS, MAX_INTAKE_MESSAGES } from "./limits";
 import { createModelExtractor } from "./modelExtractor";
 import type { ExtractedConstraint, IntakeContext, IntakeMessageInput, IntakeMode, IntakeResult } from "./types";
 
@@ -74,11 +75,15 @@ export const intakeMessageInputSchema = z.strictObject({
   text: z.string().min(1).max(4000),
   sentAt: z.string().max(64).optional(),
 });
+export const intakeTextSchema = z.string().trim().min(1).max(MAX_INTAKE_CHARS);
+export const intakeMessagesSchema = z.array(intakeMessageInputSchema).min(1).max(MAX_INTAKE_MESSAGES)
+  .refine((messages) => messages.reduce((total, message) => total + message.text.length, 0) <= MAX_INTAKE_CHARS,
+    `Staff messages may contain up to ${MAX_INTAKE_CHARS} characters in total.`);
 
 export const analyzeBodySchema = z.strictObject({
   mode: intakeModeSchema.optional(),
-  text: z.string().trim().min(1).max(20_000).optional(),
-  messages: z.array(intakeMessageInputSchema).min(1).max(200).optional(),
+  text: intakeTextSchema.optional(),
+  messages: intakeMessagesSchema.optional(),
   weekStart: dateSchema.optional(),
   periodEnd: dateSchema.optional(),
   useModel: z.boolean().optional(),
@@ -94,7 +99,7 @@ const constraintSchema = z.object({
   employeeName: z.string().max(160).optional(),
   messageIndex: z.number().int().min(0),
   speaker: z.string().max(200).nullable(),
-  evidence: z.string().min(1).max(4000),
+  evidence: z.string().min(1).max(MAX_INTAKE_CHARS),
   date: dateSchema.optional(),
   weekday: weekdaySchema.optional(),
   start: endTimeSchema.optional(),
@@ -108,12 +113,12 @@ export const intakeResultSchema = z.object({
     index: z.number().int().min(0),
     speaker: z.string().max(200).nullable(),
     sentAt: z.string().max(64).optional(),
-    text: z.string().max(20_000),
-  })).max(500),
+    text: z.string().max(MAX_INTAKE_CHARS),
+  })).max(MAX_INTAKE_MESSAGES),
   period: z.object({ weekStart: dateSchema, periodEnd: dateSchema }),
-  constraints: z.array(constraintSchema).max(500),
-  questions: z.array(z.object({ messageIndex: z.number().int().nullable(), text: z.string().max(2000) })).max(500),
-  ignoredMessageIndexes: z.array(z.number().int()).max(500),
+  constraints: z.array(constraintSchema).max(MAX_INTAKE_CONSTRAINTS),
+  questions: z.array(z.object({ messageIndex: z.number().int().nullable(), text: z.string().max(2000) })).max(MAX_INTAKE_CONSTRAINTS),
+  ignoredMessageIndexes: z.array(z.number().int()).max(MAX_INTAKE_MESSAGES),
   /** Ignored by generate (rebuilt server-side). */
   request: z.unknown().optional(),
   model: z.object({ used: z.boolean(), messagesSent: z.number().int(), error: z.string().optional() }),
@@ -140,6 +145,10 @@ export function createIntakeService(opts: IntakeServiceOptions): IntakeService {
       managerOnly(ctx);
       if (!input.text?.trim() && !input.messages?.length) {
         throw new ServiceError("invalid_input", "Paste the staff messages or provide them as a list.");
+      }
+      if ((input.text && !intakeTextSchema.safeParse(input.text).success) ||
+          (input.messages && !intakeMessagesSchema.safeParse(input.messages).success)) {
+        throw new ServiceError("invalid_input", `Paste up to ${MAX_INTAKE_MESSAGES} messages and ${MAX_INTAKE_CHARS} characters at a time.`);
       }
       const profile = await opts.companyProfile.getCompanyProfile(ctx);
       if (!profile || profile.companyId !== ctx.companyId) {
@@ -180,12 +189,13 @@ export function createIntakeService(opts: IntakeServiceOptions): IntakeService {
       managerOnly(ctx);
       const employees = await roster(ctx);
       const byId = new Map(employees.map((e) => [e.id, e]));
+      const byMessageIndex = new Map(intake.messages.map((m) => [m.index, m]));
       const confirmed = new Set(confirmedConstraintIds);
       const dropped: DroppedConstraint[] = [];
       const used: ExtractedConstraint[] = [];
       for (const c of intake.constraints) {
         if (c.status !== "apply" && !confirmed.has(c.id)) continue;
-        const reason = rejectReason(c, intake, byId);
+        const reason = rejectReason(c, byMessageIndex, byId);
         if (reason) {
           dropped.push({ id: c.id, reason });
           continue;
@@ -200,11 +210,11 @@ export function createIntakeService(opts: IntakeServiceOptions): IntakeService {
 }
 
 /** Re-check a client-supplied constraint before it is used. Returns why it must be dropped, if so. */
-function rejectReason(c: ExtractedConstraint, intake: IntakeResultInput, roster: Map<string, Employee>): string | undefined {
+function rejectReason(c: ExtractedConstraint, messages: Map<number, IntakeResult["messages"][number]>, roster: Map<string, Employee>): string | undefined {
   if (c.status === "rejected") return "Rejected constraints are never applied.";
   if (c.kind === "swap_or_cover") return "Swap and cover offers are never applied automatically.";
   if (!c.employeeId || !roster.has(c.employeeId)) return "The employee is not on this company's roster.";
-  const message = intake.messages.find((m) => m.index === c.messageIndex);
+  const message = messages.get(c.messageIndex);
   if (!message) return "The source message is missing.";
   if (!c.evidence.trim() || !message.text.includes(c.evidence)) return "The evidence is not a quote from the source message.";
   return undefined;

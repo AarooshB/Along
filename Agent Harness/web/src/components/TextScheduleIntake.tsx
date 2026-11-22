@@ -394,7 +394,7 @@ function IntakeReview({ intake, confirmed, onToggle, usedModel, generating, onGe
           {intake.period.weekStart} → {intake.period.periodEnd} · {intake.messages.length} message{intake.messages.length === 1 ? "" : "s"}
         </span>
         {intake.model.error ? (
-          <span className="small warn-text">Qwen failed ({intake.model.error}); showing rule-based results only.</span>
+          <span className="small warn-text">Qwen could not review the whole thread ({intake.model.error}). Review the constraints before generating.</span>
         ) : intake.model.used ? (
           <span className="small muted"><span className="origin model">model</span> Qwen read {intake.model.messagesSent} unclear message{intake.model.messagesSent === 1 ? "" : "s"}.</span>
         ) : usedModel ? (

@@ -14,12 +14,16 @@ import { schedulePeriodSchema } from "./contracts/schemas";
 import { isServiceError } from "./contracts/errors";
 import { missingProfileFields } from "./context/profileText";
 import { OllamaClient } from "./llm/ollamaClient";
+import { INLINE_CHAT_CHARS, MAX_INTAKE_CHARS } from "./scheduling/intake/limits";
+import { looksLikeThread } from "./scheduling/intake/transcript";
 import { analyzeBodySchema, generateBodySchema } from "./scheduling/intake/service";
 
 const chatBody = z.object({
   userId: z.string().min(1).max(100),
   sessionId: z.string().min(1).max(100),
-  message: z.string().trim().min(1).max(4000),
+  message: z.string().trim().min(1).max(MAX_INTAKE_CHARS)
+    .refine((text) => text.length <= INLINE_CHAT_CHARS || looksLikeThread(text),
+      "Long chat messages must be staff threads with lines labeled by speaker."),
   messageId: z.string().min(1).max(200).optional(),
 });
 
@@ -117,7 +121,7 @@ export function createApp(rt: Runtime) {
   app.post("/api/chat", async (req, res) => {
     const body = chatBody.safeParse(req.body);
     if (!body.success) {
-      res.status(400).json({ error: "Body must be { userId, sessionId, message, messageId? }" });
+      res.status(400).json({ error: body.error.issues.map((issue) => issue.message).join(". ") });
       return;
     }
     const result = await rt.chat(body.data);

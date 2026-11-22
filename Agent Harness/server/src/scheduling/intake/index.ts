@@ -1,3 +1,5 @@
+import { ServiceError } from "../../contracts/errors";
+import { MAX_INTAKE_CONSTRAINTS, MAX_INTAKE_MESSAGES } from "./limits";
 import { extractWithRules } from "./rules";
 import { toScheduleRequest } from "./request";
 import { normalizeMessages, parseThread } from "./transcript";
@@ -57,6 +59,9 @@ export async function runIntake(
   modelExtractor?: ModelExtractor,
 ): Promise<IntakeResult> {
   const messages = intakeMessages(input, ctx);
+  if (messages.length > MAX_INTAKE_MESSAGES) {
+    throw new ServiceError("invalid_input", `Use at most ${MAX_INTAKE_MESSAGES} messages per schedule analysis.`);
+  }
   const rules = extractWithRules(messages, ctx);
   const model: IntakeResult["model"] = { used: false, messagesSent: 0 };
   let modelCandidates: RawCandidate[] = [];
@@ -67,7 +72,8 @@ export async function runIntake(
       .filter((c) => c.status === "rejected" && PARSE_FAILURE_RE.test(c.reason ?? ""))
       .map((c) => c.messageIndex),
   );
-  const uncoveredMessages = messages.filter((m) => parseFailures.has(m.index) || rules.uncovered.some((u) => u.index === m.index));
+  const uncoveredIndexes = new Set(rules.uncovered.map((m) => m.index));
+  const uncoveredMessages = messages.filter((m) => parseFailures.has(m.index) || uncoveredIndexes.has(m.index));
 
   if (modelExtractor && uncoveredMessages.length > 0) {
     model.used = true;
@@ -75,7 +81,7 @@ export async function runIntake(
     try {
       const allowed = new Set(uncoveredMessages.map((m) => m.index));
       const ruleKeys = new Set(rules.candidates.map(candidateKey));
-      modelCandidates = (await modelExtractor(uncoveredMessages, ctx))
+      modelCandidates = (await modelExtractor(uncoveredMessages, ctx, (error) => { model.error ??= error; }))
         .filter((c) => allowed.has(c.messageIndex))
         .map((c): RawCandidate => ({ ...c, origin: "model" }))
         .filter((c) => !ruleKeys.has(candidateKey(c)));
@@ -84,9 +90,15 @@ export async function runIntake(
     }
   }
 
-  const candidates = [...rules.candidates, ...modelCandidates].sort((a, b) => a.messageIndex - b.messageIndex);
+  // Reconcile both rule and model proposals in message order. A correction near
+  // the end of a thread must be able to withdraw an absence found by the model.
+  const reconciled = modelCandidates.length ? extractWithRules(messages, ctx, modelCandidates) : rules;
+  const candidates = reconciled.candidates;
   const constraints = validateCandidates(candidates, messages, ctx);
-  const withCandidates = new Set([...candidates.map((c) => c.messageIndex), ...rules.cancelledMessageIndexes]);
+  if (constraints.length > MAX_INTAKE_CONSTRAINTS) {
+    throw new ServiceError("invalid_input", `Use a smaller date range or thread with at most ${MAX_INTAKE_CONSTRAINTS} scheduling statements.`);
+  }
+  const withCandidates = new Set([...candidates.map((c) => c.messageIndex), ...reconciled.cancelledMessageIndexes]);
   const uncovered = new Set(uncoveredMessages.map((m) => m.index));
 
   return {

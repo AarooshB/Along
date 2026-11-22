@@ -20,12 +20,14 @@ import {
   type StoredInboundMessage,
   type Tenant,
   type TenantStore,
+  type TicketStore,
   type User,
   type UserRole,
 } from '@along/core';
-import { and, asc, eq, gt, gte, inArray, isNull, lt, lte, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, gte, inArray, isNull, lt, lte, min, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Tx } from './client';
+import { DrizzleTicketStore } from './ticket-store';
 import {
   approvals,
   auditLog,
@@ -67,6 +69,7 @@ const toPrompt = (r: PromptRow, outboundProviderMessageId: string | null): Pendi
   userId: r.userId,
   kind: r.kind,
   requestId: r.requestId,
+  ticketId: r.ticketId,
   question: r.question,
   summary: r.summary,
   options: optionsSchema.parse(r.options),
@@ -113,10 +116,22 @@ const hhmm = (t: string) => t.slice(0, 5);
  * guarantee; every query also filters on tenant_id explicitly as defense in depth.
  */
 export class DrizzleTenantStore implements TenantStore {
+  readonly tickets: TicketStore;
+
   constructor(
     private readonly tx: Tx,
     readonly tenantId: string,
-  ) {}
+  ) {
+    this.tickets = new DrizzleTicketStore(tx, tenantId, (ids) => this.getPrompts(ids), toUser);
+  }
+
+  private async getPrompts(ids: string[]): Promise<PendingPrompt[]> {
+    if (ids.length === 0) return [];
+    const rows = await this.promptQuery()
+      .where(and(eq(pendingPrompts.tenantId, this.tenantId), inArray(pendingPrompts.id, ids)))
+      .orderBy(asc(pendingPrompts.createdAt), asc(pendingPrompts.id));
+    return rows.map((r) => toPrompt(r.p, r.providerId));
+  }
 
   async getTenant(): Promise<Tenant> {
     const [r] = await this.tx.select().from(tenants).where(eq(tenants.id, this.tenantId));
@@ -129,6 +144,11 @@ export class DrizzleTenantStore implements TenantStore {
       quietHoursEnd: hhmm(r.quietHoursEnd),
       trustRampStart: r.trustRampStart,
       createdAt: r.createdAt,
+      opensAt: hhmm(r.opensAt),
+      closesAt: hhmm(r.closesAt),
+      businessDays: r.businessDays,
+      locations: r.locations,
+      ticketPingCap: r.ticketPingCap,
     };
   }
 
@@ -333,6 +353,7 @@ export class DrizzleTenantStore implements TenantStore {
         userId: p.userId,
         kind: p.kind,
         requestId: p.requestId,
+        ticketId: p.ticketId ?? null,
         question: p.question,
         summary: p.summary,
         options: p.options,
@@ -600,6 +621,19 @@ export class DrizzleTenantStore implements TenantStore {
         ),
       );
     return r?.n ?? 0;
+  }
+
+  async nextScheduledOutboundAt(): Promise<Date | null> {
+    const [r] = await this.tx
+      .select({ at: min(outboundMessages.sendAfter) })
+      .from(outboundMessages)
+      .where(
+        and(
+          eq(outboundMessages.tenantId, this.tenantId),
+          inArray(outboundMessages.status, ['queued', 'scheduled']),
+        ),
+      );
+    return r?.at ?? null;
   }
 
   async listOutbound(): Promise<OutboundRecord[]> {

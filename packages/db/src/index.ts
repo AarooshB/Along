@@ -11,6 +11,7 @@ export {
   seedTenant,
   seedDemo,
   DEMO,
+  NEIGHBOR,
   type DemoSeed,
   type SeededTenant,
   type TenantSpec,

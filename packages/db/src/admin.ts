@@ -30,8 +30,9 @@ export async function runMigrations(url: string): Promise<void> {
 /** Removes all rows from every application table (keeps schema and migrations). */
 export async function truncateAll(db: AdminDb): Promise<void> {
   await db.execute(sql`
-    TRUNCATE audit_log, approvals, pending_prompts, outbound_messages, requests,
-      shift_assignments, shifts, messages, conversations, autonomy_rules, users,
-      channel_lines, tenants RESTART IDENTITY CASCADE
+    TRUNCATE audit_log, ticket_events, ticket_routing_rules, ticket_reminder_policies,
+      approvals, pending_prompts, tickets, outbound_messages, requests, shift_assignments,
+      shifts, messages, conversations, autonomy_rules, users, channel_lines, tenants
+      RESTART IDENTITY CASCADE
   `);
 }

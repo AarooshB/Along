@@ -55,6 +55,11 @@ export function createDatabase(url: string, opts: { max?: number } = {}): DbHand
       );
       return rows.map((r) => tenantRowSchema.parse(r).tenant_id);
     },
+
+    async tenantsWithOpenTickets() {
+      const rows = await drz.execute(sql`select t as tenant_id from tenants_with_open_tickets() t`);
+      return rows.map((r) => tenantRowSchema.parse(r).tenant_id);
+    },
   };
 
   return { db, close: () => client.end({ timeout: 5 }) };

@@ -1,4 +1,11 @@
-import { formatShift, type ConsentStatus, type UserRole } from '@along/core';
+import {
+  DEFAULT_REMINDER_POLICIES,
+  TICKET_PRIORITIES,
+  formatShift,
+  type ConsentStatus,
+  type TicketCategory,
+  type UserRole,
+} from '@along/core';
 import { TZDate } from '@date-fns/tz';
 import type { AdminDb } from './admin';
 import {
@@ -11,6 +18,8 @@ import {
   shiftAssignments,
   shifts,
   tenants,
+  ticketReminderPolicies,
+  ticketRoutingRules,
   users,
 } from './schema';
 
@@ -21,6 +30,8 @@ export interface PersonSpec {
   role: UserRole;
   isMinor?: boolean;
   consent?: ConsentStatus;
+  /** For a tutoring company, the subjects someone can teach. */
+  qualifications?: string[];
 }
 
 export interface TenantSpec {
@@ -30,7 +41,15 @@ export interface TenantSpec {
   provider?: string;
   quietHoursStart?: string;
   quietHoursEnd?: string;
+  opensAt?: string;
+  closesAt?: string;
+  businessDays?: number[];
+  locations?: string[];
+  /** Ticket numbering continues after this (the next ticket is this + 1). */
+  lastTicketNumber?: number;
   people: PersonSpec[];
+  /** Ticket category → person key. */
+  routing?: Partial<Record<TicketCategory, string>>;
 }
 
 export interface SeededPerson {
@@ -61,6 +80,11 @@ export async function seedTenant(db: AdminDb, spec: TenantSpec, now: Date): Prom
       timezone: spec.timezone,
       quietHoursStart: spec.quietHoursStart ?? '21:00',
       quietHoursEnd: spec.quietHoursEnd ?? '08:00',
+      opensAt: spec.opensAt ?? '09:00',
+      closesAt: spec.closesAt ?? '18:00',
+      businessDays: spec.businessDays ?? [1, 2, 3, 4, 5],
+      locations: spec.locations ?? [],
+      nextTicketNumber: spec.lastTicketNumber ?? 0,
       trustRampStart: now,
       createdAt: now,
     })
@@ -84,13 +108,31 @@ export async function seedTenant(db: AdminDb, spec: TenantSpec, now: Date): Prom
         isMinor: p.isMinor ?? false,
         consentStatus: p.consent ?? 'opted_in',
         consentUpdatedAt: p.consent === 'pending' ? null : now,
-        qualifications: p.role === 'employee' ? ['tutor'] : [],
+        qualifications: p.qualifications ?? (p.role === 'employee' ? ['tutor'] : []),
         // Stable ordering for listUsers().
         createdAt: new Date(now.getTime() + i),
       })
       .returning();
     if (!u) throw new Error('seed: user insert failed');
     people[p.key] = { id: u.id, name: u.name, phone: u.phone, role: u.role };
+  }
+
+  // Default reminder policies per priority (editable per tenant later).
+  await db.insert(ticketReminderPolicies).values(
+    TICKET_PRIORITIES.map((priority) => ({
+      tenantId: tenant.id,
+      ...DEFAULT_REMINDER_POLICIES[priority],
+    })),
+  );
+  const routes = Object.entries(spec.routing ?? {});
+  if (routes.length) {
+    await db.insert(ticketRoutingRules).values(
+      routes.map(([category, key]) => {
+        const person = people[key];
+        if (!person) throw new Error(`seed: routing to unknown person ${key}`);
+        return { tenantId: tenant.id, category: category as TicketCategory, assigneeId: person.id };
+      }),
+    );
   }
   return {
     tenantId: tenant.id,
@@ -101,15 +143,43 @@ export async function seedTenant(db: AdminDb, spec: TenantSpec, now: Date): Prom
   };
 }
 
+/**
+ * The demo tutoring company (our first vertical). Dana manages day to day; Morgan owns it.
+ * Tutors' subjects are their qualifications. Open Mon–Sat; the owner does admin from 9.
+ */
 export const DEMO = {
   tenantName: 'Brightside Tutoring',
   timezone: 'America/Los_Angeles',
   lineAddress: '+13105550100',
+  opensAt: '09:00',
+  closesAt: '20:00',
+  businessDays: [1, 2, 3, 4, 5, 6],
+  locations: ['Room 1', 'Room 2', 'Room 3', 'Front desk'],
+  // Pretend history, so the first new ticket is #14 (the design partner's example).
+  lastTicketNumber: 13,
   people: [
-    { key: 'dana', name: 'Dana', phone: '+13105550101', role: 'owner' },
-    { key: 'maria', name: 'Maria', phone: '+13105550102', role: 'employee' },
-    { key: 'sam', name: 'Sam', phone: '+13105550103', role: 'employee' },
-    { key: 'jordan', name: 'Jordan', phone: '+13105550104', role: 'employee' },
+    { key: 'dana', name: 'Dana', phone: '+13105550101', role: 'manager' },
+    {
+      key: 'maria',
+      name: 'Maria',
+      phone: '+13105550102',
+      role: 'employee',
+      qualifications: ['math', 'algebra 2', 'geometry'],
+    },
+    {
+      key: 'sam',
+      name: 'Sam',
+      phone: '+13105550103',
+      role: 'employee',
+      qualifications: ['sat prep', 'english', 'essay writing'],
+    },
+    {
+      key: 'jordan',
+      name: 'Jordan',
+      phone: '+13105550104',
+      role: 'employee',
+      qualifications: ['chemistry', 'physics', 'math'],
+    },
     // A minor who hasn't replied to the opt-in yet.
     {
       key: 'alex',
@@ -118,9 +188,42 @@ export const DEMO = {
       role: 'employee',
       isMinor: true,
       consent: 'pending',
+      qualifications: ['math', 'spanish'],
+    },
+    { key: 'morgan', name: 'Morgan', phone: '+13105550106', role: 'owner' },
+  ] satisfies PersonSpec[],
+  routing: {
+    supplies: 'dana',
+    student_family: 'dana',
+    equipment: 'morgan',
+    facilities: 'morgan',
+  } satisfies TenantSpec['routing'],
+} as const;
+
+/** A second, unrelated tenant, for cross-tenant isolation checks. */
+export const NEIGHBOR = {
+  tenantName: 'Lakeside Learning',
+  timezone: 'America/New_York',
+  lineAddress: '+16175550100',
+  people: [
+    { key: 'olu', name: 'Olu', phone: '+16175550101', role: 'owner' },
+    {
+      key: 'kim',
+      name: 'Kim',
+      phone: '+16175550102',
+      role: 'employee',
+      qualifications: ['reading'],
     },
   ] satisfies PersonSpec[],
 } as const;
+
+/** Copies `as const` person specs into mutable PersonSpecs. */
+const people = (
+  ps: readonly (Omit<PersonSpec, 'qualifications'> & { qualifications?: readonly string[] })[],
+): PersonSpec[] =>
+  ps.map(({ qualifications, ...p }) =>
+    qualifications ? { ...p, qualifications: [...qualifications] } : { ...p },
+  );
 
 /** Who works the two 3–7 PM slots each weekday, and the Saturday 10–2 slot. */
 const ROTA: Record<number, string[]> = {
@@ -136,12 +239,14 @@ export interface DemoSeed extends SeededTenant {
   coverageRequestId: string;
   coveragePromptId: string;
   coverageShiftId: string;
+  /** The second tenant (Lakeside Learning). */
+  neighbor: SeededTenant;
 }
 
 /**
- * The demo tutoring center: owner Dana, four tutors (Alex is a minor, not yet opted in),
- * one week of shifts starting today, and one open coverage offer to Maria for one of
- * Jordan's shifts.
+ * The demo tutoring company: manager Dana, owner Morgan, four tutors (Alex is a minor, not
+ * yet opted in), rooms, ticket routing, one week of shifts starting today, one open coverage
+ * offer to Maria for one of Jordan's shifts, and a small second tenant.
  */
 export async function seedDemo(db: AdminDb, now: Date): Promise<DemoSeed> {
   const t = await seedTenant(
@@ -150,7 +255,23 @@ export async function seedDemo(db: AdminDb, now: Date): Promise<DemoSeed> {
       name: DEMO.tenantName,
       timezone: DEMO.timezone,
       lineAddress: DEMO.lineAddress,
-      people: [...DEMO.people],
+      opensAt: DEMO.opensAt,
+      closesAt: DEMO.closesAt,
+      businessDays: [...DEMO.businessDays],
+      locations: [...DEMO.locations],
+      lastTicketNumber: DEMO.lastTicketNumber,
+      people: people(DEMO.people),
+      routing: DEMO.routing,
+    },
+    now,
+  );
+  const neighbor = await seedTenant(
+    db,
+    {
+      name: NEIGHBOR.tenantName,
+      timezone: NEIGHBOR.timezone,
+      lineAddress: NEIGHBOR.lineAddress,
+      people: people(NEIGHBOR.people),
     },
     now,
   );
@@ -324,6 +445,7 @@ export async function seedDemo(db: AdminDb, now: Date): Promise<DemoSeed> {
 
   return {
     ...t,
+    neighbor,
     coverageRequestId: req.id,
     coveragePromptId: prompt.id,
     coverageShiftId: pick.shiftId,

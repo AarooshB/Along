@@ -1,5 +1,6 @@
 import {
   APPROVAL_DECISIONS,
+  AUTONOMY_ACTIONS,
   AUTONOMY_LEVELS,
   CONSENT_STATUSES,
   MESSAGE_DIRECTIONS,
@@ -9,6 +10,10 @@ import {
   PROMPT_STATUSES,
   REQUEST_STATES,
   REQUEST_TYPES,
+  TICKET_CATEGORIES,
+  TICKET_EVENT_TYPES,
+  TICKET_PRIORITIES,
+  TICKET_STATUSES,
   URGENCIES,
   USER_ROLES,
 } from '@along/core';
@@ -16,12 +21,14 @@ import { sql } from 'drizzle-orm';
 import {
   bigserial,
   boolean,
+  check,
   foreignKey,
   index,
   integer,
   jsonb,
   pgEnum,
   pgTable,
+  smallint,
   text,
   time,
   timestamp,
@@ -48,6 +55,11 @@ export const autonomyLevel = pgEnum('autonomy_level', AUTONOMY_LEVELS);
 export const outboundStatus = pgEnum('outbound_status', OUTBOUND_STATUSES);
 export const outboundPurpose = pgEnum('outbound_purpose', OUTBOUND_PURPOSES);
 export const urgency = pgEnum('urgency', URGENCIES);
+export const autonomyAction = pgEnum('autonomy_action', AUTONOMY_ACTIONS);
+export const ticketStatus = pgEnum('ticket_status', TICKET_STATUSES);
+export const ticketPriority = pgEnum('ticket_priority', TICKET_PRIORITIES);
+export const ticketCategory = pgEnum('ticket_category', TICKET_CATEGORIES);
+export const ticketEventType = pgEnum('ticket_event_type', TICKET_EVENT_TYPES);
 
 export const tenants = pgTable('tenants', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -57,6 +69,21 @@ export const tenants = pgTable('tenants', {
   quietHoursEnd: time('quiet_hours_end').notNull().default('08:00'),
   trustRampStart: ts('trust_ramp_start'),
   createdAt: createdAt(),
+  // Milestone T
+  opensAt: time('opens_at').notNull().default('09:00'),
+  closesAt: time('closes_at').notNull().default('18:00'),
+  /** ISO weekdays, 1 = Monday. */
+  businessDays: smallint('business_days')
+    .array()
+    .notNull()
+    .default(sql`'{1,2,3,4,5}'::smallint[]`),
+  locations: text('locations')
+    .array()
+    .notNull()
+    .default(sql`'{}'::text[]`),
+  ticketPingCap: integer('ticket_ping_cap').notNull().default(6),
+  /** Last ticket number handed out; incremented under a row lock. */
+  nextTicketNumber: integer('next_ticket_number').notNull().default(0),
 });
 
 export const users = pgTable(
@@ -146,6 +173,7 @@ export const messages = pgTable(
   (t) => [
     // Global, not per tenant: dedupe happens before we trust anything else in the payload.
     unique('messages_provider_message_uq').on(t.provider, t.providerMessageId),
+    unique().on(t.tenantId, t.id),
     index('messages_conversation_idx').on(t.tenantId, t.conversationId, t.occurredAt),
     foreignKey({
       columns: [t.tenantId, t.channelLineId],
@@ -277,6 +305,64 @@ export const outboundMessages = pgTable(
   ],
 );
 
+export const tickets = pgTable(
+  'tickets',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    tenantId: uuid('tenant_id').notNull(),
+    number: integer('number').notNull(),
+    title: text('title').notNull(),
+    details: text('details').notNull().default(''),
+    location: text('location'),
+    category: ticketCategory('category').notNull(),
+    priority: ticketPriority('priority').notNull(),
+    status: ticketStatus('status').notNull().default('open'),
+    createdBy: uuid('created_by').notNull(),
+    assigneeId: uuid('assignee_id'),
+    sourceMessageId: uuid('source_message_id'),
+    dueAt: ts('due_at'),
+    snoozedUntil: ts('snoozed_until'),
+    reminderCount: integer('reminder_count').notNull().default(0),
+    lastRemindedAt: ts('last_reminded_at'),
+    resolvedBy: uuid('resolved_by'),
+    resolutionNote: text('resolution_note'),
+    mergedIntoTicketId: uuid('merged_into_ticket_id'),
+    // Scheduling state (see core/tickets/policy.ts).
+    version: integer('version').notNull().default(1),
+    timerAt: ts('timer_at'),
+    reminderAnchorAt: ts('reminder_anchor_at').notNull(),
+    reminderStep: integer('reminder_step').notNull().default(0),
+    escalatedAt: ts('escalated_at'),
+    dueRemindedAt: ts('due_reminded_at'),
+    heldForDigestAt: ts('held_for_digest_at'),
+    lastDigestMentionAt: ts('last_digest_mention_at'),
+    snoozeResumeStatus: ticketStatus('snooze_resume_status'),
+    createdAt: createdAt(),
+    updatedAt: ts('updated_at').notNull().defaultNow(),
+  },
+  (t) => [
+    unique('tickets_tenant_number_uq').on(t.tenantId, t.number),
+    unique().on(t.tenantId, t.id),
+    check('tickets_number_positive', sql`${t.number} > 0`),
+    index('tickets_status_idx').on(t.tenantId, t.status),
+    index('tickets_assignee_idx').on(t.tenantId, t.assigneeId),
+    index('tickets_timer_idx')
+      .on(t.tenantId, t.timerAt)
+      .where(sql`timer_at is not null`),
+    foreignKey({ columns: [t.tenantId, t.createdBy], foreignColumns: [users.tenantId, users.id] }),
+    foreignKey({ columns: [t.tenantId, t.assigneeId], foreignColumns: [users.tenantId, users.id] }),
+    foreignKey({ columns: [t.tenantId, t.resolvedBy], foreignColumns: [users.tenantId, users.id] }),
+    foreignKey({
+      columns: [t.tenantId, t.sourceMessageId],
+      foreignColumns: [messages.tenantId, messages.id],
+    }),
+    foreignKey({
+      columns: [t.tenantId, t.mergedIntoTicketId],
+      foreignColumns: [t.tenantId, t.id],
+    }),
+  ],
+);
+
 export const pendingPrompts = pgTable(
   'pending_prompts',
   {
@@ -285,6 +371,7 @@ export const pendingPrompts = pgTable(
     userId: uuid('user_id').notNull(),
     kind: promptKind('kind').notNull(),
     requestId: uuid('request_id'),
+    ticketId: uuid('ticket_id'),
     question: text('question').notNull(),
     summary: text('summary').notNull(),
     options: jsonb('options')
@@ -308,6 +395,13 @@ export const pendingPrompts = pgTable(
       foreignColumns: [requests.tenantId, requests.id],
     }),
     foreignKey({
+      columns: [t.tenantId, t.ticketId],
+      foreignColumns: [tickets.tenantId, tickets.id],
+    }),
+    index('pending_prompts_ticket_idx')
+      .on(t.tenantId, t.ticketId)
+      .where(sql`status = 'open' and ticket_id is not null`),
+    foreignKey({
       columns: [t.tenantId, t.outboundMessageId],
       foreignColumns: [outboundMessages.tenantId, outboundMessages.id],
     }),
@@ -321,7 +415,7 @@ export const autonomyRules = pgTable(
     tenantId: uuid('tenant_id')
       .notNull()
       .references(() => tenants.id),
-    actionType: requestType('action_type').notNull(),
+    actionType: autonomyAction('action_type').notNull(),
     conditions: jsonb('conditions')
       .notNull()
       .default(sql`'{}'::jsonb`),
@@ -358,6 +452,72 @@ export const auditLog = pgTable(
   (t) => [index('audit_log_entity_idx').on(t.tenantId, t.entityType, t.entityId)],
 );
 
+export const ticketEvents = pgTable(
+  'ticket_events',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    tenantId: uuid('tenant_id').notNull(),
+    ticketId: uuid('ticket_id').notNull(),
+    type: ticketEventType('type').notNull(),
+    actorType: text('actor_type').notNull(),
+    actorId: uuid('actor_id'),
+    actorReason: text('actor_reason'),
+    data: jsonb('data')
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    index('ticket_events_ticket_idx').on(t.tenantId, t.ticketId, t.id),
+    index('ticket_events_type_idx').on(t.tenantId, t.type, t.createdAt),
+    foreignKey({
+      columns: [t.tenantId, t.ticketId],
+      foreignColumns: [tickets.tenantId, tickets.id],
+    }),
+  ],
+);
+
+export const ticketReminderPolicies = pgTable(
+  'ticket_reminder_policies',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    tenantId: uuid('tenant_id')
+      .notNull()
+      .references(() => tenants.id),
+    priority: ticketPriority('priority').notNull(),
+    notifyOnCreate: boolean('notify_on_create').notNull(),
+    repingMinutes: integer('reping_minutes')
+      .array()
+      .notNull()
+      .default(sql`'{}'::integer[]`),
+    repeatBusinessMinutes: integer('repeat_business_minutes'),
+    escalateAfterMinutes: integer('escalate_after_minutes'),
+    /** -1 means one business day (resolved from the tenant's opening hours). */
+    escalateAfterBusinessMinutes: integer('escalate_after_business_minutes'),
+    dueDateReminder: boolean('due_date_reminder').notNull().default(false),
+    digestWeeklyAfterDays: integer('digest_weekly_after_days'),
+    countsTowardCap: boolean('counts_toward_cap').notNull().default(true),
+    breakQuietHours: boolean('break_quiet_hours').notNull().default(false),
+    createdAt: createdAt(),
+  },
+  (t) => [unique('ticket_reminder_policies_tenant_priority_uq').on(t.tenantId, t.priority)],
+);
+
+export const ticketRoutingRules = pgTable(
+  'ticket_routing_rules',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    tenantId: uuid('tenant_id').notNull(),
+    category: ticketCategory('category').notNull(),
+    assigneeId: uuid('assignee_id').notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    unique('ticket_routing_rules_tenant_category_uq').on(t.tenantId, t.category),
+    foreignKey({ columns: [t.tenantId, t.assigneeId], foreignColumns: [users.tenantId, users.id] }),
+  ],
+);
+
 /** Every table that carries tenant data and gets an RLS policy. */
 export const TENANT_TABLES = [
   'users',
@@ -372,4 +532,8 @@ export const TENANT_TABLES = [
   'pending_prompts',
   'autonomy_rules',
   'audit_log',
+  'tickets',
+  'ticket_events',
+  'ticket_reminder_policies',
+  'ticket_routing_rules',
 ] as const;

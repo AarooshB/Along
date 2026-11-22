@@ -96,11 +96,9 @@ async function handleShiftRequest(
     submitTo: 'pending_manager',
   });
 
-  const when = shift
-    ? formatShift(shift, tz)
-    : date
-      ? formatLocalDate(date, tz)
-      : 'an unspecified day';
+  // A call-out is about one shift; time off is about a day (which may hold several shifts).
+  const day = date ? formatLocalDate(date, tz) : 'an unspecified day';
+  const when = type === 'coverage' && shift ? formatShift(shift, tz) : day;
   const name = turn.sender.name;
   const shiftNote =
     type === 'time_off' && shifts.length > 0

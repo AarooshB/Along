@@ -59,6 +59,8 @@ export class FakeAdapter implements ChannelAdapter {
   constructor(
     private readonly secret: string,
     private readonly now: () => Date = () => new Date(),
+    /** Called for each message actually delivered (not for deduped retries). */
+    private readonly onSend?: (record: SentRecord) => void,
   ) {}
 
   sign(body: string): string {
@@ -120,6 +122,7 @@ export class FakeAdapter implements ChannelAdapter {
     };
     this.sent.push(record);
     this.byKey.set(message.idempotencyKey, record);
+    this.onSend?.(record);
     return { ok: true, providerMessageId: record.providerMessageId };
   }
 

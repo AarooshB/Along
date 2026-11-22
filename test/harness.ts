@@ -73,11 +73,7 @@ export function createHarness() {
 
     phone: phoneOf,
 
-    webhook(
-      from: Who,
-      text: string,
-      opts: { messageId?: string; replyTo?: string } = {},
-    ) {
+    webhook(from: Who, text: string, opts: { messageId?: string; replyTo?: string } = {}) {
       return adapter.webhook({ from: phoneOf(from), to: demo().lineAddress, text, ...opts });
     },
 
@@ -97,11 +93,7 @@ export function createHarness() {
       return { status, outcomes, sent: adapter.sent.slice(before) };
     },
 
-    text(
-      from: Who,
-      text: string,
-      opts: { messageId?: string; replyTo?: string } = {},
-    ) {
+    text(from: Who, text: string, opts: { messageId?: string; replyTo?: string } = {}) {
       return h.deliver(h.webhook(from, text, opts));
     },
 

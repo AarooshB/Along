@@ -17,7 +17,7 @@ const tenantRowSchema = z.object({ tenant_id: z.uuid() });
 export interface DbHandle {
   db: Database;
   /** Closes the connection pool. */
-  close(): Promise<void>;
+  close: () => Promise<void>;
 }
 
 /**

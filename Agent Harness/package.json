@@ -6,6 +6,7 @@
   "description": "Small-business agent harness (Ollama tool calling + Zod + SQLite) with company-scoped context, permissions and a React test dashboard.",
   "scripts": {
     "dev": "concurrently -n server,web -c blue,magenta \"npm:dev:server\" \"npm:dev:web\"",
+    "dev:imessage": "PORT=3002 concurrently -k -n solver,server,web -c yellow,blue,magenta \".venv/bin/python -m uvicorn --app-dir scheduling scheduler.api:app --host 127.0.0.1 --port 8001\" \"tsx watch server/src/index.ts\" \"vite --config web/vite.config.ts --port 5174 --strictPort --open\"",
     "dev:server": "tsx watch server/src/index.ts",
     "dev:web": "vite --config web/vite.config.ts",
     "start": "tsx server/src/index.ts",

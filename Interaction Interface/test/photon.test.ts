@@ -1,0 +1,188 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { SpectrumCloudError } from "spectrum-ts";
+import { InteractionEngine } from "../src/engine.ts";
+import type { IncomingMessage, SendResult } from "../src/messaging.ts";
+import { normalizePhotonMessage, PhotonMessagingProvider, type PhotonEvent } from "../src/photon.ts";
+import { ConversationStore } from "../src/store.ts";
+
+const ALICE = "+14155550123";
+const BOB = "+14155550124";
+const ALLOWED = new Set([ALICE, BOB]);
+const CREDENTIALS = { projectId: "example-project", projectSecret: "example-secret" };
+const TIMESTAMP = new Date("2026-11-21T17:00:00.000Z");
+
+function photonEvent(
+  changes: Partial<PhotonEvent[1]> = {},
+  spaceChanges: Partial<PhotonEvent[0]> = {},
+): PhotonEvent {
+  return [{
+    id: "space-A",
+    type: "dm",
+    send: async () => ({ id: "sent-1", timestamp: TIMESTAMP, isSent: true }),
+    ...spaceChanges,
+  }, {
+    id: "received-1",
+    platform: "imessage",
+    direction: "inbound",
+    sender: { id: ALICE },
+    content: { type: "text", text: "Hello" },
+    timestamp: TIMESTAMP,
+    ...changes,
+  }];
+}
+
+function mockStream(events: readonly PhotonEvent[]) {
+  const consumed = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  async function* messages() {
+    yield* events;
+    consumed.resolve();
+    await closed.promise;
+  }
+  return {
+    consumed: consumed.promise,
+    connection: { messages: messages(), stop: async () => closed.resolve() },
+  };
+}
+
+test("normalizes a Photon direct text", () => {
+  assert.deepEqual(normalizePhotonMessage(photonEvent(), ALLOWED), {
+    provider: "imessage",
+    conversationId: "space-A",
+    messageId: "received-1",
+    senderId: ALICE,
+    timestamp: TIMESTAMP.toISOString(),
+    text: "Hello",
+    direction: "inbound",
+  });
+});
+
+test("ignores outbound, group, unsupported, empty, and unauthorized events", () => {
+  const ignored = [
+    photonEvent({ direction: "outbound" }),
+    photonEvent({}, { type: "group" }),
+    photonEvent({ content: { type: "attachment" } }),
+    photonEvent({ content: { type: "reaction" } }),
+    photonEvent({ content: { type: "text", text: "  " } }),
+    photonEvent({ content: { type: "text", text: 123 } }),
+    photonEvent({ sender: { id: "+14155550125" } }),
+    photonEvent({ sender: undefined }),
+    photonEvent({ platform: "other" }),
+    photonEvent({ timestamp: new Date(NaN) }),
+    photonEvent({ id: "" }),
+  ];
+  for (const event of ignored) assert.equal(normalizePhotonMessage(event, ALLOWED), undefined);
+});
+
+test("routes an echo to each original space and ignores redelivery and self echoes", async () => {
+  const delivered: Array<{ space: string; text: string }> = [];
+  function replyIn(space: string): PhotonEvent[0]["send"] {
+    return async (text) => {
+      delivered.push({ space, text });
+      return { id: `sent-${space}`, timestamp: TIMESTAMP, isSent: true, sendErrorCode: 0 };
+    };
+  }
+  const alice = photonEvent({}, { send: replyIn("space-A") });
+  const bob = photonEvent({ sender: { id: BOB }, content: { type: "text", text: "Hi" } }, {
+    id: "space-B",
+    send: replyIn("space-B"),
+  });
+  const outbound = photonEvent({ direction: "outbound" }, { send: replyIn("unexpected") });
+  const stream = mockStream([alice, alice, outbound, bob]);
+  const store = new ConversationStore(":memory:");
+  const engine = new InteractionEngine(store, { mode: "echo" }, () => {});
+  const adapter = new PhotonMessagingProvider(CREDENTIALS, ALLOWED, () => {}, async () => stream.connection);
+  const controller = new AbortController();
+  adapter.onMessage((incoming) => engine.receive(incoming));
+  const listener = adapter.start(controller.signal);
+
+  try {
+    await stream.consumed;
+    await engine.drain();
+    assert.deepEqual(delivered, [
+      { space: "space-A", text: "Echo: Hello" },
+      { space: "space-B", text: "Echo: Hi" },
+    ]);
+    assert.deepEqual(engine.recentContext("imessage", "space-A").map((message) => message.text), ["Hello", "Echo: Hello"]);
+    assert.deepEqual(engine.recentContext("imessage", "space-B").map((message) => message.text), ["Hi", "Echo: Hi"]);
+  } finally {
+    controller.abort();
+    await listener;
+    await engine.drain();
+    store.close();
+  }
+});
+
+test("reports provider rejection separately from an unconfirmed send", async () => {
+  const rejected = photonEvent({}, {
+    send: async () => ({ id: "rejected-1", timestamp: TIMESTAMP, isSent: false, sendErrorCode: 1 }),
+  });
+  const disconnected = photonEvent({}, { send: async () => { throw new Error("lost acknowledgement"); } });
+  const forbidden = photonEvent({}, {
+    send: async () => { throw Object.assign(new Error("private provider message"), { grpcCode: 7 }); },
+  });
+  const stream = mockStream([rejected, disconnected, forbidden]);
+  const replies: Promise<SendResult>[] = [];
+  const adapter = new PhotonMessagingProvider(CREDENTIALS, ALLOWED, () => {}, async () => stream.connection);
+  const controller = new AbortController();
+  adapter.onMessage((incoming) => { replies.push(incoming.send("Test reply")); });
+  const listener = adapter.start(controller.signal);
+
+  try {
+    await stream.consumed;
+    assert.deepEqual(await Promise.all(replies), [
+      { status: "failed", providerMessageId: "rejected-1" },
+      { status: "uncertain" },
+      { status: "failed" },
+    ]);
+  } finally {
+    controller.abort();
+    await listener;
+  }
+});
+
+test("retries a transient startup failure and reconnects after the stream closes", { timeout: 10_000 }, async () => {
+  const stream = mockStream([photonEvent()]);
+  const received: IncomingMessage[] = [];
+  const logs: string[] = [];
+  let attempts = 0;
+  let previousClosed = false;
+  const adapter = new PhotonMessagingProvider(CREDENTIALS, ALLOWED, (event) => logs.push(event), async () => {
+    attempts++;
+    if (attempts === 1) throw new Error("transient failure with private provider details");
+    if (attempts === 2) {
+      return {
+        messages: (async function* () {})(),
+        stop: async () => { previousClosed = true; },
+      };
+    }
+    return stream.connection;
+  });
+  const controller = new AbortController();
+  adapter.onMessage((incoming) => received.push(incoming));
+  const listener = adapter.start(controller.signal);
+
+  try {
+    await stream.consumed;
+    assert.equal(attempts, 3);
+    assert.equal(previousClosed, true);
+    assert.equal(received.length, 1);
+    assert.match(logs.join("\n"), /Retrying in 1s[\s\S]*Retrying in 2s/);
+    assert.doesNotMatch(logs.join("\n"), /private provider details|example-secret/);
+  } finally {
+    controller.abort();
+    await listener;
+  }
+});
+
+test("fails promptly on invalid Stable credentials with a safe diagnostic", async () => {
+  let attempts = 0;
+  const adapter = new PhotonMessagingProvider(CREDENTIALS, ALLOWED, () => {}, async () => {
+    attempts++;
+    throw new SpectrumCloudError(401, "UNAUTHORIZED", "private response including credentials");
+  });
+  adapter.onMessage(() => {});
+  await assert.rejects(adapter.start(new AbortController().signal), { message: /Check your Stable project credentials/ });
+  assert.equal(attempts, 1);
+});

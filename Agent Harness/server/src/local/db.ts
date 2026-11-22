@@ -97,6 +97,33 @@ function migrate(db: DB): void {
       created_at  TEXT NOT NULL,
       PRIMARY KEY (company_id, user_id, session_id, message_id)
     );
+
+    -- Text-message channel (iMessage): which phone number belongs to which person.
+    -- A phone maps to exactly ONE person, so the sender's number decides the company.
+    CREATE TABLE IF NOT EXISTS phone_contacts (
+      phone       TEXT PRIMARY KEY,
+      company_id  TEXT NOT NULL,
+      employee_id TEXT,
+      user_id     TEXT
+    );
+
+    -- Staff texts that carry scheduling content (availability, time off, preferences),
+    -- kept per company so a manager can build a schedule from them later.
+    CREATE TABLE IF NOT EXISTS staff_texts (
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      company_id      TEXT NOT NULL,
+      channel         TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      message_id      TEXT NOT NULL,
+      employee_id     TEXT NOT NULL,
+      speaker         TEXT NOT NULL,
+      text            TEXT NOT NULL,
+      sent_at         TEXT NOT NULL,
+      received_at     TEXT NOT NULL,
+      chat_type       TEXT NOT NULL CHECK (chat_type IN ('dm', 'group')),
+      UNIQUE (company_id, channel, message_id)
+    );
+    CREATE INDEX IF NOT EXISTS staff_texts_company ON staff_texts (company_id, sent_at);
   `);
 
   const draftColumns = columns(db, "schedule_drafts");

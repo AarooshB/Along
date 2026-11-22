@@ -96,13 +96,13 @@ export function summarizeSchedule(r: ScheduleResult): string {
 
 /** Schedule-only replies use the actual data so a model cannot claim coverage or invent assignments. */
 export function checkSchedulingReply(reply: string, results: ToolResultSummary[], text: string): ReplyGuardResult {
-  const names = ["generate_schedule", "get_schedule", "validate_schedule", "schedule_from_messages"];
+  const names = ["generate_schedule", "get_schedule", "validate_schedule", "schedule_from_messages", "schedule_from_staff_texts"];
   const last = results.filter((result) => names.includes(result.tool)).at(-1);
   if (!last || results.some((result) => result.ok && !names.includes(result.tool) && result.tool !== "get_company_profile")) return { reply };
   const corrected = (actual: string): ReplyGuardResult =>
     ({ reply: actual, reason: "rendered verified scheduling outcome" });
 
-  const fromMessages = last.tool === "schedule_from_messages";
+  const fromMessages = last.tool === "schedule_from_messages" || last.tool === "schedule_from_staff_texts";
   if (!fromMessages && needsAbsenceDate(text)) return corrected("Which day does the employee need off?");
 
   if (!last.ok) {

@@ -13,7 +13,8 @@
  *   - "tool": only name/type/timezone; the model must call get_company_profile.
  *     Kept for benchmarking the difference.
  */
-import type { CompanyProfile, CompanyProfileService } from "../contracts";
+import type { CompanyProfile, CompanyProfileService, EmployeeDirectory } from "../contracts";
+import { MANAGER_ROLE } from "../channels/classifyStaffText";
 import type { ContextBuilder } from "../harness/agent";
 import { addDays, dateInTimezone, nextMonday, timeInTimezone, WEEKDAYS, weekdayOf } from "../util/dates";
 import { hoursOnDay, missingProfileFields, renderProfileForModel } from "./profileText";
@@ -24,11 +25,13 @@ export interface ContextBuilderOptions {
   companyProfile: CompanyProfileService;
   defaultTimezone: string;
   profileMode?: ProfileContextMode;
+  /** Used to name the manager role in text-message sessions (ticket default assignee). */
+  employees?: EmployeeDirectory;
 }
 
 export function createContextBuilder(opts: ContextBuilderOptions): ContextBuilder {
   const mode = opts.profileMode ?? "full";
-  return async ({ actor, now, allowedTools, deniedTools }) => {
+  return async ({ actor, sessionId, now, allowedTools, deniedTools }) => {
     let profile: CompanyProfile | null = null;
     let profileStatus: "loaded" | "missing" | "error" = "missing";
     let profileError: string | undefined;
@@ -94,6 +97,8 @@ export function createContextBuilder(opts: ContextBuilderOptions): ContextBuilde
       );
     if (can("schedule_from_messages"))
       rules.push(`Staff text messages: when the user pastes or forwards messages from employees or a group chat (lines like "Maya: I can't do Saturday"), call schedule_from_messages. It reads the pasted messages itself; pass only weekStart/periodEnd if the user names the period. Report its applied constraints and its questions; never apply a hedge, swap or cover offer yourself.`);
+    if (can("schedule_from_staff_texts"))
+      rules.push(`Staff availability texts: staff text their availability to you by iMessage and it is saved automatically. When the manager asks to make the schedule from the staff's texts, messages, requests or availability, call schedule_from_staff_texts (pass weekStart/periodEnd only if the manager names the period). Report its applied constraints and its questions.`);
     if (!can("generate_schedule") && can("get_schedule"))
       rules.push(`Staff member permissions: if asked to generate, draft, or change a schedule, reply that a manager is required. Call get_schedule only if asked to read an existing draft.`);
     if (can("get_schedule"))
@@ -115,6 +120,15 @@ export function createContextBuilder(opts: ContextBuilderOptions): ContextBuilde
       `Never ask for or mention a company id; the system already knows which company this is.`,
       `Reply briefly in plain language.`,
     );
+    if (sessionId.startsWith("imessage:"))
+      rules.push(
+        `You are replying by text message (iMessage). Keep it to a few short sentences, no markdown, no tables.`,
+      );
+    if (sessionId.startsWith("imessage:") && actor.role === "employee" && can("create_ticket")) {
+      const managerRole = await managerRoleOf(opts.employees, actor);
+      if (managerRole)
+        rules.push(`When a staff member reports a problem (something broken, leaking, out of stock) without saying who should handle it, create the ticket with assignee "${managerRole}".`);
+    }
     sections.push(`Rules:`, ...rules.map((r, i) => `${i + 1}. ${r}`));
 
     return {
@@ -133,6 +147,20 @@ export function createContextBuilder(opts: ContextBuilderOptions): ContextBuilde
       },
     };
   };
+}
+
+/** The roster's managerial role name ("Shift Manager", "Administrator"), so a role assignee resolves. */
+async function managerRoleOf(employees: EmployeeDirectory | undefined, actor: { companyId: string; userId: string; role: string; employeeId?: string }) {
+  if (!employees) return undefined;
+  try {
+    const roster = await employees.listEmployees({
+      companyId: actor.companyId,
+      actor: { userId: actor.userId, role: actor.role as "manager" | "employee", employeeId: actor.employeeId },
+    });
+    return roster.find((e) => MANAGER_ROLE.test(e.role ?? ""))?.role;
+  } catch {
+    return undefined;
+  }
 }
 
 const TOOL_PHRASES: Record<string, string> = {

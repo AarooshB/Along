@@ -8,6 +8,7 @@ import type {
   ServiceContext,
 } from "../contracts";
 import { hasRole } from "./scheduler/solver";
+import { normalizePhone } from "../channels/phone";
 import type { DB } from "./db";
 import type { CompanySeed } from "./seeds";
 
@@ -35,7 +36,46 @@ export class LocalDirectory implements IdentityService, EmployeeDirectory {
       for (const u of s.testUsers) {
         insert.run(u.userId, s.profile.companyId, u.role, u.displayName, u.employeeId ?? null);
       }
+      for (const c of s.contacts ?? []) {
+        this.addContact({ phone: c.phone, companyId: s.profile.companyId, employeeId: c.employeeId, userId: c.userId });
+      }
     }
+  }
+
+  /**
+   * Link a phone number to a person (text-message channel). A later call for the same number
+   * replaces the earlier link, so local overrides (IMESSAGE_CONTACTS) win over seed data.
+   */
+  addContact(contact: { phone: string; companyId: string; employeeId?: string; userId?: string }): void {
+    const phone = normalizePhone(contact.phone);
+    if (!phone) throw new Error(`"${contact.phone}" is not a phone number (use E.164, e.g. +13105550101).`);
+    if (!contact.employeeId && !contact.userId) throw new Error(`Contact ${phone} needs an employeeId or a userId.`);
+    this.db
+      .prepare(
+        `INSERT INTO phone_contacts (phone, company_id, employee_id, user_id) VALUES (?, ?, ?, ?)
+         ON CONFLICT (phone) DO UPDATE SET company_id = excluded.company_id,
+           employee_id = excluded.employee_id, user_id = excluded.user_id`,
+      )
+      .run(phone, contact.companyId, contact.employeeId ?? null, contact.userId ?? null);
+  }
+
+  /** Company of a known user id (sync; used when applying contact overrides at startup). */
+  userCompany(userId: string): string | undefined {
+    const row = this.db.prepare(`SELECT company_id FROM users WHERE user_id = ?`).get(userId) as { company_id: string } | undefined;
+    return row?.company_id;
+  }
+
+  /** Playground: the phone contacts of one company (for the iMessage simulator). */
+  async listContacts(companyId: string): Promise<{ phone: string; actor: Actor }[]> {
+    const rows = this.db
+      .prepare(`SELECT phone FROM phone_contacts WHERE company_id = ? ORDER BY phone`)
+      .all(companyId) as { phone: string }[];
+    const out: { phone: string; actor: Actor }[] = [];
+    for (const { phone } of rows) {
+      const actor = await this.resolvePhone(phone);
+      if (actor) out.push({ phone, actor });
+    }
+    return out;
   }
 
   addUser(actor: Actor): void {
@@ -51,6 +91,37 @@ export class LocalDirectory implements IdentityService, EmployeeDirectory {
   async resolve(userId: string): Promise<Actor | null> {
     const row = this.db.prepare(`SELECT * FROM users WHERE user_id = ?`).get(userId) as UserRow | undefined;
     return row ? toActor(row) : null;
+  }
+
+  /**
+   * Phone → trusted identity. A number linked to a testing user resolves to that user; a number
+   * linked only to a roster employee resolves to a staff identity with the employee role (or to
+   * the user account that already carries that employee id). Unknown numbers → null.
+   */
+  async resolvePhone(raw: string): Promise<Actor | null> {
+    const phone = normalizePhone(raw);
+    if (!phone) return null;
+    const row = this.db.prepare(`SELECT * FROM phone_contacts WHERE phone = ?`).get(phone) as ContactRow | undefined;
+    if (!row) return null;
+    if (row.user_id) {
+      const actor = await this.resolve(row.user_id);
+      return actor && actor.companyId === row.company_id ? actor : null;
+    }
+    if (!row.employee_id) return null;
+    const account = this.db
+      .prepare(`SELECT * FROM users WHERE company_id = ? AND employee_id = ? ORDER BY role LIMIT 1`)
+      .get(row.company_id, row.employee_id) as UserRow | undefined;
+    if (account) return toActor(account);
+    const employee = this.rosters.get(row.company_id)?.employees.find((e) => e.id === row.employee_id);
+    if (!employee) return null;
+    return {
+      userId: `staff:${row.company_id}:${employee.id}`,
+      companyId: row.company_id,
+      // Roster staff without an account are employees; manager rights come only from a user account.
+      role: "employee",
+      displayName: employee.role ? `${employee.name} (${employee.role})` : employee.name,
+      employeeId: employee.id,
+    };
   }
 
   async list(companyId?: string): Promise<Actor[]> {
@@ -110,6 +181,13 @@ function normalize(s: string): string {
     .replace(/^(the|a|an|our|my)\s+/, "")
     .replace(/[^\p{L}\p{N}\s-]/gu, "")
     .replace(/\s+/g, " ");
+}
+
+interface ContactRow {
+  phone: string;
+  company_id: string;
+  employee_id: string | null;
+  user_id: string | null;
 }
 
 interface UserRow {

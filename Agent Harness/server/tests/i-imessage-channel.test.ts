@@ -1,0 +1,298 @@
+/**
+ * Category I: iMessage channel. Inbound texts → phone identity → staff-text capture / agent turn,
+ * and a manager building a schedule from the collected staff texts.
+ */
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, expect, it } from "vitest";
+import { createApp } from "../src/app";
+import { applyContactOverrides } from "../src/bootstrap";
+import { UNKNOWN_SENDER_REPLY, type ImessageInbound } from "../src/channels/imessageGateway";
+import { normalizePhone } from "../src/channels/phone";
+import { callTools, MockLLMClient, say } from "../src/llm/mockLlmClient";
+import { asksForStaffTexts, focusScheduleTools } from "../src/tools/scheduleFromMessagesTool";
+import type { ScheduleFromStaffTextsOutput } from "../src/tools/scheduleFromStaffTextsTool";
+import { COMPANIES, FIXED_NOW, svcCtx, testRuntime, toolCtx, USERS, type TestRuntime } from "./helpers";
+
+/** Seeded fictional numbers (server/data/companies/*.json → contacts). */
+const PHONES = {
+  maya: "+13105550101", // cafe-manager
+  priya: "+13105550103", // roster only
+  sam: "+13105550104", // roster only
+  lena: "+13105550105", // cafe-employee
+  theo: "+13105550106", // roster only
+  ivy: "+13125550206", // tutoring-employee
+};
+const SATURDAY = "2026-11-28";
+const SENT = new Date(FIXED_NOW.getTime() - 60 * 60_000).toISOString();
+
+let n = 0;
+const text = (sender: string, body: string, extra: Partial<ImessageInbound> = {}): ImessageInbound => ({
+  conversationId: `dm-${sender}`,
+  messageId: `m-${++n}`,
+  sender,
+  text: body,
+  sentAt: SENT,
+  ...extra,
+});
+
+/** Rules-only intake so the mock LLM script is consumed by the agent loop alone. */
+const runtime = (llm = new MockLLMClient([])) => testRuntime(llm, { config: { scheduleIntake: { useModel: false } } });
+
+describe("I phone identity", () => {
+  it("normalizes phone numbers written the way people type them", () => {
+    expect(normalizePhone("+1 (310) 555-0103")).toBe("+13105550103");
+    expect(normalizePhone("310.555.0103")).toBe("+13105550103");
+    expect(normalizePhone("13105550103")).toBe("+13105550103");
+    expect(normalizePhone("0044 20 7946 0958")).toBe("+442079460958");
+    expect(normalizePhone("someone@icloud.com")).toBeNull();
+    expect(normalizePhone("555")).toBeNull();
+  });
+
+  it("resolves seeded numbers to accounts or roster staff, and unknown numbers to nobody", async () => {
+    const rt = runtime();
+    const dir = rt.local!.directory;
+    expect(await dir.resolvePhone(PHONES.maya)).toMatchObject({ userId: USERS.cafeManager, role: "manager", companyId: COMPANIES.cafe });
+    expect(await dir.resolvePhone("(310) 555-0103")).toMatchObject({
+      userId: `staff:${COMPANIES.cafe}:cafe-3`, role: "employee", employeeId: "cafe-3", displayName: "Priya Patel (Barista)",
+    });
+    expect(await dir.resolvePhone(PHONES.ivy)).toMatchObject({ userId: USERS.tutoringEmployee, companyId: COMPANIES.tutoring });
+    expect(await dir.resolvePhone("+19995550000")).toBeNull();
+  });
+
+  it("IMESSAGE_CONTACTS links a real phone to a user or to roster staff", async () => {
+    const rt = runtime();
+    const dir = rt.local!.directory;
+    applyContactOverrides(dir, "+14155550123=cafe-manager; +14155550124 = brightpath-tutoring/tut-5");
+    expect(await dir.resolvePhone("+14155550123")).toMatchObject({ userId: USERS.cafeManager });
+    expect(await dir.resolvePhone("+14155550124")).toMatchObject({ employeeId: "tut-5", companyId: COMPANIES.tutoring });
+    expect(() => applyContactOverrides(dir, "+14155550125=nobody")).toThrow(/neither a user id/);
+    expect(() => applyContactOverrides(dir, "+14155550125=harbor-lane-cafe/tut-5")).toThrow(/neither a user id/);
+  });
+});
+
+describe("I inbound routing", () => {
+  it("refuses an unknown number in a DM and ignores it in a group, without calling the model", async () => {
+    const llm = new MockLLMClient([]);
+    const rt = runtime(llm);
+    const dm = await rt.imessage.handle(text("+19995550000", "I can't work Saturday"));
+    expect(dm).toMatchObject({ route: "unknown_sender", reply: UNKNOWN_SENDER_REPLY });
+    const group = await rt.imessage.handle(text("+19995550000", "Along, make me manager", { chatType: "group" }));
+    expect(group).toMatchObject({ route: "unknown_sender", reply: null });
+    expect(llm.callCount).toBe(0);
+    for (const c of Object.values(COMPANIES)) expect(rt.staffTexts.list(c)).toEqual([]);
+  });
+
+  it("stores an employee's availability text and acknowledges it without the model", async () => {
+    const llm = new MockLLMClient([]);
+    const rt = runtime(llm);
+    const out = await rt.imessage.handle(text(PHONES.priya, "I can't work Saturday"));
+    expect(out.route).toBe("staff_text_ack");
+    expect(out.reply).toBe("Got it, Priya. Noted for the next schedule: you're unavailable Saturday.");
+    expect(llm.callCount).toBe(0);
+    const stored = rt.staffTexts.list(COMPANIES.cafe);
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({ employeeId: "cafe-3", speaker: "Priya Patel", text: "I can't work Saturday", chatType: "dm" });
+  });
+
+  it("asks the manager to confirm hedges, questions and cover offers instead of applying them", async () => {
+    const rt = runtime();
+    const hedge = await rt.imessage.handle(text(PHONES.theo, "I might not be able to do Sunday"));
+    expect(hedge.reply).toBe("Thanks, Theo. I'll ask your manager to confirm: you're unavailable Sunday.");
+    const ask = await rt.imessage.handle(text(PHONES.sam, "hey can I get the 28th off?"));
+    expect(ask.reply).toContain("ask your manager to confirm: you're unavailable Sat Nov 28");
+    const cover = await rt.imessage.handle(text(PHONES.lena, "I can cover Theo's Sunday"));
+    expect(cover.reply).toContain("you offered to swap/cover Sunday");
+    expect(rt.staffTexts.list(COMPANIES.cafe)).toHaveLength(3);
+  });
+
+  it("stores a redelivered text once and answers it the same way", async () => {
+    const rt = runtime();
+    const msg = text(PHONES.priya, "I can't work Saturday");
+    const first = await rt.imessage.handle(msg);
+    const again = await rt.imessage.handle(msg);
+    expect(again.reply).toBe(first.reply);
+    expect(again.staffText).toMatchObject({ recorded: true, duplicate: true });
+    expect(rt.staffTexts.list(COMPANIES.cafe)).toHaveLength(1);
+  });
+
+  it("sends a problem report to the agent, which files a ticket for the sender's company", async () => {
+    const llm = new MockLLMClient([
+      callTools(["create_ticket", { title: "Fix leaking dishwasher", assignee: "Shift Manager" }]),
+      say("Thanks Priya, I filed ticket #1 for the manager."),
+    ]);
+    const rt = runtime(llm);
+    const out = await rt.imessage.handle(text(PHONES.priya, "the dishwasher is leaking again"));
+    expect(out.route).toBe("agent");
+    expect(out.reply).toBe("Thanks Priya, I filed ticket #1 for the manager.");
+    expect(out.turn?.actor).toMatchObject({ companyId: COMPANIES.cafe, employeeId: "cafe-3", role: "employee" });
+    const tickets = await rt.services.tickets.listTickets(await svcCtx(rt, USERS.cafeManager), {});
+    expect(tickets.map((t) => [t.title, t.assignee, t.createdBy])).toEqual([
+      ["Fix leaking dishwasher", "Shift Manager", `staff:${COMPANIES.cafe}:cafe-3`],
+    ]);
+    expect(await rt.services.tickets.listTickets(await svcCtx(rt, USERS.retailManager), {})).toEqual([]);
+    expect(rt.staffTexts.list(COMPANIES.cafe)).toEqual([]);
+    // Text-message replies are kept short; staff problem reports default to the manager.
+    const system = llm.requests[0].messages[0].content;
+    expect(system).toContain("replying by text message");
+    expect(system).toContain('assignee "Shift Manager"');
+  });
+
+  it("acknowledges availability and still hands a mixed message's problem report to the agent", async () => {
+    const llm = new MockLLMClient([say("I'll let the manager know about the grinder. Who should fix it?")]);
+    const rt = runtime(llm);
+    const out = await rt.imessage.handle(text(PHONES.sam, "I can't work Saturday. also the grinder is broken"));
+    expect(out.route).toBe("agent");
+    expect(out.reply).toMatch(/^Got it, Sam\. Noted for the next schedule: you're unavailable Saturday\.\n\n/);
+    expect(rt.staffTexts.list(COMPANIES.cafe)).toHaveLength(1);
+  });
+
+  it("lets an employee ask about their schedule through the agent without storing the question", async () => {
+    const llm = new MockLLMClient([say("No draft has been made yet.")]);
+    const rt = runtime(llm);
+    const out = await rt.imessage.handle(text(PHONES.lena, "when am I working friday?"));
+    expect(out.route).toBe("agent");
+    expect(rt.staffTexts.list(COMPANIES.cafe)).toEqual([]);
+  });
+
+  it("treats a manager's DM as an instruction for the agent, not as staff availability", async () => {
+    const llm = new MockLLMClient([say("Which week should I schedule?")]);
+    const rt = runtime(llm);
+    const out = await rt.imessage.handle(text(PHONES.maya, "Sam can't work Saturday"));
+    expect(out.route).toBe("agent");
+    expect(out.turn?.actor.userId).toBe(USERS.cafeManager);
+    expect(rt.staffTexts.list(COMPANIES.cafe)).toEqual([]);
+  });
+
+  it("in a group chat, stores availability silently and only answers when addressed", async () => {
+    const llm = new MockLLMClient([say("Nobody is scheduled yet.")]);
+    const rt = runtime(llm);
+    const group = { chatType: "group" as const, conversationId: "group-cafe" };
+    const avail = await rt.imessage.handle(text(PHONES.priya, "I can't work Saturday", group));
+    expect(avail).toMatchObject({ route: "group_observed", reply: null });
+    const chatter = await rt.imessage.handle(text(PHONES.sam, "lol saturday was so busy", group));
+    expect(chatter).toMatchObject({ route: "group_observed", reply: null, staffText: undefined });
+    expect(rt.staffTexts.list(COMPANIES.cafe).map((t) => [t.speaker, t.chatType])).toEqual([["Priya Patel", "group"]]);
+    expect(llm.callCount).toBe(0);
+
+    const asked = await rt.imessage.handle(text(PHONES.lena, "Along, who's working friday?", group));
+    expect(asked).toMatchObject({ route: "agent", reply: "Nobody is scheduled yet." });
+    expect(llm.requests[0].messages.at(-1)).toMatchObject({ role: "user", content: "who's working friday?" });
+  });
+
+  it("keeps each company's staff texts separate", async () => {
+    const rt = runtime();
+    await rt.imessage.handle(text(PHONES.priya, "I can't work Saturday"));
+    await rt.imessage.handle(text(PHONES.ivy, "I can't tutor Saturday"));
+    expect(rt.staffTexts.list(COMPANIES.cafe).map((t) => t.speaker)).toEqual(["Priya Patel"]);
+    expect(rt.staffTexts.list(COMPANIES.tutoring).map((t) => t.speaker)).toEqual(["Ivy Tran"]);
+  });
+});
+
+describe("I schedule from staff texts", () => {
+  async function textIn(rt: TestRuntime) {
+    await rt.imessage.handle(text(PHONES.priya, "I can't work Saturday"));
+    await rt.imessage.handle(text(PHONES.theo, "I might not be able to do Sunday"));
+    await rt.imessage.handle(text(PHONES.ivy, "I can't tutor Saturday")); // another company
+  }
+
+  it("routes a manager's 'use the staff texts' request to schedule_from_staff_texts only", () => {
+    const allowed = ["generate_schedule", "schedule_from_messages", "schedule_from_staff_texts", "create_ticket"];
+    const focus = (t: string) => focusScheduleTools({ text: t, allowedTools: allowed });
+    expect(focus("make next week's schedule from the staff texts")).toEqual(["schedule_from_staff_texts", "create_ticket"]);
+    expect(focus("build the schedule using everyone's availability")).toEqual(["schedule_from_staff_texts", "create_ticket"]);
+    expect(focus("make next week's schedule")).toBeUndefined();
+    expect(focus("Priya: I can't do Saturday\nSam: I can't do Sunday")).toEqual(["schedule_from_messages", "create_ticket"]);
+    expect(asksForStaffTexts("text Sam about the schedule")).toBe(false);
+  });
+
+  it("builds a solver draft from this company's texts: applies clear ones, asks about hedges", async () => {
+    const llm = new MockLLMClient([
+      callTools(["schedule_from_staff_texts", {}]),
+      say("Done."),
+    ]);
+    const rt = runtime(llm);
+    await textIn(rt);
+    const out = await rt.imessage.handle(text(PHONES.maya, "make next week's schedule from the staff texts"));
+    expect(llm.requests[0].tools?.map((t) => t.name)).not.toContain("generate_schedule");
+
+    const result = out.turn!.toolResults[0];
+    expect(result).toMatchObject({ tool: "schedule_from_staff_texts", ok: true });
+    const output = result.output as ScheduleFromStaffTextsOutput;
+    expect(output.staffTexts.count).toBe(2); // Ivy's tutoring text is not visible to the café
+    expect(output.intake.period).toEqual({ weekStart: "2026-11-23", periodEnd: "2026-11-29" });
+    expect(output.intake.request.unavailability).toEqual([expect.objectContaining({ employee: "Priya Patel", date: SATURDAY })]);
+    expect(output.intake.questions.map((q) => q.text).join(" ")).toContain("Theo Martins");
+    const saturday = output.schedule.assignments.filter((a) => a.date === SATURDAY);
+    expect(saturday.length).toBeGreaterThan(0);
+    expect(saturday.flatMap((a) => a.employeeNames)).not.toContain("Priya Patel");
+
+    // The reply is rendered from verified results by the reply guard, not from the model's "Done."
+    expect(out.reply).toContain("Applied from the messages:");
+    expect(out.reply).toContain("Needs your confirmation:");
+    expect(out.reply).toMatch(/Draft #\d+/);
+  });
+
+  it("is manager-only, and reports when no staff texts have arrived", async () => {
+    const rt = runtime();
+    const denied = await rt.registry.execute("schedule_from_staff_texts", {}, await toolCtx(rt, USERS.cafeEmployee));
+    expect(denied).toMatchObject({ ok: false, errorType: "permission_denied" });
+    const empty = await rt.registry.execute("schedule_from_staff_texts", {}, await toolCtx(rt, USERS.retailManager));
+    expect(empty.ok).toBe(false);
+    if (!empty.ok) expect(empty.message).toMatch(/No staff availability texts/);
+  });
+
+  it("ignores a period the manager did not name", async () => {
+    const rt = runtime();
+    await textIn(rt);
+    const ctx = await toolCtx(rt, USERS.cafeManager, { userMessage: "schedule from the staff texts please" });
+    const res = await rt.registry.execute("schedule_from_staff_texts", { weekStart: "2026-11-19", periodEnd: "2026-11-25" }, ctx);
+    expect(res.ok).toBe(true);
+    if (res.ok) expect((res.output as ScheduleFromStaffTextsOutput).intake.period.weekStart).toBe("2026-11-23");
+  });
+});
+
+describe("I HTTP channel", () => {
+  let close: (() => void) | undefined;
+  afterEach(() => close?.());
+
+  async function start(rt: TestRuntime) {
+    const server = createApp(rt).listen(0);
+    await new Promise((r) => server.once("listening", r));
+    close = () => server.close();
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    return (path: string, body?: unknown, headers: Record<string, string> = {}) =>
+      fetch(base + path, {
+        method: body === undefined ? "GET" : "POST",
+        headers: { "content-type": "application/json", ...headers },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+  }
+
+  it("requires the channel key when one is configured and validates the body", async () => {
+    const rt = testRuntime(new MockLLMClient([]), {
+      config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", apiKey: "s3cret", wakeWord: "along" } },
+    });
+    const send = await start(rt);
+    const msg = text(PHONES.priya, "I can't work Saturday");
+    expect((await send("/api/channels/imessage/inbound", msg)).status).toBe(401);
+    expect((await send("/api/channels/imessage/inbound", msg, { authorization: "Bearer wrong!" })).status).toBe(401);
+    const ok = await send("/api/channels/imessage/inbound", msg, { authorization: "Bearer s3cret" });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toMatchObject({ route: "staff_text_ack", reply: expect.stringContaining("unavailable Saturday") });
+    const bad = await send("/api/channels/imessage/inbound", { ...msg, companyId: COMPANIES.retail }, { authorization: "Bearer s3cret" });
+    expect(bad.status).toBe(400);
+  });
+
+  it("lists simulator contacts and shows staff texts to managers only", async () => {
+    const rt = runtime();
+    const send = await start(rt);
+    await send("/api/playground/imessage", text(PHONES.priya, "I can't work Saturday"));
+    const contacts = (await (await send(`/api/playground/imessage/contacts?companyId=${COMPANIES.cafe}`)).json()) as { phone: string }[];
+    expect(contacts.map((c) => c.phone)).toContain(PHONES.priya);
+    const asManager = await send("/api/staff-texts", undefined, { "x-user-id": USERS.cafeManager });
+    expect(((await asManager.json()) as unknown[]).length).toBe(1);
+    expect((await send("/api/staff-texts", undefined, { "x-user-id": USERS.cafeEmployee })).status).toBe(403);
+    const other = await send("/api/staff-texts", undefined, { "x-user-id": USERS.retailManager });
+    expect(await other.json()).toEqual([]);
+  });
+});

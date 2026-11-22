@@ -78,8 +78,10 @@ async function connectSpectrum({ projectId, projectSecret }: PhotonCredentials, 
 export function normalizePhotonMessage(
   [space, message]: PhotonEvent,
   allowedPhoneNumbers: ReadonlySet<string>,
+  options: { allowGroups?: boolean } = {},
 ): NormalizedMessage | undefined {
-  if (message.platform !== "imessage" || message.direction !== "inbound" || space.type !== "dm") return;
+  if (message.platform !== "imessage" || message.direction !== "inbound") return;
+  if (space.type !== "dm" && !(options.allowGroups && space.type === "group")) return;
 
   const senderId = message.sender?.id;
   if (!senderId || !allowedPhoneNumbers.has(senderId)) return;
@@ -96,6 +98,7 @@ export function normalizePhotonMessage(
     text,
     timestamp: message.timestamp.toISOString(),
     direction: "inbound",
+    ...(options.allowGroups ? { chatType: space.type } : {}),
   };
 }
 
@@ -136,6 +139,7 @@ export class PhotonMessagingProvider implements MessagingProvider {
   private readonly allowedPhoneNumbers: ReadonlySet<string>;
   private readonly log: Log;
   private readonly connect: Connect;
+  private readonly allowGroups: boolean;
   private handler?: (incoming: IncomingMessage) => void;
 
   constructor(
@@ -143,7 +147,9 @@ export class PhotonMessagingProvider implements MessagingProvider {
     allowedPhoneNumbers: ReadonlySet<string>,
     log: Log,
     connect: Connect = connectSpectrum,
+    options: { allowGroups?: boolean } = {},
   ) {
+    this.allowGroups = options.allowGroups ?? false;
     this.credentials = credentials;
     this.allowedPhoneNumbers = allowedPhoneNumbers;
     this.log = log;
@@ -199,7 +205,7 @@ export class PhotonMessagingProvider implements MessagingProvider {
       if (signal.aborted) return;
       for await (const event of connection.messages) {
         if (signal.aborted) break;
-        const message = normalizePhotonMessage(event, this.allowedPhoneNumbers);
+        const message = normalizePhotonMessage(event, this.allowedPhoneNumbers, { allowGroups: this.allowGroups });
         if (message) {
           this.handler?.({ message, send: (text) => sendReply(event[0], message, text) });
         }

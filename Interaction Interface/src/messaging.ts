@@ -6,6 +6,8 @@ export interface NormalizedMessage {
   readonly text: string;
   readonly timestamp: string;
   readonly direction: "inbound" | "outbound";
+  /** Set for inbound texts when the provider reports it; group chats only in harness mode. */
+  readonly chatType?: "dm" | "group";
 }
 
 export type SendResult =

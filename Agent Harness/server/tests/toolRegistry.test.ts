@@ -93,6 +93,7 @@ describe("ToolRegistry: registration", () => {
         "get_schedule",
         "list_tickets",
         "schedule_from_messages",
+        "schedule_from_staff_texts",
         "update_company_profile",
         "update_ticket",
         "validate_schedule",

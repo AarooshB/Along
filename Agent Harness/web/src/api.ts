@@ -7,6 +7,9 @@ export type { TraceEvent } from "../../server/src/harness/types";
 export type { ScheduleResult } from "../../server/src/contracts";
 import type { IntakeMessageInput, IntakeMode, IntakeResult } from "../../server/src/scheduling/intake/types";
 export type { ExtractedConstraint, IntakeMessageInput, IntakeMode, IntakeResult } from "../../server/src/scheduling/intake/types";
+import type { ImessageInbound, ImessageOutcome } from "../../server/src/channels/imessageGateway";
+import type { StaffText } from "../../server/src/channels/staffTexts";
+export type { ImessageInbound, ImessageOutcome, StaffText };
 
 /** POST /api/schedules/intake: turn a manager message or a group text thread into scheduling constraints. */
 export interface ScheduleIntakeBody {
@@ -119,6 +122,12 @@ export const api = {
       if (r.status !== 200 && r.status !== 502) throw new Error(r.body?.error ?? `HTTP ${r.status}`);
       return r.body;
     }),
+  /** Playground iMessage simulator: the same handler the Photon Interaction Engine calls. */
+  imessage: (body: ImessageInbound) =>
+    request<ImessageOutcome>("/api/playground/imessage", { method: "POST", body: JSON.stringify(body) }).then(ok),
+  imessageContacts: (companyId: string) =>
+    request<{ phone: string; actor: Actor }[]>(`/api/playground/imessage/contacts?companyId=${encodeURIComponent(companyId)}`).then(ok),
+  staffTexts: (userId: string) => request<StaffText[]>("/api/staff-texts", { userId }).then(ok),
   resetChat: (userId: string, sessionId: string) =>
     request("/api/chat/reset", { method: "POST", body: JSON.stringify({ userId, sessionId }) }),
   callTool: (userId: string, name: string, args: unknown, idempotencyKey?: string) =>

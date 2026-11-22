@@ -30,6 +30,8 @@ The same standalone API can be called by a separate Action Engine with its own c
 
 The reference endpoints use `X-Actor-User-Id`, `X-Actor-Role`, optional `X-Actor-Employee-Id`, and optional bearer authentication via `ENGINE_API_KEY`. Run the reference server with `npm run engines:mock`, then point `ACTION_ENGINE_URL` or `MEMORY_ENGINE_URL` at its base. See the [separate CP-SAT API contract](scheduling-api.md) for the Action-to-solver boundary.
 
+Texts sent by iMessage reach `ImessageGateway` through `POST /api/channels/imessage/inbound`. The gateway resolves the sender's phone number to an actor, stores availability texts per company, and runs the same agent loop for everything else. See the [iMessage channel](imessage-channel.md).
+
 Text input (a manager message or a multi-person staff thread) goes through the [schedule intake pipeline](schedule-intake.md) first. Parsing, rules, an optional temperature-0 model step and validation produce checked constraints, and only those reach `LocalSchedulingService`.
 
 ## Files
@@ -41,5 +43,6 @@ Text input (a manager message or a multi-person staff thread) goes through the [
 | Action interface and wire validation | `server/src/contracts`, `server/src/adapters` |
 | Company data and local drafts | `server/data/companies`, `server/src/local/scheduler` |
 | Solver, data prep, validator and HTTP API | `scheduling/scheduler` |
+| iMessage channel (phone identity, staff texts, routing) | `server/src/channels`, `server/src/tools/scheduleFromStaffTextsTool.ts` |
 | Text → constraints (intake) | `server/src/scheduling/intake`, `server/src/tools/scheduleFromMessagesTool.ts` |
 | Calendar and planner controls | `web/src/components/SchedulePlanner.tsx`, `TextScheduleIntake.tsx`, `ScheduleOutput.tsx` |

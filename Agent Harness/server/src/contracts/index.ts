@@ -60,6 +60,11 @@ export interface IdentityService {
   resolve(userId: string): Promise<Actor | null>;
   /** Playground only: list testing identities. */
   list(companyId?: string): Promise<Actor[]>;
+  /**
+   * Text-message channels: the person who owns this E.164 phone number, or null.
+   * Optional so remote identity providers can opt in.
+   */
+  resolvePhone?(phone: string): Promise<Actor | null>;
 }
 
 // ───────────────────────────── Company profile (Memory Engine) ─────────────────────────────

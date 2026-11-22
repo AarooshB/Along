@@ -1,5 +1,6 @@
 import { ConfigError, readConfig } from "./config.ts";
 import { InteractionEngine } from "./engine.ts";
+import { HttpHarnessRelay } from "./harness.ts";
 import { OllamaProvider } from "./ollama.ts";
 import { PhotonConnectionError, PhotonMessagingProvider } from "./photon.ts";
 import { ConversationStore } from "./store.ts";
@@ -10,11 +11,17 @@ async function main(): Promise<void> {
   const config = readConfig(process.env);
   const store = new ConversationStore(config.databasePath);
   const log = (event: string) => console.log(event);
-  const photon = new PhotonMessagingProvider(config, config.allowedPhoneNumbers, log);
-  const mode = config.mode === "echo" ? { mode: "echo" as const } : {
-    mode: "ai" as const,
-    ai: new OllamaProvider(config.ollamaModel),
-  };
+  const photon = new PhotonMessagingProvider(config, config.allowedPhoneNumbers, log, undefined, {
+    allowGroups: config.allowGroups,
+  });
+  const mode = config.mode === "echo" ? { mode: "echo" as const }
+    : config.mode === "harness" ? {
+      mode: "harness" as const,
+      harness: new HttpHarnessRelay(config.harnessUrl, config.harnessApiKey),
+    } : {
+      mode: "ai" as const,
+      ai: new OllamaProvider(config.ollamaModel),
+    };
   const engine = new InteractionEngine(store, mode, log);
   photon.onMessage((incoming) => engine.receive(incoming));
 

@@ -28,6 +28,19 @@ export const config = {
   scheduleIntake: {
     useModel: bool(env.SCHEDULE_INTAKE_MODEL, true),
   },
+  /**
+   * iMessage channel (Photon Interaction Engine → POST /api/channels/imessage/inbound).
+   *   IMESSAGE_CONTACTS: link real phones to people, overriding seeds, e.g.
+   *     "+14155550123=cafe-manager, +14155550124=harbor-lane-cafe/cafe-3"
+   *     (phone=userId, or phone=companyId/employeeId for roster staff without an account)
+   *   CHANNEL_API_KEY: bearer token the Interaction Engine must send (required when set).
+   *   IMESSAGE_WAKE_WORD: addresses the assistant in a group chat ("Along, who's on Friday?").
+   */
+  imessage: {
+    contacts: env.IMESSAGE_CONTACTS ?? "",
+    apiKey: env.CHANNEL_API_KEY || undefined,
+    wakeWord: env.IMESSAGE_WAKE_WORD?.trim() || "along",
+  },
   dbPath: resolve(env.DB_PATH ?? "server/data/harness.db"),
   /** Seed files for the fictional demo companies (copied into SQLite on first run). */
   companiesDir: resolve(env.COMPANIES_DIR ?? "server/data/companies"),

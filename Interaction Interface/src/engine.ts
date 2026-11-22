@@ -1,10 +1,12 @@
 import type { IncomingMessage, Log, SendResult } from "./messaging.ts";
 import type { AiProvider, ChatTurn } from "./ollama.ts";
+import type { HarnessRelay } from "./harness.ts";
 import type { ConversationStore } from "./store.ts";
 
-type ReplyMode = { mode: "echo" } | { mode: "ai"; ai: AiProvider };
+type ReplyMode = { mode: "echo" } | { mode: "ai"; ai: AiProvider } | { mode: "harness"; harness: HarnessRelay };
 
 const MODEL_FAILURE_REPLY = "I couldn't generate a reply just now. Please try again.";
+const HARNESS_FAILURE_REPLY = "I couldn't reach the team assistant just now. Please try again in a minute.";
 
 export class InteractionEngine {
   private readonly store: ConversationStore;
@@ -56,7 +58,22 @@ export class InteractionEngine {
     if (signal.aborted || !this.store.recordInbound(message)) return;
 
     let text = `Echo: ${message.text}`;
-    if (this.replyMode.mode === "ai") {
+    if (this.replyMode.mode === "harness") {
+      let reply: string | null;
+      try {
+        reply = await this.replyMode.harness.relay(message, signal);
+      } catch {
+        if (signal.aborted) return;
+        this.log("The Agent Harness did not answer. Check that it is running at HARNESS_URL.");
+        // Never post an error into a group chat the assistant was not addressed in.
+        reply = message.chatType === "group" ? null : HARNESS_FAILURE_REPLY;
+      }
+      if (reply === null) {
+        this.log("Inbound text handled without a reply.");
+        return;
+      }
+      text = reply;
+    } else if (this.replyMode.mode === "ai") {
       const history = this.recentContext(message.provider, message.conversationId).map<ChatTurn>(
         ({ direction, text }) => ({ role: direction === "inbound" ? "user" : "assistant", content: text }),
       );

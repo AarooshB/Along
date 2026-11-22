@@ -96,8 +96,23 @@ export function summarizeIntake(out: ScheduleFromMessagesOutput): string {
  * Live qwen3.5:4b chose generate_schedule for 12/12 pasted threads without this.
  */
 export function focusScheduleTools({ text, allowedTools }: { text: string; allowedTools: string[] }): string[] | undefined {
-  if (!allowedTools.includes("schedule_from_messages") || !looksLikeThread(text)) return undefined;
-  return allowedTools.filter((tool) => tool !== "generate_schedule");
+  if (allowedTools.includes("schedule_from_messages") && looksLikeThread(text)) {
+    return allowedTools.filter((tool) => tool !== "generate_schedule" && tool !== "schedule_from_staff_texts");
+  }
+  // "Make next week's schedule from the staff texts": the texts already in the store, not the
+  // manager's own words, are the input, so only the staff-text tool can make that draft.
+  if (allowedTools.includes("schedule_from_staff_texts") && asksForStaffTexts(text)) {
+    return allowedTools.filter((tool) => tool !== "generate_schedule" && tool !== "schedule_from_messages");
+  }
+  return undefined;
+}
+
+const STAFF_SOURCE = /\b(texts?|texted|messages?|imessages?|requests?|time[- ]off|availabilit(?:y|ies))\b/i;
+const STAFF_WHO = /\b(staff|team|employees?|everyone|everybody|people|they|their|crew|workers?)\b|\b(the|those|these|all)\s+(texts?|messages?|requests?)\b/i;
+
+/** A manager asking for a schedule built from what staff texted in (not a pasted thread). */
+export function asksForStaffTexts(text: string): boolean {
+  return /\bschedul/i.test(text) && STAFF_SOURCE.test(text) && STAFF_WHO.test(text) && !looksLikeThread(text);
 }
 
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];

@@ -24,6 +24,8 @@ import { createIntakeService, type IntakeService } from "./scheduling/intake/ser
 import { registerDefaultTools, type Services } from "./tools";
 import { checkSchedulingReply } from "./tools/scheduleTool";
 import { focusScheduleTools } from "./tools/scheduleFromMessagesTool";
+import { ImessageGateway } from "./channels/imessageGateway";
+import { SqliteStaffTextStore, type StaffTextStore } from "./channels/staffTexts";
 
 export interface ChatRequest {
   /** Authenticated user id (Photon: resolved from the sender's phone number; playground: a testing identity). */
@@ -48,6 +50,10 @@ export interface Runtime {
   intake: IntakeService;
   harness: AgentHarness;
   clock: () => Date;
+  /** Inbound iMessage texts → identity → staff-text capture / agent turn → reply. */
+  imessage: ImessageGateway;
+  /** Staff availability texts collected from the text channel (company-scoped). */
+  staffTexts: StaffTextStore;
   /** Present when the mock adapters are in use (playground-only features). */
   local?: { directory: LocalDirectory; profiles: SqliteCompanyProfileService };
   /** The single entry point for any interaction channel (HTTP playground, Photon, tests). */
@@ -129,10 +135,13 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     clock,
     useModel: config.scheduleIntake.useModel,
   });
+  applyContactOverrides(local.directory, config.imessage.contacts);
+  const staffTexts = new SqliteStaffTextStore(db, clock);
   const registry = registerDefaultTools(new ToolRegistry(), services, {
     profileMode: config.profileContextMode,
     defaultTimezone: config.defaultTimezone,
     intake,
+    staffTexts,
   });
 
   const harness = new AgentHarness({
@@ -148,8 +157,22 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
       companyProfile: services.companyProfile,
       defaultTimezone: config.defaultTimezone,
       profileMode: config.profileContextMode,
+      employees: services.employees,
     }),
     onTrace: overrides.onTrace ?? (config.traceLog ? logTrace : undefined),
+  });
+
+  const imessage = new ImessageGateway({
+    // Phone lookup comes from the identity service when it supports it, else the local contact table.
+    identities: services.identities.resolvePhone ? services.identities : local.directory,
+    employees: services.employees,
+    companyProfile: services.companyProfile,
+    harness,
+    staffTexts,
+    clock,
+    wakeWord: config.imessage.wakeWord,
+    defaultTimezone: config.defaultTimezone,
+    log: config.traceLog ? (line) => console.log(`[imessage] ${line}`) : undefined,
   });
 
   const resolveActor = async (userId: string): Promise<Actor> => {
@@ -166,6 +189,8 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     llm,
     intake,
     harness,
+    imessage,
+    staffTexts,
     clock,
     local: { directory: local.directory, profiles: local.profiles },
     resolveActor,
@@ -223,6 +248,27 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
       }).immediate();
     },
   };
+}
+
+/**
+ * IMESSAGE_CONTACTS="+14155550123=cafe-manager, +14155550124=harbor-lane-cafe/cafe-3".
+ * Lets a tester text from their real phone as a seeded person without editing seed files.
+ */
+export function applyContactOverrides(directory: LocalDirectory, spec: string): void {
+  for (const entry of spec.split(/[,;\n]/).map((s) => s.trim()).filter(Boolean)) {
+    const [phone, target] = entry.split("=").map((s) => s.trim());
+    if (!phone || !target) throw new Error(`IMESSAGE_CONTACTS entry "${entry}" must look like +14155550123=userId`);
+    const user = directory.userCompany(target);
+    if (user) {
+      directory.addContact({ phone, companyId: user, userId: target });
+      continue;
+    }
+    const [companyId, employeeId] = target.split("/");
+    if (!companyId || !employeeId || !directory.roster(companyId)?.employees.some((e) => e.id === employeeId)) {
+      throw new Error(`IMESSAGE_CONTACTS: "${target}" is neither a user id nor companyId/employeeId on a roster.`);
+    }
+    directory.addContact({ phone, companyId, employeeId });
+  }
 }
 
 /** Compact one-line-per-event console trace. */

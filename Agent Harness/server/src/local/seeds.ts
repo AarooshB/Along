@@ -39,6 +39,13 @@ export const testUserSchema = z.object({
   employeeId: z.string().optional(),
 });
 
+/** Fictional phone numbers for the text-message channel (+1 …-555-01xx is reserved for fiction). */
+export const contactSchema = z.object({
+  phone: z.string().regex(/^\+[1-9]\d{6,14}$/, "E.164 phone number, e.g. +13105550101"),
+  employeeId: z.string().min(1).optional(),
+  userId: z.string().min(1).optional(),
+}).refine((c) => c.employeeId || c.userId, "A contact needs an employeeId or a userId");
+
 export const companySeedSchema = z.object({
   _notice: z.string().optional(),
   profile: companyProfileSchema,
@@ -49,6 +56,7 @@ export const companySeedSchema = z.object({
     maxConsecutiveDays: z.number().int().min(1).max(29).optional(),
   }).optional(),
   testUsers: z.array(testUserSchema).min(1),
+  contacts: z.array(contactSchema).optional(),
 });
 
 export type ShiftTemplate = z.infer<typeof shiftTemplateSchema>;
@@ -69,6 +77,15 @@ export function loadCompanySeeds(dir: string): CompanySeed[] {
     for (const u of seed.testUsers) {
       if (u.employeeId && !empIds.has(u.employeeId)) {
         throw new Error(`Seed ${path}: test user ${u.userId} references unknown employee ${u.employeeId}`);
+      }
+    }
+    const userIds = new Set(seed.testUsers.map((u) => u.userId));
+    for (const c of seed.contacts ?? []) {
+      if (c.employeeId && !empIds.has(c.employeeId)) {
+        throw new Error(`Seed ${path}: contact ${c.phone} references unknown employee ${c.employeeId}`);
+      }
+      if (c.userId && !userIds.has(c.userId)) {
+        throw new Error(`Seed ${path}: contact ${c.phone} references unknown test user ${c.userId}`);
       }
     }
     return seed;

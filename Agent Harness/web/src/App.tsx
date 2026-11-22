@@ -11,8 +11,10 @@ import {
   type ToolExecutionResult,
   type ToolInfo,
   type TraceEvent,
+  type ImessageOutcome,
 } from "./api";
 import { ChatPanel, type ChatEntry } from "./components/ChatPanel";
+import { ImessageSimulator } from "./components/ImessageSimulator";
 import { ResultsPanel } from "./components/ResultsPanel";
 import { SchedulePlanner } from "./components/SchedulePlanner";
 import { ScenarioPanel, type ScenarioRun } from "./components/ScenarioPanel";
@@ -45,7 +47,7 @@ export function App() {
   const [schedule, setSchedule] = useState<ScheduleResult | null>(null);
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [profile, setProfile] = useState<ProfileResponse | null>(null);
-  const [middleTab, setMiddleTab] = useState<"trace" | "runner" | "scenarios">("trace");
+  const [middleTab, setMiddleTab] = useState<"trace" | "runner" | "scenarios" | "imessage">("trace");
   const [flash, setFlash] = useState<string | null>(null);
   const [scenarioRuns, setScenarioRuns] = useState<Record<string, ScenarioRun>>({});
 
@@ -199,6 +201,27 @@ export function App() {
     refreshData(s.userId);
   }
 
+  function onImessage(text: string, outcome: ImessageOutcome) {
+    const turn = outcome.turn;
+    if (turn) {
+      setTurns((t) => [
+        {
+          id: crypto.randomUUID(),
+          source: "chat",
+          userId,
+          label: `iMessage: ${text}`,
+          who: `${turn.actor.displayName} @ ${company?.businessName ?? turn.actor.companyId} (by text)`,
+          events: turn.trace ?? [],
+          at: new Date(),
+          durationMs: turn.durationMs,
+        },
+        ...t,
+      ]);
+      for (const r of turn.toolResults ?? []) if (r.ok) applyToolOutput(r.resultKind, r.output);
+    }
+    refreshData(userId);
+  }
+
   function onDirectResult(tool: string, args: unknown, status: number, result: ToolExecutionResult) {
     const now = new Date().toISOString();
     const events: TraceEvent[] = [
@@ -343,6 +366,9 @@ export function App() {
             <button className={middleTab === "scenarios" ? "tab active" : "tab"} onClick={() => setMiddleTab("scenarios")}>
               Test scenarios
             </button>
+            <button className={middleTab === "imessage" ? "tab active" : "tab"} onClick={() => setMiddleTab("imessage")}>
+              iMessage
+            </button>
             {middleTab === "trace" && scopedTurns.length > 0 && (
               <button className="link" onClick={() => setTurns((all) => all.filter((turn) => turn.userId !== userId))}>
                 clear
@@ -351,6 +377,11 @@ export function App() {
           </div>
           {middleTab === "trace" && <TracePanel turns={scopedTurns} />}
           {middleTab === "runner" && <ToolRunner key={userId} tools={tools} actor={actor} onResult={onDirectResult} />}
+          {middleTab === "imessage" && (
+            <div className="scroll">
+              <ImessageSimulator companyId={actor?.companyId} viewer={actor} onOutcome={onImessage} />
+            </div>
+          )}
           {middleTab === "scenarios" && (
             <ScenarioPanel
               busy={busy}

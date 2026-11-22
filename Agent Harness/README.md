@@ -39,9 +39,10 @@ Set shell variables or copy [.env.example](.env.example) to `.env` for the harne
 1. Select a company and a manager identity. The three demo companies have separate rosters and staffing policies.
 2. In **Playground**, ask Qwen to generate next week's schedule. You can add constraints such as “Theo can't work Tuesday, and Sam can only work mornings” for Harbor Lane Café.
 3. To build a schedule from staff texts, paste a group thread into chat, for example `Maya: I can't do Saturday` lines, or use **Schedule Planner → From text messages**.
-4. Open **Schedule Planner** to see the draft calendar, assigned staff, gaps, employee hours, and solver timing. Expand the execution trace to see the validated tool arguments and solver exchange.
-5. Set dates or expand **Availability and coverage** to change a staff member's availability or a shift's headcount for the next draft. Use **Validate draft** to check a saved draft against its original inputs.
-6. Use **Run with JSON** to run the scheduling tool directly or [call FastAPI](docs/scheduling-api.md) with the complete problem. For a shortage, set a known shift's headcount above the available roster, then generate an incomplete draft.
+4. Open **Playground → iMessage** to text the assistant as a staff member or manager, by DM or in the staff group chat. Availability texts are collected per company. A manager can then text “make next week's schedule from the staff texts”. Problem reports become tickets. See [iMessage channel](docs/imessage-channel.md) to connect a real iPhone through Photon.
+5. Open **Schedule Planner** to see the draft calendar, assigned staff, gaps, employee hours, and solver timing. Expand the execution trace to see the validated tool arguments and solver exchange.
+6. Set dates or expand **Availability and coverage** to change a staff member's availability or a shift's headcount for the next draft. Use **Validate draft** to check a saved draft against its original inputs.
+7. Use **Run with JSON** to run the scheduling tool directly or [call FastAPI](docs/scheduling-api.md) with the complete problem. For a shortage, set a known shift's headcount above the available roster, then generate an incomplete draft.
 
 The **Playground** still contains Chat, Execution Inspector, the JSON Tool Runner, Test Scenarios, Company Profile, and Task Tickets. Tool permissions and reads follow the selected identity. Scheduling changes create drafts for review. Custom rosters or shifts submitted in the direct runner are previews.
 
@@ -64,5 +65,6 @@ The Python tests cover the solver and FastAPI. Vitest starts a temporary solver,
 - [Standalone API and examples](docs/scheduling-api.md)
 - [Testing strategy](docs/testing-strategy.md)
 - [Schedules from text messages](docs/schedule-intake.md)
+- [iMessage channel](docs/imessage-channel.md)
 - [Live Qwen evaluation](docs/scheduling-evaluation.md)
 - [Progress and remaining limits](docs/progress.md)

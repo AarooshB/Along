@@ -139,5 +139,12 @@
   "testUsers": [
     { "userId": "retail-manager", "displayName": "Rosa Delgado (Store Manager)", "role": "manager", "employeeId": "ret-1" },
     { "userId": "retail-employee", "displayName": "Alex Kim (Sales Associate)", "role": "employee", "employeeId": "ret-3" }
+  ],
+  "contacts": [
+    { "phone": "+12125550301", "userId": "retail-manager" },
+    { "phone": "+12125550302", "employeeId": "ret-2" },
+    { "phone": "+12125550303", "userId": "retail-employee" },
+    { "phone": "+12125550304", "employeeId": "ret-4" },
+    { "phone": "+12125550305", "employeeId": "ret-5" }
   ]
 }

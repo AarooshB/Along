@@ -61,6 +61,16 @@ MODE=ai npm start
 
 Text the same Photon number with `My demo word is maple.` After the AI replies, ask `What is my demo word?` Stop and restart the listener with `MODE=ai npm start`, then ask again in the same thread. The follow-up exercises history saved in `.data/<project-id>.sqlite`.
 
+## Connect to the Agent Harness
+
+`MODE=harness` relays every text, including group-chat texts, to the [Agent Harness](../Agent%20Harness/docs/imessage-channel.md) instead of answering with Ollama directly. The harness identifies the sender by phone number. It files tickets, stores availability texts for the manager, and builds schedules with the solver.
+
+1. In the harness `.env`, set `CHANNEL_API_KEY` and map each tester's number with `IMESSAGE_CONTACTS`, for example `+14155550123=cafe-manager`. Start the harness with `npm run dev`.
+2. In this `.env`, set `MODE=harness`, `HARNESS_URL=http://127.0.0.1:3001` and `HARNESS_API_KEY` to the same key. List every tester's number in `ALLOWED_PHONE_NUMBERS`.
+3. Run `npm start`. Text `I can't work Saturday` from a staff number. Then text `make next week's schedule from the staff texts` from the manager's number.
+
+In a group chat, the assistant answers only when a text starts with `Along`. It still stores availability texts silently. If the harness is unreachable, a DM gets a short retry message and a group chat gets no reply.
+
 ## Troubleshoot
 
 - **Photon rejects the connection.** Check the Stable project ID and secret in `.env` and confirm that iMessage is enabled on that project. For connection errors or repeated reconnects, check the Mac's network and [Photon service status](https://status.photon.codes/).

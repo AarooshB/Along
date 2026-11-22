@@ -168,5 +168,13 @@
   "testUsers": [
     { "userId": "cafe-manager", "displayName": "Maya Chen (Shift Manager)", "role": "manager", "employeeId": "cafe-1" },
     { "userId": "cafe-employee", "displayName": "Lena Novak (Barista)", "role": "employee", "employeeId": "cafe-5" }
+  ],
+  "contacts": [
+    { "phone": "+13105550101", "userId": "cafe-manager" },
+    { "phone": "+13105550102", "employeeId": "cafe-2" },
+    { "phone": "+13105550103", "employeeId": "cafe-3" },
+    { "phone": "+13105550104", "employeeId": "cafe-4" },
+    { "phone": "+13105550105", "userId": "cafe-employee" },
+    { "phone": "+13105550106", "employeeId": "cafe-6" }
   ]
 }

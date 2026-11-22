@@ -9,6 +9,8 @@ import { ToolRegistry } from "../harness/toolRegistry";
 import { createCompanyProfileTools } from "./companyProfileTools";
 import type { IntakeService } from "../scheduling/intake/service";
 import { createScheduleFromMessagesTool } from "./scheduleFromMessagesTool";
+import { createScheduleFromStaffTextsTool } from "./scheduleFromStaffTextsTool";
+import type { StaffTextStore } from "../channels/staffTexts";
 import { createScheduleTools } from "./scheduleTool";
 import { createTicketTools } from "./ticketTools";
 
@@ -35,12 +37,13 @@ export interface Services {
  *   get_schedule               yes      yes
  *   validate_schedule          yes      no
  *   schedule_from_messages     yes      no   (registered when an intake service is supplied)
+ *   schedule_from_staff_texts  yes      no   (also needs the iMessage staff-text store)
  *   update_company_profile     yes      no
  */
 export function registerDefaultTools(
   registry: ToolRegistry,
   services: Services,
-  opts: { profileMode?: "full" | "tool"; defaultTimezone?: string; intake?: IntakeService } = {},
+  opts: { profileMode?: "full" | "tool"; defaultTimezone?: string; intake?: IntakeService; staffTexts?: StaffTextStore } = {},
 ): ToolRegistry {
   const timezoneOf = async (companyId: string) => {
     try {
@@ -57,6 +60,14 @@ export function registerDefaultTools(
     registry.register(tool);
   for (const tool of createScheduleTools(services.scheduling)) registry.register(tool);
   if (opts.intake) registry.register(createScheduleFromMessagesTool(opts.intake));
+  if (opts.intake && opts.staffTexts) {
+    registry.register(createScheduleFromStaffTextsTool({
+      intake: opts.intake,
+      staffTexts: opts.staffTexts,
+      companyProfile: services.companyProfile,
+      defaultTimezone: opts.defaultTimezone ?? "UTC",
+    }));
+  }
   for (const tool of createTicketTools({ tickets: services.tickets, employees: services.employees, timezoneOf }))
     registry.register(tool);
   return registry;

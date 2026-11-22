@@ -144,5 +144,13 @@
   "testUsers": [
     { "userId": "tutoring-manager", "displayName": "Dana Whitfield (Center Director)", "role": "manager", "employeeId": "tut-1" },
     { "userId": "tutoring-employee", "displayName": "Ivy Tran (Tutor)", "role": "employee", "employeeId": "tut-6" }
+  ],
+  "contacts": [
+    { "phone": "+13125550201", "userId": "tutoring-manager" },
+    { "phone": "+13125550202", "employeeId": "tut-2" },
+    { "phone": "+13125550203", "employeeId": "tut-3" },
+    { "phone": "+13125550204", "employeeId": "tut-4" },
+    { "phone": "+13125550205", "employeeId": "tut-5" },
+    { "phone": "+13125550206", "userId": "tutoring-employee" }
   ]
 }

@@ -15,6 +15,8 @@ import { isServiceError } from "./contracts/errors";
 import { missingProfileFields } from "./context/profileText";
 import { OllamaClient } from "./llm/ollamaClient";
 import { analyzeBodySchema, generateBodySchema } from "./scheduling/intake/service";
+import { timingSafeEqual } from "node:crypto";
+import { imessageInboundSchema } from "./channels/imessageGateway";
 
 const chatBody = z.object({
   userId: z.string().min(1).max(100),
@@ -220,6 +222,53 @@ export function createApp(rt: Runtime) {
     res.json(await rt.intake.generate(rt.serviceContext(actor), body.data));
   });
 
+  // ── iMessage channel ──
+  //
+  // POST /api/channels/imessage/inbound   (called by the Photon Interaction Engine)
+  //   headers: Authorization: Bearer <CHANNEL_API_KEY>   (required when CHANNEL_API_KEY is set)
+  //   body: { conversationId, messageId, sender: "+14155550123", text, sentAt?: ISO, chatType?: "dm" | "group" }
+  //   200: { reply: string | null, route, sender, staffText?, turn? }   reply null = stay silent
+  // The sender's phone number is the only identity input: it resolves to one person and company.
+  const inbound = async (req: Request, res: Response) => {
+    const body = imessageInboundSchema.safeParse(req.body ?? {});
+    if (!body.success) {
+      res.status(400).json({ error: body.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; ") });
+      return;
+    }
+    res.json(await rt.imessage.handle(body.data));
+  };
+
+  app.post("/api/channels/imessage/inbound", async (req, res) => {
+    const key = rt.config.imessage.apiKey;
+    if (key && !bearerMatches(req.header("authorization"), key)) {
+      res.status(401).json({ error: "Missing or wrong channel API key." });
+      return;
+    }
+    await inbound(req, res);
+  });
+
+  // Playground simulator: same handler, for texting as a seeded phone number from the dashboard.
+  app.post("/api/playground/imessage", inbound);
+
+  app.get("/api/playground/imessage/contacts", async (req, res) => {
+    const companyId = typeof req.query.companyId === "string" ? req.query.companyId : "";
+    if (!companyId || !rt.local) {
+      res.status(400).json({ error: "companyId query parameter required (mock mode only)." });
+      return;
+    }
+    res.json(await rt.local.directory.listContacts(companyId));
+  });
+
+  /** Staff availability texts received for the identity's company (managers only). */
+  app.get("/api/staff-texts", async (req, res) => {
+    const actor = await actorOf(req);
+    if (actor.role !== "manager") {
+      res.status(403).json({ error: "Only managers can read staff texts." });
+      return;
+    }
+    res.json(rt.staffTexts.list(actor.companyId, { limit: 100 }));
+  });
+
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const message = err instanceof Error ? err.message : String(err);
     if (err instanceof UnknownUserError) {
@@ -240,4 +289,10 @@ export function createApp(rt: Runtime) {
   });
 
   return app;
+}
+
+function bearerMatches(header: string | undefined, key: string): boolean {
+  const given = Buffer.from(header?.replace(/^Bearer\s+/i, "") ?? "");
+  const expected = Buffer.from(key);
+  return given.length === expected.length && timingSafeEqual(given, expected);
 }

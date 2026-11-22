@@ -1,71 +1,175 @@
 import type { ScheduleResult, SchedulingService } from "../contracts";
-import { scheduleRequestSchema } from "../contracts/schemas";
-import { defineTool } from "../harness/toolRegistry";
+import { ServiceError } from "../contracts/errors";
+import { agentScheduleRequestSchema, scheduleIdSchema, scheduleRequestSchema } from "../contracts/schemas";
+import { scheduleDraftSchema, scheduleResultSchema, solverValidationSchema } from "../contracts/schedulingSchemas";
+import type { ReplyGuardResult } from "../harness/replyGuard";
+import { defineTool, ToolInputError } from "../harness/toolRegistry";
+import { looksLikeThread } from "../scheduling/intake";
+import type { ToolResultSummary } from "../harness/types";
+import { describeConstraint } from "../scheduling/intake/service";
+import type { ExtractedConstraint, IntakeQuestion } from "../scheduling/intake/types";
+import { serviceCtx } from "./common";
+import { needsAbsenceDate, schedulingIntent } from "./schedulingIntent";
 
-export function createScheduleTool(service: SchedulingService) {
-  return defineTool({
-    name: "generate_schedule",
-    description:
-      "Generate an employee shift schedule for a 7-day week with a deterministic solver " +
-      "(respects availability, max hours, no overlapping shifts, required staffing). " +
-      "For requests like 'generate next week's schedule' call it with {} (or just weekStart) " +
-      "and the company's stored employees and standard shifts are used. Only pass employees/shifts " +
-      "if the user explicitly provides them. Never invent a schedule yourself.",
-    inputSchema: scheduleRequestSchema,
-    resultKind: "schedule",
-    examples: SCHEDULE_EXAMPLES,
-    execute: (input) => service.generateSchedule(input),
-    formatForModel: summarizeSchedule,
-  });
+export function createScheduleTools(service: SchedulingService) {
+  return [
+    defineTool({
+      name: "generate_schedule",
+      description:
+        "Create a new staff schedule draft or regenerate it with changes. Loads the roster and shifts automatically. " +
+        "Use the exact start and inclusive end for a date range. Use weekday for named days within a week. " +
+        "unavailability means the employee CANNOT work. availabilityLimits means the employee CAN ONLY work within those hours. " +
+        'Examples: "Sam only mornings" -> availabilityLimits [{employee:"Sam",end:"12:00"}]. ' +
+        '"Sam off Tuesday" -> unavailability [{employee:"Sam",weekday:"tuesday"}].',
+      inputSchema: scheduleRequestSchema,
+      agentInputSchema: agentScheduleRequestSchema,
+      outputSchema: scheduleResultSchema,
+      allowedRoles: ["manager"],
+      mutating: true,
+      resultKind: "schedule",
+      examples: SCHEDULE_EXAMPLES,
+      execute: (input, ctx) => {
+        if (ctx.source === "agent" && ctx.conversation && looksLikeThread(ctx.conversation.userMessage)) {
+          throw new ToolInputError("The user pasted staff messages. Call schedule_from_messages instead; it reads them itself.");
+        }
+        return service.generateSchedule(serviceCtx(ctx), schedulingIntent(input, ctx));
+      },
+      formatForModel: summarizeSchedule,
+    }),
+    defineTool({
+      name: "get_schedule",
+      description: "Read a previously saved draft when asked to show a draft. Do not use when asked to make a new schedule. Pass its scheduleId if given.",
+      inputSchema: scheduleIdSchema,
+      outputSchema: scheduleDraftSchema,
+      resultKind: "schedule_draft",
+      execute: async ({ scheduleId }, ctx) => {
+        const draft = await service.getDraft(serviceCtx(ctx), scheduleId);
+        if (!draft) throw new ServiceError("not_found", scheduleId === undefined
+          ? "No schedule draft is saved for this company."
+          : `Schedule draft #${scheduleId} was not found for this company.`);
+        return draft;
+      },
+      formatForModel: (draft) => summarizeSchedule(draft.result),
+    }),
+    defineTool({
+      name: "validate_schedule",
+      description: "Check coverage and constraints of an existing saved draft. Pass scheduleId if specified. Omit to check the latest draft.",
+      inputSchema: scheduleIdSchema,
+      outputSchema: solverValidationSchema,
+      allowedRoles: ["manager"],
+      resultKind: "schedule_validation",
+      execute: ({ scheduleId }, ctx) => service.validateDraft(serviceCtx(ctx), scheduleId),
+      formatForModel: (r) => JSON.stringify({
+        valid: r.validation.valid,
+        complete: r.validation.complete,
+        unfilledPositions: r.validation.unfilledRequirements.reduce((sum, item) => sum + item.required - item.assigned, 0),
+        constraintViolations: r.validation.constraintViolations.slice(0, 10),
+      }),
+    }),
+  ] as const;
 }
 
-/** Compact text for a small model; the full JSON goes to the UI/trace. */
+function shortage(u: ScheduleResult["unfilledShifts"][number]): string {
+  const roles = u.missingRoles?.map((m) => `${m.required - m.assigned} ${m.role}`).join(", ");
+  return `${u.date} ${u.label ?? ""} ${u.start}–${u.end}: ${u.assigned}/${u.required} staffed` +
+    (roles ? ` (missing ${roles})` : "");
+}
+
 export function summarizeSchedule(r: ScheduleResult): string {
-  const lines = r.assignments.map(
-    (a) =>
-      `${a.weekday.slice(0, 3)} ${a.date} ${a.label ?? ""} ${a.start}-${a.end}: ` +
-      `${a.employeeNames.join(", ") || "(nobody)"}` +
-      (a.employeeIds.length < a.requiredEmployees ? ` [needs ${a.requiredEmployees}]` : ""),
-  );
   return JSON.stringify({
     status: r.status,
     feasible: r.feasible,
     message: r.message,
     weekStart: r.weekStart,
+    periodEnd: r.periodEnd,
     savedDraftId: r.draftId ?? null,
+    savedAsDraft: r.draftId != null,
+    draftStatus: r.draftStatus,
     totalHours: r.totalHours,
-    hoursByEmployee: r.hoursByEmployee.map((h) => `${h.name}: ${h.hours}/${h.maxHours}h`),
-    unfilledShifts: r.unfilledShifts.map((u) => `${u.date} ${u.start}-${u.end} (${u.assigned}/${u.required}): ${u.reason}`),
-    shifts: lines,
-    note: "The full schedule table is shown to the user in the UI. Summarize; do not list every shift unless asked.",
+    requiredHours: r.requiredHours,
+    unfilledShiftCount: r.unfilledShifts.length,
+    unfilledShifts: r.unfilledShifts.slice(0, 12).map(shortage),
+    hoursByEmployee: r.hoursByEmployee.map((h) => `${h.name}: ${Number(h.hours.toFixed(2))}h`),
+    notes: r.notes,
   });
 }
 
+/** Schedule-only replies use the actual data so a model cannot claim coverage or invent assignments. */
+export function checkSchedulingReply(reply: string, results: ToolResultSummary[], text: string): ReplyGuardResult {
+  const names = ["generate_schedule", "get_schedule", "validate_schedule", "schedule_from_messages"];
+  const last = results.filter((result) => names.includes(result.tool)).at(-1);
+  if (!last || results.some((result) => result.ok && !names.includes(result.tool) && result.tool !== "get_company_profile")) return { reply };
+  const corrected = (actual: string): ReplyGuardResult =>
+    ({ reply: actual, reason: "rendered verified scheduling outcome" });
+
+  const fromMessages = last.tool === "schedule_from_messages";
+  if (!fromMessages && needsAbsenceDate(text)) return corrected("Which day does the employee need off?");
+
+  if (!last.ok) {
+    if (last.tool === "generate_schedule" && last.errorType !== "execution_error" && !/\b(saved|created|generated|ready|done|fully staffed)\b/i.test(reply) &&
+        /\?|\b(manager|confirm|missing|need|requires|can't|cannot|couldn't|could not)\b/i.test(reply)) return { reply };
+    return corrected(last.error?.replace(/^Invalid arguments for "[^"]+": /, "") ?? "The scheduling request failed.");
+  }
+  if (last.tool === "validate_schedule") {
+    const check = solverValidationSchema.parse(last.output).validation;
+    const missing = check.unfilledRequirements.reduce((sum, requirement) => sum + requirement.required - requirement.assigned, 0);
+    const validation = check.complete
+      ? "Validation passed. Every required position is covered and the assignments respect the stored constraints."
+      : check.valid
+        ? `The assignments respect the stored constraints. The draft remains incomplete with ${missing} unfilled position(s).`
+        : `Validation found ${check.constraintViolations.length} constraint violation(s). ${check.constraintViolations[0]?.message ?? ""}`;
+    return corrected(validation);
+  }
+
+  const lines: string[] = [];
+  let r: ScheduleResult;
+  if (fromMessages) {
+    // Rendered only from verified data: constraints that were applied, open questions, and the solver outcome.
+    const out = last.output as {
+      intake: { constraints: ExtractedConstraint[]; questions: IntakeQuestion[] };
+      schedule: unknown;
+      dropped?: { id: string }[];
+    };
+    const dropped = new Set((out.dropped ?? []).map((d) => d.id));
+    const applied = out.intake.constraints.filter((c) => c.status === "apply" && !dropped.has(c.id));
+    const rejected = out.intake.constraints.filter((c) => c.status === "rejected").length;
+    lines.push(applied.length
+      ? `Applied from the messages:\n${applied.map((c) => `- ${describeConstraint(c)}`).join("\n")}`
+      : "No constraints from the messages could be applied automatically.");
+    if (out.intake.questions.length) {
+      lines.push(`Needs your confirmation:\n${out.intake.questions.slice(0, 8).map((q) => `- ${q.text}`).join("\n")}`);
+    }
+    if (rejected) lines.push(`${rejected} statement(s) were not used.`);
+    r = scheduleResultSchema.parse(out.schedule);
+  } else {
+    r = last.tool === "get_schedule" ? scheduleDraftSchema.parse(last.output).result : scheduleResultSchema.parse(last.output);
+  }
+  lines.push(r.message);
+  if (r.draftId != null) lines.push(`Draft #${r.draftId} covers ${r.weekStart}${r.periodEnd ? ` through ${r.periodEnd}` : ""}.`);
+  if (r.notes?.length && !fromMessages) lines.push(...r.notes);
+  if (r.draftStatus === "incomplete") {
+    lines.push(...r.unfilledShifts.slice(0, 6).map((u) => `- ${shortage(u)}. ${u.reason}`));
+    if (r.unfilledShifts.length > 6) lines.push(`${r.unfilledShifts.length - 6} more shifts have gaps. See Schedule Planner for the full list.`);
+  }
+  if (r.feasible && (last.tool === "get_schedule" || /\b(list|show|who|assignments|every shift)\b/i.test(text))) {
+    lines.push(...r.assignments.slice(0, 28).map((s) =>
+      `- ${s.date} ${s.label ?? ""} ${s.start}–${s.end}: ${s.employeeNames.join(", ")}`));
+    if (r.assignments.length > 28) lines.push("See Schedule Planner for all assignments.");
+  }
+  return corrected(lines.join("\n"));
+}
+
 const SCHEDULE_EXAMPLES = [
-  { label: "Next week (stored roster + standard shifts)", input: {} },
-  { label: "Specific week", input: { weekStart: "2026-11-30" } },
+  { label: "Next week", input: {} },
+  { label: "Specific period", input: { weekStart: "2026-11-30", periodEnd: "2026-12-06" } },
   {
-    label: "Custom small problem (feasible)",
+    label: "Preview an impossible shift",
     input: {
       employees: [
-        { id: "a", name: "Alex", maxHours: 16, availability: [{ day: "monday", start: "08:00", end: "18:00" }] },
-        { id: "b", name: "Bea", maxHours: 8, availability: [{ day: "monday", start: "08:00", end: "13:00" }] },
+        { id: "preview-a", name: "Alex", maxHours: 16, availability: [{ day: "monday", start: "08:00", end: "18:00" }] },
       ],
-      shifts: [
-        { id: "mon-am", date: "2026-11-23", start: "08:00", end: "12:00", requiredEmployees: 2 },
-        { id: "mon-pm", date: "2026-11-23", start: "12:00", end: "18:00", requiredEmployees: 1 },
-      ],
+      shifts: [{ id: "preview-opening", date: "2026-11-30", start: "09:00", end: "12:00", requiredEmployees: 2 }],
       saveDraft: false,
-    },
-  },
-  {
-    label: "Infeasible (needs 3, only 2 available)",
-    input: {
-      employees: [
-        { id: "a", name: "Alex", maxHours: 40, availability: [{ day: "monday", start: "08:00", end: "18:00" }] },
-        { id: "b", name: "Bea", maxHours: 40, availability: [{ day: "monday", start: "08:00", end: "18:00" }] },
-      ],
-      shifts: [{ id: "mon", date: "2026-11-23", start: "09:00", end: "17:00", requiredEmployees: 3 }],
     },
   },
 ];

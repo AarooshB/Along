@@ -1,22 +1,63 @@
-import type { CompanyProfileService, SchedulingService, TicketService } from "../contracts";
+import type {
+  CompanyProfileService,
+  EmployeeDirectory,
+  IdentityService,
+  SchedulingService,
+  TicketService,
+} from "../contracts";
 import { ToolRegistry } from "../harness/toolRegistry";
-import { createCompanyProfileTool } from "./companyProfileTool";
-import { createScheduleTool } from "./scheduleTool";
+import { createCompanyProfileTools } from "./companyProfileTools";
+import type { IntakeService } from "../scheduling/intake/service";
+import { createScheduleFromMessagesTool } from "./scheduleFromMessagesTool";
+import { createScheduleTools } from "./scheduleTool";
 import { createTicketTools } from "./ticketTools";
 
+/** Everything the harness depends on. Each entry is an interface from ../contracts. */
 export interface Services {
   scheduling: SchedulingService;
   tickets: TicketService;
+  employees: EmployeeDirectory;
   companyProfile: CompanyProfileService;
+  identities: IdentityService;
 }
 
 /**
- * Registers the three capabilities. Tools depend only on the service interfaces,
- * so swapping a local implementation for an engine client changes nothing here.
+ * Registers the business tools. Tools depend only on the service interfaces,
+ * so swapping a local mock for an engine client changes nothing here.
+ *
+ * Permissions (also enforced at execution time):
+ *   tool                     manager  employee
+ *   get_company_profile        yes      yes
+ *   list_tickets               yes      yes
+ *   create_ticket              yes      yes
+ *   update_ticket              yes      own tickets, status only
+ *   generate_schedule          yes      no
+ *   get_schedule               yes      yes
+ *   validate_schedule          yes      no
+ *   schedule_from_messages     yes      no   (registered when an intake service is supplied)
+ *   update_company_profile     yes      no
  */
-export function registerDefaultTools(registry: ToolRegistry, services: Services): ToolRegistry {
-  registry.register(createScheduleTool(services.scheduling));
-  for (const tool of createTicketTools(services.tickets)) registry.register(tool);
-  registry.register(createCompanyProfileTool(services.companyProfile));
+export function registerDefaultTools(
+  registry: ToolRegistry,
+  services: Services,
+  opts: { profileMode?: "full" | "tool"; defaultTimezone?: string; intake?: IntakeService } = {},
+): ToolRegistry {
+  const timezoneOf = async (companyId: string) => {
+    try {
+      const p = await services.companyProfile.getCompanyProfile({
+        companyId,
+        actor: { userId: "system", role: "manager" },
+      });
+      return p?.timezone ?? opts.defaultTimezone ?? "UTC";
+    } catch {
+      return opts.defaultTimezone ?? "UTC";
+    }
+  };
+  for (const tool of createCompanyProfileTools(services.companyProfile, { profileMode: opts.profileMode ?? "full" }))
+    registry.register(tool);
+  for (const tool of createScheduleTools(services.scheduling)) registry.register(tool);
+  if (opts.intake) registry.register(createScheduleFromMessagesTool(opts.intake));
+  for (const tool of createTicketTools({ tickets: services.tickets, employees: services.employees, timezoneOf }))
+    registry.register(tool);
   return registry;
 }

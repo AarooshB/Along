@@ -1,0 +1,12 @@
+# Agent Harness development
+
+Read [architecture](docs/architecture.md) and [tool contracts](docs/tool-contracts.md) before changing provider boundaries. Use the [scheduling contract](docs/scheduling-api.md) when changing the TypeScript adapter or the Python service.
+
+- Keep the Qwen/Ollama loop provider-neutral. The model supplies scheduling intent and the solver creates assignments.
+- Derive company context from `Actor` / `ServiceContext`. Keep all draft, roster, profile and ticket access tenant-scoped.
+- Extend shared TypeScript contracts and Zod together. Update the Pydantic request and response models when the scheduling API changes.
+- Keep hard constraints in the CP-SAT model and the independent validator. Treat full, incomplete, timeout and error outcomes explicitly.
+- Use SQLite `schedule_drafts` through the Action adapter for draft persistence. Keep the Python service stateless.
+- Preserve testing identities, ticket behavior, and the existing dashboard entry points when extending the planner.
+
+Set up the native Python virtual environment and Node dependencies using the [README](README.md). Run `npm run test:solver`, `npm test`, `npm run typecheck`, and `npm run build:web`. Run `npm run benchmark:scheduling -- <label>` with Ollama and the standalone service up after changing scheduling prompts or tool schemas.

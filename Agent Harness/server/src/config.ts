@@ -10,21 +10,48 @@ const num = (v: string | undefined, d: number) => (v === undefined || v === "" ?
 
 export const config = {
   port: num(env.PORT, 3001),
+  host: env.HARNESS_HOST || "127.0.0.1",
   ollama: {
     host: (env.OLLAMA_HOST ?? "http://127.0.0.1:11434").replace(/\/$/, ""),
     model: env.OLLAMA_MODEL ?? "qwen3.5:4b",
     think: bool(env.OLLAMA_THINK, false),
     numCtx: num(env.OLLAMA_NUM_CTX, 16384),
     temperature: num(env.OLLAMA_TEMPERATURE, 0.2),
-    timeoutMs: num(env.OLLAMA_TIMEOUT_MS, 180_000),
+    timeoutMs: num(env.OLLAMA_TIMEOUT_MS, 120_000),
+  },
+  scheduling: {
+    baseUrl: (env.SCHEDULING_API_URL ?? "http://127.0.0.1:8001").replace(/\/$/, ""),
+    apiKey: env.SCHEDULING_API_KEY || undefined,
+    timeoutMs: num(env.SCHEDULING_API_TIMEOUT_MS, 10_000),
+  },
+  /** Schedule intake: let the LLM propose constraints for messages the rules did not explain (always re-validated). */
+  scheduleIntake: {
+    useModel: bool(env.SCHEDULE_INTAKE_MODEL, true),
   },
   dbPath: resolve(env.DB_PATH ?? "server/data/harness.db"),
-  companyProfilePath: resolve(env.COMPANY_PROFILE_PATH ?? "server/data/company-profile.json"),
-  sampleBusinessPath: resolve(env.SAMPLE_BUSINESS_PATH ?? "server/data/sample-business.json"),
+  /** Seed files for the fictional demo companies (copied into SQLite on first run). */
+  companiesDir: resolve(env.COMPANIES_DIR ?? "server/data/companies"),
   maxIterations: num(env.AGENT_MAX_ITERATIONS, 5),
+  /** Extra attempts for retryable LLM errors (connection refused, 5xx). */
+  llmRetries: num(env.LLM_RETRIES, 1),
+  /** "full": stored profile is rendered into every system prompt; "tool": model must call get_company_profile. */
+  profileContextMode: (env.PROFILE_CONTEXT_MODE === "tool" ? "tool" : "full") as "full" | "tool",
   traceLog: bool(env.TRACE_LOG, true),
-  /** Fallback timezone if the company profile can't be read. */
+  /** Fallback timezone if a company profile can't be read. */
   defaultTimezone: env.APP_TIMEZONE ?? "America/Los_Angeles",
+  /**
+   * Which implementations back the contracts:
+   *   mock: local SQLite/JSON mocks (default)
+   *   http: HTTP clients for the real engines (see docs/architecture.md)
+   */
+  adapters: {
+    action: (env.ACTION_ENGINE_MODE === "http" ? "http" : "mock") as "mock" | "http",
+    memory: (env.MEMORY_ENGINE_MODE === "http" ? "http" : "mock") as "mock" | "http",
+    actionEngineUrl: env.ACTION_ENGINE_URL ?? "",
+    memoryEngineUrl: env.MEMORY_ENGINE_URL ?? "",
+    apiKey: env.ENGINE_API_KEY ?? "",
+    timeoutMs: num(env.ENGINE_TIMEOUT_MS, 10_000),
+  },
 };
 
 export type AppConfig = typeof config;

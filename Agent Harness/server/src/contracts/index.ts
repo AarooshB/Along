@@ -1,3 +1,5 @@
+import type { ScheduleCheck, SolverIssue, SolverOptimization, SolverValidationResult } from "./schedulingSchemas";
+
 /**
  * Integration contracts.
  *
@@ -14,7 +16,7 @@
  * authenticated identity, never from model-generated tool arguments. Services
  * must scope all reads and writes to that company.
  *
- * See docs/tool-contracts.md and docs/integration.md.
+ * See docs/tool-contracts.md and docs/architecture.md.
  */
 
 // ───────────────────────────── Identity & request context ─────────────────────────────
@@ -38,6 +40,19 @@ export interface ServiceContext {
   actor: Pick<Actor, "userId" | "role" | "employeeId">;
   /** Correlation id for logs / idempotency (e.g. the chat turn id). */
   requestId?: string;
+  /** Stable for retries, supplied by the caller or interaction channel. */
+  idempotencyKey?: string;
+  traceHttp?: (event: ServiceHttpExchange) => void;
+}
+
+export interface ServiceHttpExchange {
+  method: "POST";
+  path: string;
+  request: unknown;
+  response?: unknown;
+  status?: number;
+  durationMs: number;
+  error?: string;
 }
 
 export interface IdentityService {
@@ -155,9 +170,14 @@ export interface Employee {
   role?: string;
   /** Extra roles this person is qualified to fill (e.g. a manager who can also cover "barista"). */
   qualifiedRoles?: string[];
-  /** Maximum hours this employee may work across the whole request (e.g. one week). */
+  /** Maximum hours this employee may work per local Monday-to-Monday week. */
   maxHours: number;
   availability: AvailabilityWindow[];
+  skills?: string[];
+  minPreferredHours?: number;
+  approvedTimeOff?: { date: string; start?: string; end?: string }[];
+  preferredShifts?: AvailabilityWindow[];
+  undesiredShifts?: AvailabilityWindow[];
 }
 
 export type EmployeeMatch =
@@ -177,9 +197,10 @@ export interface EmployeeDirectory {
 export interface RoleRequirement {
   role: string;
   count: number;
+  skills?: string[];
 }
 
-/** A concrete shift. Same-day only (end must be after start). */
+/** A concrete shift. An end before the start rolls into the next local day. */
 export interface Shift {
   id: string;
   /** "YYYY-MM-DD" */
@@ -189,6 +210,8 @@ export interface Shift {
   requiredEmployees: number;
   /** At least `count` of the assigned people must hold `role`. Sum of counts <= requiredEmployees. */
   requiredRoles?: RoleRequirement[];
+  requiredSkills?: string[];
+  priority?: number;
   label?: string;
 }
 
@@ -196,10 +219,37 @@ export interface Shift {
 export interface DateUnavailability {
   /** Employee id or name (resolved within the current company). */
   employee: string;
-  date: string;
+  date?: string;
+  weekday?: Weekday;
   /** Optional partial-day window; omit for the whole day. */
   start?: string;
   end?: string;
+}
+
+export interface AvailabilityLimit {
+  employee: string;
+  date?: string;
+  weekday?: Weekday;
+  start?: string;
+  end?: string;
+}
+
+/**
+ * Soft scheduling preference for one draft (e.g. from a staff text thread).
+ * Mapped to the solver's preferredShifts / undesiredShifts scoring; never a hard rule.
+ */
+export interface SchedulePreference {
+  employee: string;
+  kind: "prefers" | "avoids";
+  date?: string;
+  weekday?: Weekday;
+  start?: string;
+  end?: string;
+}
+
+export interface CoverageOverride {
+  shiftId: string;
+  requiredEmployees: number;
 }
 
 /**
@@ -211,10 +261,16 @@ export interface DateUnavailability {
 export interface ScheduleRequest {
   /** Monday of the week to schedule, "YYYY-MM-DD". Defaults to next Monday. */
   weekStart?: string;
+  /** Inclusive end date. Defaults to six days after weekStart. */
+  periodEnd?: string;
   employees?: Employee[];
   shifts?: Shift[];
   unavailability?: DateUnavailability[];
-  /** Persist feasible schedules as drafts (default true). */
+  availabilityLimits?: AvailabilityLimit[];
+  coverageOverrides?: CoverageOverride[];
+  /** Soft preferences applied to this draft only. */
+  preferences?: SchedulePreference[];
+  /** Persist verified company schedules as drafts (default true). */
   saveDraft?: boolean;
 }
 
@@ -260,7 +316,9 @@ export type ScheduleStatus =
   /** Search budget hit before a full schedule was found; best partial returned (not a proof). */
   | "search_limit_reached"
   /** Request exceeds the documented problem-size limit; nothing was solved. */
-  | "too_large";
+  | "too_large"
+  | "timeout"
+  | "error";
 
 export interface ScheduleResult {
   status: ScheduleStatus;
@@ -268,6 +326,12 @@ export interface ScheduleResult {
   message: string;
   companyId?: string;
   weekStart?: string;
+  periodEnd?: string;
+  timezone?: string;
+  draftStatus?: "complete" | "incomplete" | "none";
+  validation?: ScheduleCheck;
+  diagnostics?: SolverIssue[];
+  optimization?: SolverOptimization | null;
   /** Set when the schedule was saved as a draft. */
   draftId?: number;
   assignments: ShiftAssignment[];
@@ -296,9 +360,21 @@ export interface ScheduleDraft {
   result: ScheduleResult;
 }
 
+export interface SchedulePlan {
+  companyId: string;
+  weekStart: string;
+  periodEnd: string;
+  timezone: string;
+  employees: Pick<Employee, "id" | "name">[];
+  shifts: Shift[];
+}
+
 export interface SchedulingService {
   generateSchedule(ctx: ServiceContext, request: ScheduleRequest): Promise<ScheduleResult>;
   listDrafts(ctx: ServiceContext, limit?: number): Promise<ScheduleDraft[]>;
+  getDraft(ctx: ServiceContext, scheduleId?: number): Promise<ScheduleDraft | null>;
+  validateDraft(ctx: ServiceContext, scheduleId?: number): Promise<SolverValidationResult>;
+  getInputs(ctx: ServiceContext, period: Pick<ScheduleRequest, "weekStart" | "periodEnd">): Promise<SchedulePlan>;
 }
 
 // ───────────────────────────── Tickets (Action Engine) ─────────────────────────────

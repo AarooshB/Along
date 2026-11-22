@@ -1,14 +1,12 @@
-import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { Employee, Shift, Weekday } from "../src/contracts";
-import { openDatabase } from "../src/local/db";
-import { LocalSchedulingService } from "../src/local/scheduler/localSchedulingService";
-import { buildWeekShifts, loadSampleBusiness } from "../src/local/scheduler/sampleBusiness";
+import { buildWeekShifts } from "../src/local/seeds";
 import { ScheduleInputError, solveSchedule } from "../src/local/scheduler/solver";
+import { MockLLMClient } from "../src/llm/mockLlmClient";
 import { toMinutes, weekdayOf } from "../src/util/dates";
-import { filledPositions, findViolations, FIXED_NOW, NEXT_MONDAY } from "./helpers";
+import { COMPANIES, filledPositions, findViolations, NEXT_MONDAY, seedOf, SEEDS, svcCtx, testRuntime, USERS } from "./helpers";
 
-const business = loadSampleBusiness(resolve("server/data/sample-business.json"));
+const business = seedOf(COMPANIES.cafe);
 const MON = "2026-11-23";
 
 const emp = (id: string, maxHours: number, day: Weekday = "monday", start = "08:00", end = "18:00"): Employee => ({
@@ -25,9 +23,20 @@ const shift = (id: string, start: string, end: string, requiredEmployees = 1, da
   requiredEmployees,
 });
 
-describe("sample business data", () => {
-  it("has 5 employees and 7 days of shifts", () => {
-    expect(business.employees).toHaveLength(5);
+describe("seeded demo companies", () => {
+  it.each(SEEDS.map((s) => [s.profile.companyId, s] as const))(
+    "%s: default week is fully staffed and passes the independent checker",
+    (_id, seed) => {
+      const shifts = buildWeekShifts(seed.shiftTemplates, NEXT_MONDAY);
+      const r = solveSchedule({ employees: seed.employees, shifts });
+      expect(r.status).toBe("feasible");
+      expect(findViolations(seed.employees, shifts, r)).toEqual([]);
+      expect(r.totalHours).toBe(r.requiredHours);
+    },
+  );
+
+  it("café has 6 employees and 7 days of shifts", () => {
+    expect(business.employees).toHaveLength(6);
     const shifts = buildWeekShifts(business.shiftTemplates, NEXT_MONDAY);
     expect(new Set(shifts.map((s) => s.date)).size).toBe(7);
     expect(shifts).toHaveLength(14);
@@ -42,6 +51,7 @@ describe("sample business data", () => {
     expect(r.unfilledShifts).toEqual([]);
     expect(findViolations(business.employees, shifts, r)).toEqual([]);
     expect(filledPositions(r)).toBe(28);
+    expect(r.assignments.every((a) => a.requiredRoles?.length)).toBe(true);
     expect(r.totalHours).toBe(r.requiredHours);
     expect(r.totalHours).toBe(r.hoursByEmployee.reduce((s, h) => s + h.hours, 0));
     for (const h of r.hoursByEmployee) expect(h.hours).toBeLessThanOrEqual(h.maxHours);
@@ -148,7 +158,7 @@ describe("infeasible and oversized requests", () => {
     expect(r.stats.searchComplete).toBe(true);
     expect(r.message).toMatch(/No valid schedule/);
     expect(r.unfilledShifts).toEqual([
-      expect.objectContaining({ shiftId: "big", required: 3, assigned: 2, reason: expect.stringMatching(/Only 2/) }),
+      expect.objectContaining({ shiftId: "big", required: 3, assigned: 2, reason: expect.stringMatching(/only 2 employee/) }),
     ]);
     // Best partial schedule is still returned.
     expect(r.assignments[0].employeeIds).toEqual(["a", "b"]);
@@ -157,7 +167,7 @@ describe("infeasible and oversized requests", () => {
   it("reports a shift that nobody can work", () => {
     const r = solveSchedule({ employees: [emp("a", 40, "tuesday")], shifts: [shift("s", "09:00", "10:00")] });
     expect(r.status).toBe("infeasible");
-    expect(r.unfilledShifts[0].reason).toMatch(/Only 0 .*nobody/);
+    expect(r.unfilledShifts[0].reason).toMatch(/only 0 .*nobody/);
   });
 
   it("refuses requests beyond the documented problem-size limit", () => {
@@ -182,47 +192,51 @@ describe("infeasible and oversized requests", () => {
   });
 });
 
-describe("LocalSchedulingService", () => {
-  const make = () => {
-    const db = openDatabase(":memory:");
-    const service = new LocalSchedulingService({
-      db,
-      business,
-      timezone: "America/Los_Angeles",
-      clock: () => FIXED_NOW,
-    });
-    return { db, service };
-  };
+describe("LocalSchedulingService (company-scoped)", () => {
+  const make = () => testRuntime(new MockLLMClient([]));
 
-  it("defaults to next week with the stored roster and saves a draft", async () => {
-    const { service } = make();
-    const r = await service.generateSchedule({});
+  it("defaults to next week with the company's stored roster and saves a draft for that company", async () => {
+    const rt = make();
+    const cafe = await svcCtx(rt, USERS.cafeManager);
+    const r = await rt.services.scheduling.generateSchedule(cafe, {});
     expect(r.weekStart).toBe(NEXT_MONDAY);
     expect(r.feasible).toBe(true);
+    expect(r.companyId).toBe(COMPANIES.cafe);
     expect(r.draftId).toBe(1);
-    const drafts = await service.listDrafts();
+    const drafts = await rt.services.scheduling.listDrafts(cafe);
     expect(drafts).toHaveLength(1);
-    expect(drafts[0]).toMatchObject({ id: 1, status: "draft", weekStart: NEXT_MONDAY });
+    expect(drafts[0]).toMatchObject({ id: 1, companyId: COMPANIES.cafe, status: "draft", weekStart: NEXT_MONDAY });
     expect(drafts[0].result.assignments).toEqual(r.assignments);
-    expect(drafts[0].result.draftId).toBe(1);
+    // Drafts are isolated per company.
+    expect(await rt.services.scheduling.listDrafts(await svcCtx(rt, USERS.retailManager))).toHaveLength(0);
+  });
+
+  it("uses each company's own roster", async () => {
+    const rt = make();
+    const t = await rt.services.scheduling.generateSchedule(await svcCtx(rt, USERS.tutoringManager), { saveDraft: false });
+    const names = new Set(t.assignments.flatMap((a) => a.employeeNames));
+    expect(names.has("Sam Lee")).toBe(true);
+    expect(names.has("Maya Chen")).toBe(false);
+    expect(t.assignments).toHaveLength(6); // Mon-Fri afternoons + Saturday
   });
 
   it("does not save infeasible schedules, or when saveDraft is false", async () => {
-    const { service } = make();
-    const infeasible = await service.generateSchedule({
+    const rt = make();
+    const ctx = await svcCtx(rt, USERS.cafeManager);
+    const infeasible = await rt.services.scheduling.generateSchedule(ctx, {
       employees: [emp("a", 40)],
       shifts: [shift("s", "09:00", "10:00", 2)],
     });
     expect(infeasible.draftId).toBeUndefined();
-    const noSave = await service.generateSchedule({ saveDraft: false });
+    const noSave = await rt.services.scheduling.generateSchedule(ctx, { saveDraft: false });
     expect(noSave.feasible).toBe(true);
     expect(noSave.draftId).toBeUndefined();
-    expect(await service.listDrafts()).toHaveLength(0);
+    expect(await rt.services.scheduling.listDrafts(ctx)).toHaveLength(0);
   });
 
   it("uses explicit shifts and infers weekStart from them", async () => {
-    const { service } = make();
-    const r = await service.generateSchedule({
+    const rt = make();
+    const r = await rt.services.scheduling.generateSchedule(await svcCtx(rt, USERS.cafeManager), {
       employees: [emp("a", 40, "tuesday")],
       shifts: [shift("t", "09:00", "10:00", 1, "2026-12-01")],
     });

@@ -1,0 +1,116 @@
+import { z } from "zod";
+import type { ScheduleResult } from "../contracts";
+import { ServiceError } from "../contracts/errors";
+import { schedulePeriodSchema } from "../contracts/schemas";
+import { defineTool } from "../harness/toolRegistry";
+import {
+  describeConstraint, intakeMessageInputSchema, type DroppedConstraint, type IntakeService,
+} from "../scheduling/intake/service";
+import type { IntakeResult } from "../scheduling/intake/types";
+import { looksLikeThread } from "../scheduling/intake";
+import { serviceCtx } from "./common";
+import { summarizeSchedule } from "./scheduleTool";
+
+export const SCHEDULE_FROM_MESSAGES = "schedule_from_messages";
+
+/** Direct (dashboard/integration) input. The model only sees the period fields. */
+const directInputSchema = schedulePeriodSchema.extend({
+  text: z.string().trim().min(1).max(20_000).optional().describe("Pasted message thread or a manager's request."),
+  messages: z.array(intakeMessageInputSchema).min(1).max(200).optional().describe("Structured messages {speaker,text,sentAt?}."),
+  useModel: z.boolean().optional().describe("Set false to use only the deterministic rules."),
+  confirmedConstraintIds: z.array(z.string().min(1).max(100)).max(500).optional()
+    .describe("needs_confirmation constraint ids the manager approved."),
+});
+
+export interface ScheduleFromMessagesOutput {
+  intake: IntakeResult;
+  schedule: ScheduleResult;
+  dropped: DroppedConstraint[];
+}
+
+export function createScheduleFromMessagesTool(intake: IntakeService) {
+  return defineTool({
+    name: SCHEDULE_FROM_MESSAGES,
+    description:
+      "Build a schedule draft from staff messages. Use when the user pastes or forwards texts from employees or a group chat " +
+      "(several people saying when they can or cannot work). The pasted messages are read automatically; only pass " +
+      "weekStart/periodEnd if the user names the period. For a normal request written by the manager, use generate_schedule.",
+    inputSchema: directInputSchema,
+    agentInputSchema: schedulePeriodSchema,
+    allowedRoles: ["manager"],
+    mutating: true,
+    resultKind: "schedule_intake",
+    examples: [
+      {
+        label: "Group chat thread",
+        input: { text: "Sam: I can't work Saturday\nPriya: I'd prefer mornings Tuesday\nTheo: I can cover Sam's Saturday" },
+      },
+    ],
+    execute: async (input, ctx): Promise<ScheduleFromMessagesOutput> => {
+      const service = serviceCtx(ctx);
+      const direct = input as z.infer<typeof directInputSchema>;
+      const fromAgent = ctx.source === "agent";
+      const text = fromAgent ? ctx.conversation?.userMessage : direct.text;
+      const messages = fromAgent ? undefined : direct.messages;
+      if (!text?.trim() && !messages?.length) {
+        throw new ServiceError("invalid_input", "Paste the staff messages to read.");
+      }
+      // The model may only choose the period when the user named it; otherwise use the
+      // default (next Monday–Sunday). Live qwen picked a Thursday-start week for "saturday".
+      const period = fromAgent && !periodNamed(text ?? "", input.weekStart)
+        ? { weekStart: undefined, periodEnd: undefined }
+        : { weekStart: input.weekStart, periodEnd: input.periodEnd };
+      const result = await intake.analyze(service, {
+        text: messages?.length ? undefined : text,
+        messages,
+        ...period,
+        useModel: fromAgent ? undefined : direct.useModel,
+        actorName: ctx.actor.displayName,
+      });
+      const generated = await intake.generate(service, {
+        intake: result,
+        confirmedConstraintIds: fromAgent ? [] : direct.confirmedConstraintIds,
+      });
+      return { intake: { ...result, request: generated.request }, schedule: generated.schedule, dropped: generated.dropped };
+    },
+    formatForModel: (out) => summarizeIntake(out),
+  });
+}
+
+export function summarizeIntake(out: ScheduleFromMessagesOutput): string {
+  const applied = out.intake.constraints.filter((c) => c.status === "apply" && !out.dropped.some((d) => d.id === c.id));
+  const rejected = out.intake.constraints.filter((c) => c.status === "rejected");
+  return JSON.stringify({
+    applied: applied.map(describeConstraint),
+    questions: out.intake.questions.map((q) => q.text),
+    rejected: rejected.length,
+    rejectedReasons: rejected.slice(0, 5).map((c) => `${c.evidence}: ${c.reason ?? "not applied"}`),
+    schedule: JSON.parse(summarizeSchedule(out.schedule)),
+  });
+}
+
+/**
+ * Deterministic routing for a chat turn. A pasted multi-person staff thread must go through
+ * the intake pipeline (speaker attribution, hedges, swaps, grounding), never through
+ * generate_schedule, so generate_schedule is withheld from the model for that turn.
+ * Live qwen3.5:4b chose generate_schedule for 12/12 pasted threads without this.
+ */
+export function focusScheduleTools({ text, allowedTools }: { text: string; allowedTools: string[] }): string[] | undefined {
+  if (!allowedTools.includes("schedule_from_messages") || !looksLikeThread(text)) return undefined;
+  return allowedTools.filter((tool) => tool !== "generate_schedule");
+}
+
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+/** True when the text names the period starting at `weekStart` (its day of month, with a month or ordinal). */
+export function periodNamed(text: string, weekStart: string | undefined): boolean {
+  if (!weekStart) return false;
+  const [, month, day] = weekStart.split("-").map(Number);
+  const t = text.toLowerCase();
+  if (t.includes(weekStart)) return true;
+  const d = String(day);
+  const monthWord = MONTHS[month - 1];
+  return new RegExp(`\\b${monthWord}[a-z]*\\.?\\s+${d}(st|nd|rd|th)?\\b`).test(t) ||
+    new RegExp(`\\b${month}/${d}\\b`).test(t) ||
+    new RegExp(`\\bweek of (the )?${d}(st|nd|rd|th)\\b`).test(t);
+}

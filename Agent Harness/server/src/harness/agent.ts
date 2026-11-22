@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { ToolRegistry } from "./toolRegistry";
-import { guardReply } from "./replyGuard";
+import { guardReply, type ReplyGuardResult } from "./replyGuard";
 import { InMemorySessionStore, type ProcessedMessageStore, type SessionStore } from "./sessionStore";
 import type {
   AgentTurnResult,
@@ -42,6 +42,13 @@ export interface AgentHarnessOptions {
   llmRetries?: number;
   /** Append a system note when the reply claims a success the tool results contradict. Default true. */
   replyGuard?: boolean;
+  checkToolReply?: (reply: string, results: ToolResultSummary[], userText: string) => ReplyGuardResult;
+  /**
+   * Deterministic per-turn routing: return the subset of allowed tools to offer for this
+   * message (e.g. hide generate_schedule when the user pasted a staff text thread), or
+   * undefined to offer every allowed tool. Never widens permissions.
+   */
+  focusTools?: (input: { actor: HarnessActor; text: string; allowedTools: string[] }) => string[] | undefined;
   clock?: () => Date;
   /** Called for every trace event as it happens (e.g. console logging). */
   onTrace?: (sessionId: string, event: TraceEvent) => void;
@@ -73,6 +80,8 @@ export class AgentHarness {
   readonly maxIterations: number;
   private readonly llmRetries: number;
   private readonly replyGuard: boolean;
+  private readonly checkToolReply: AgentHarnessOptions["checkToolReply"];
+  private readonly focusTools: AgentHarnessOptions["focusTools"];
   private readonly buildContext: AgentHarnessOptions["buildContext"];
   private readonly clock: () => Date;
   private readonly onTrace?: AgentHarnessOptions["onTrace"];
@@ -84,6 +93,8 @@ export class AgentHarness {
     this.maxIterations = opts.maxIterations ?? 5;
     this.llmRetries = opts.llmRetries ?? 1;
     this.replyGuard = opts.replyGuard ?? true;
+    this.checkToolReply = opts.checkToolReply;
+    this.focusTools = opts.focusTools;
     this.buildContext = opts.buildContext;
     this.clock = opts.clock ?? (() => new Date());
     this.onTrace = opts.onTrace;
@@ -93,6 +104,9 @@ export class AgentHarness {
     const { sessionId, actor, text: userText, messageId } = input;
     const key: SessionKey = { companyId: actor.companyId, userId: actor.userId, sessionId };
     const turnId = randomUUID();
+    const idempotencyKey = messageId
+      ? `message:${createHash("sha256").update(JSON.stringify([actor.userId, sessionId, messageId])).digest("hex")}`
+      : undefined;
     const turnStarted = performance.now();
     const now = this.clock();
     const trace: TraceEvent[] = [];
@@ -136,6 +150,7 @@ export class AgentHarness {
 
     try {
       const { allowed, denied } = this.registry.partition(actor);
+      const focus = this.focusTools?.({ actor, text: userText, allowedTools: allowed })?.filter((t) => allowed.includes(t));
       const history = this.sessions.get(key);
       const ctx =
         typeof this.buildContext === "string"
@@ -149,7 +164,7 @@ export class AgentHarness {
         deniedTools: denied,
         historyMessages: history.length,
         systemPromptChars: ctx.systemPrompt.length,
-        info: ctx.info ?? {},
+        info: { ...(ctx.info ?? {}), ...(focus ? { focusedTools: focus } : {}) },
       });
 
       const lastAssistant = [...history].reverse().find((m) => m.role === "assistant" && !m.toolCalls?.length);
@@ -158,7 +173,7 @@ export class AgentHarness {
         lastAssistantMessage: lastAssistant?.content,
         priorUserMessages: history.filter((m) => m.role === "user").map((m) => m.content),
       };
-      const tools = this.registry.toLLMTools(actor);
+      const tools = this.registry.toLLMTools(actor).filter((t) => !focus || focus.includes(t.name));
       const buildMessages = (): ChatMessage[] => [
         { role: "system", content: ctx.systemPrompt },
         ...history,
@@ -205,8 +220,12 @@ export class AgentHarness {
             actor,
             source: "agent",
             turnId,
+            idempotencyKey,
             conversation,
           });
+          for (const exchange of result.httpTrace ?? []) {
+            record({ type: "tool_http", iteration: iterations, callId: call.id, tool: call.name, exchange });
+          }
           if (result.ok) {
             record({
               type: "tool_result",
@@ -235,6 +254,7 @@ export class AgentHarness {
               tool: call.name,
               errorType: result.errorType,
               message: result.message,
+              input: result.input,
               issues: result.issues,
               ignoredArguments: result.ignoredArguments,
               durationMs: result.durationMs,
@@ -272,7 +292,8 @@ export class AgentHarness {
       }
 
       if (this.replyGuard) {
-        const guarded = guardReply(reply, toolResults, (t) => !!this.registry.get(t)?.mutating);
+        const checked = this.checkToolReply?.(reply, toolResults, userText);
+        const guarded = checked?.reason ? checked : guardReply(reply, toolResults, (t) => !!this.registry.get(t)?.mutating);
         if (guarded.reason) {
           record({ type: "reply_guard", reason: guarded.reason, originalReply: reply });
           reply = guarded.reply;

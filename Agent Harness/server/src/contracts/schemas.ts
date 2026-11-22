@@ -12,11 +12,14 @@ import type {
   CompanyProfile,
   CompanyProfilePatch,
   CreateTicketInput,
+  CreateTicketResult,
   DateUnavailability,
   Employee,
   ListTicketsInput,
+  SchedulePreference,
   ScheduleRequest,
   Shift,
+  Ticket,
 } from "./index";
 import { isValidDate, isValidTimezone, TIME_RE } from "../util/dates";
 
@@ -31,7 +34,7 @@ export const weekdaySchema = z.enum([
 ]);
 
 export const timeSchema = z.string().regex(TIME_RE, "Expected 24h time HH:MM, e.g. 09:00");
-const endTime = z
+export const endTimeSchema = z
   .string()
   .regex(/^(([01]\d|2[0-3]):[0-5]\d|24:00)$/, "Expected 24h time HH:MM, e.g. 17:00");
 export const dateSchema = z
@@ -57,7 +60,7 @@ export const actorSchema = z.object({
 // ───────────── Company profile ─────────────
 
 export const operatingHoursEntrySchema = z
-  .object({ day: weekdaySchema, open: timeSchema.nullable(), close: endTime.nullable() })
+  .object({ day: weekdaySchema, open: timeSchema.nullable(), close: endTimeSchema.nullable() })
   .refine((h) => (h.open === null) === (h.close === null), "open and close must both be set, or both null (closed)");
 
 export const companyLocationSchema = z.object({
@@ -132,21 +135,34 @@ export const companyProfilePatchSchema = z
 export const availabilitySchema = z.object({
   day: weekdaySchema,
   start: timeSchema,
-  end: endTime,
+  end: endTimeSchema,
 });
 
+export const dateWindowSchema = z.object({
+  date: dateSchema,
+  start: timeSchema.optional(),
+  end: endTimeSchema.optional(),
+}).refine((w) => (w.start ?? "00:00") !== (w.end ?? "24:00"), "Window start and end must differ");
+
+const qualifications = z.array(z.string().trim().min(1).max(160)).max(30);
 export const employeeSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   role: z.string().optional(),
   qualifiedRoles: z.array(z.string().min(1)).optional(),
   maxHours: z.number().min(0).max(168),
-  availability: z.array(availabilitySchema),
-});
+  availability: z.array(availabilitySchema).max(56),
+  skills: qualifications.optional(),
+  minPreferredHours: z.number().min(0).max(168).optional(),
+  approvedTimeOff: z.array(dateWindowSchema).max(100).optional(),
+  preferredShifts: z.array(availabilitySchema).max(56).optional(),
+  undesiredShifts: z.array(availabilitySchema).max(56).optional(),
+}).refine((e) => (e.minPreferredHours ?? 0) <= e.maxHours, "Preferred minimum hours cannot exceed maximum hours");
 
 export const roleRequirementSchema = z.object({
   role: z.string().trim().min(1),
   count: z.number().int().min(1).max(50),
+  skills: qualifications.optional(),
 });
 
 export const shiftSchema = z
@@ -154,9 +170,11 @@ export const shiftSchema = z
     id: z.string().min(1),
     date: dateSchema,
     start: timeSchema,
-    end: endTime,
+    end: endTimeSchema,
     requiredEmployees: z.number().int().min(1).max(50),
-    requiredRoles: z.array(roleRequirementSchema).optional(),
+    requiredRoles: z.array(roleRequirementSchema).max(20).optional(),
+    requiredSkills: qualifications.optional(),
+    priority: z.number().int().min(1).max(10).optional(),
     label: z.string().optional(),
   })
   .refine(
@@ -164,35 +182,65 @@ export const shiftSchema = z
     "requiredRoles counts cannot exceed requiredEmployees",
   );
 
-export const dateUnavailabilitySchema = z.object({
-  employee: z.string().trim().min(1).describe("Employee name (or id) exactly as the user said it"),
-  date: dateSchema.describe("YYYY-MM-DD"),
-  start: timeSchema.optional().describe("Only if the user gave a time window"),
-  end: endTime.optional(),
+const employeeName = z.string().trim().min(1).max(160).describe("Employee name exactly as the user said it");
+export const dateUnavailabilitySchema = z.strictObject({
+  employee: employeeName,
+  date: dateSchema.optional().describe("Exact date if the user specified a date. For named weekdays use weekday."),
+  weekday: weekdaySchema.optional().describe("Named weekday within the requested period, e.g. friday."),
+  start: timeSchema.optional().describe("Start of absence, if given"),
+  end: endTimeSchema.optional().describe("End of absence, if given"),
+}).refine((w) => (w.date === undefined) !== (w.weekday === undefined), "Provide either date or weekday")
+  .refine((w) => (w.start ?? "00:00") !== (w.end ?? "24:00"), "Window start and end must differ");
+
+const availabilityLimitSchema = z.strictObject({
+  employee: employeeName,
+  date: dateSchema.optional().describe("Use only for an explicit date. Omit if the limit applies every day."),
+  weekday: weekdaySchema.optional().describe("Named weekday if the limit applies on that day only."),
+  start: timeSchema.optional().describe("Earliest allowed time, HH:MM"),
+  end: endTimeSchema.optional().describe("Latest allowed time, HH:MM. For mornings only, use 12:00."),
+}).refine(
+  (w) => (w.start !== undefined || w.end !== undefined) && (w.start ?? "00:00") < (w.end ?? "24:00"),
+  "Provide at least one time boundary, with start before end",
+).refine((w) => !w.date || !w.weekday, "Use date or weekday, not both");
+
+/** Soft per-draft preference (direct/dashboard input only; never exposed to the model). */
+export const schedulePreferenceSchema = z.strictObject({
+  employee: employeeName,
+  kind: z.enum(["prefers", "avoids"]).describe("prefers = would like these hours; avoids = would rather not work them"),
+  date: dateSchema.optional().describe("A date in the period; mapped to that weekday for this draft."),
+  weekday: weekdaySchema.optional().describe("Weekday in the period. Omit date and weekday for every day."),
+  start: timeSchema.optional(),
+  end: endTimeSchema.optional(),
+}).refine((w) => !w.date || !w.weekday, "Use date or weekday, not both")
+  .refine((w) => (w.start ?? "00:00") !== (w.end ?? "24:00"), "Window start and end must differ");
+
+const weekStartField = dateSchema.optional().describe("First date to schedule, YYYY-MM-DD. Omit for next Monday.");
+const periodEndField = dateSchema.optional().describe("Inclusive last date, YYYY-MM-DD. Omit for a seven-day week.");
+
+export const schedulePeriodSchema = z.strictObject({ weekStart: weekStartField, periodEnd: periodEndField });
+
+/** Models only supply intent and the changes the user asked for. */
+export const agentScheduleRequestSchema = schedulePeriodSchema.extend({
+  unavailability: z.array(dateUnavailabilitySchema).max(100).optional()
+    .describe('Times the employee CANNOT work. Example: "Alex is off Tuesday" = employee Alex, weekday tuesday. For a partial absence between two times include both start and end.'),
+  availabilityLimits: z.array(availabilityLimitSchema).max(100).optional()
+    .describe('Times the employee CAN work. "Only mornings" = end 12:00. "Only after 4 pm Monday" = weekday monday, start 16:00. Use this field alone for allowed hours.'),
 });
 
-const weekStartField = dateSchema
-  .optional()
-  .describe("Monday of the week to schedule, YYYY-MM-DD. Omit for next week.");
-
-const unavailabilityField = z
-  .array(dateUnavailabilitySchema)
-  .optional()
-  .describe("One-off absences the user mentioned, e.g. 'Alex is out Tuesday'. Omit if none.");
-
-/** What the MODEL may send: no roster, no shifts (those come from stored company data). */
-export const agentScheduleRequestSchema = z.object({
-  weekStart: weekStartField,
-  unavailability: unavailabilityField,
+export const scheduleRequestSchema = agentScheduleRequestSchema.extend({
+  employees: z.array(employeeSchema).max(75).optional().describe("Custom roster for a one-off preview."),
+  shifts: z.array(shiftSchema).max(160).optional().describe("Custom shifts for a one-off preview."),
+  coverageOverrides: z.array(z.strictObject({
+    shiftId: z.string().min(1).max(160),
+    requiredEmployees: z.number().int().min(1).max(50),
+  })).max(160).optional().describe("Adjust the headcount of known shifts for this draft."),
+  preferences: z.array(schedulePreferenceSchema).max(100).optional()
+    .describe("Soft shift preferences for this draft only (scored by the solver, never a hard rule)."),
+  saveDraft: z.boolean().optional().describe("Save a verified company schedule as a draft (default true)."),
 });
 
-/** What direct (dashboard / integration) calls may send. */
-export const scheduleRequestSchema = z.object({
-  weekStart: weekStartField,
-  employees: z.array(employeeSchema).optional().describe("Employees to schedule. Omit to use the stored roster."),
-  shifts: z.array(shiftSchema).optional().describe("Shifts to staff. Omit to use the standard weekly shifts."),
-  unavailability: unavailabilityField,
-  saveDraft: z.boolean().optional().describe("Save a feasible schedule as a draft (default true)."),
+export const scheduleIdSchema = z.strictObject({
+  scheduleId: z.number().int().positive().optional().describe("Draft number. Omit to use the current company's latest draft."),
 });
 
 // ───────────── Tickets ─────────────
@@ -243,6 +291,26 @@ export const listTicketsSchema = z.object({
   limit: z.number().int().min(1).max(100).optional().describe("Max tickets to return (default 20)"),
 });
 
+export const ticketSchema = z.object({
+  id: z.number().int().positive(),
+  companyId: companyIdSchema,
+  title: z.string(),
+  description: z.string(),
+  assignee: z.string(),
+  assigneeEmployeeId: z.string().nullable(),
+  dueDate: dateSchema.nullable(),
+  dueTime: timeSchema.nullable(),
+  status: ticketStatusSchema,
+  createdBy: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const createTicketResultSchema = z.object({
+  ticket: ticketSchema,
+  deduplicated: z.boolean(),
+});
+
 // ── Compile-time drift checks: each schema's output must be assignable to its contract type.
 type Assert<T extends true> = T;
 type Extends<A, B> = A extends B ? true : false;
@@ -252,10 +320,13 @@ export type _SchemaChecks = [
   Assert<Extends<z.infer<typeof employeeSchema>, Employee>>,
   Assert<Extends<z.infer<typeof shiftSchema>, Shift>>,
   Assert<Extends<z.infer<typeof dateUnavailabilitySchema>, DateUnavailability>>,
+  Assert<Extends<z.infer<typeof schedulePreferenceSchema>, SchedulePreference>>,
   Assert<Extends<z.infer<typeof scheduleRequestSchema>, ScheduleRequest>>,
   Assert<Extends<z.infer<typeof agentScheduleRequestSchema>, ScheduleRequest>>,
   Assert<Extends<z.infer<typeof createTicketSchema>, CreateTicketInput>>,
   Assert<Extends<z.infer<typeof listTicketsSchema>, ListTicketsInput>>,
+  Assert<Extends<z.infer<typeof ticketSchema>, Ticket>>,
+  Assert<Extends<z.infer<typeof createTicketResultSchema>, CreateTicketResult>>,
   Assert<Extends<z.infer<typeof companyProfileSchema>, CompanyProfile>>,
   Assert<Extends<z.infer<typeof companyProfilePatchSchema>, CompanyProfilePatch>>,
 ];

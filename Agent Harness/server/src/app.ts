@@ -1,82 +1,240 @@
 /**
- * HTTP adapter for the playground. This is the piece the Photon Interaction
- * Engine replaces later: it only needs `runtime.harness.handleMessage(sessionId, text)`.
+ * HTTP adapter for the playground. The Photon Interaction Engine replaces this
+ * later: it only needs `runtime.chat({ userId, sessionId, message, messageId })`.
+ *
+ * Identity: playground requests name a TESTING identity via `userId` (body) or
+ * the `x-user-id` header. The server resolves it to { companyId, role } — the
+ * client never sends a companyId for business data.
  */
 import express, { type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
-import type { Runtime } from "./bootstrap";
+import { UnknownUserError, type Runtime } from "./bootstrap";
+import type { Actor } from "./contracts";
+import { schedulePeriodSchema } from "./contracts/schemas";
+import { isServiceError } from "./contracts/errors";
+import { missingProfileFields } from "./context/profileText";
 import { OllamaClient } from "./llm/ollamaClient";
+import { analyzeBodySchema, generateBodySchema } from "./scheduling/intake/service";
 
 const chatBody = z.object({
+  userId: z.string().min(1).max(100),
   sessionId: z.string().min(1).max(100),
   message: z.string().trim().min(1).max(4000),
+  messageId: z.string().min(1).max(200).optional(),
 });
+
+const newCompanyBody = z.object({
+  businessName: z.string().trim().min(1).max(200),
+  timezone: z.string().min(1),
+});
+
+const STATUS_FOR_ERROR: Record<string, number> = {
+  unknown_tool: 404,
+  validation_error: 400,
+  permission_denied: 403,
+  not_found: 404,
+  execution_error: 500,
+  conflict: 409,
+};
 
 export function createApp(rt: Runtime) {
   const app = express();
   app.use(express.json({ limit: "1mb" }));
 
+  /** Resolve the testing identity from the header (or body.userId). 401 if unknown. */
+  const actorOf = async (req: Request): Promise<Actor> => {
+    const userId = req.header("x-user-id") ?? (typeof req.body?.userId === "string" ? req.body.userId : "");
+    if (!userId) throw new UnknownUserError("Missing x-user-id header (choose a testing identity).");
+    return rt.resolveActor(userId);
+  };
+
   app.get("/api/health", async (_req, res) => {
     const llm = rt.llm instanceof OllamaClient ? await rt.llm.health() : { ok: true, message: rt.llm.name };
-    res.json({ ok: true, llm: { name: rt.llm.name, ...llm }, tools: rt.registry.names() });
+    res.json({
+      ok: true,
+      llm: { name: rt.llm.name, ...llm },
+      tools: rt.registry.names(),
+      profileContextMode: rt.config.profileContextMode,
+      adapters: { action: rt.config.adapters.action, memory: rt.config.adapters.memory },
+    });
+  });
+
+  // ── Companies & testing identities (playground) ──
+  app.get("/api/companies", async (_req, res) => {
+    res.json(await rt.services.companyProfile.listCompanies());
+  });
+
+  app.get("/api/identities", async (req, res) => {
+    const companyId = typeof req.query.companyId === "string" ? req.query.companyId : undefined;
+    res.json(await rt.services.identities.list(companyId));
+  });
+
+  app.post("/api/companies", async (req, res) => {
+    const body = newCompanyBody.safeParse(req.body);
+    if (!body.success) {
+      res.status(400).json({ error: "Body must be { businessName, timezone }" });
+      return;
+    }
+    res.status(201).json(await rt.createOnboardingCompany(body.data));
+  });
+
+  /** The current identity's company profile (the source of truth the agent sees). */
+  app.get("/api/company-profile", async (req, res) => {
+    const actor = await actorOf(req);
+    const profile = await rt.services.companyProfile.getCompanyProfile(rt.serviceContext(actor));
+    if (!profile) {
+      res.status(404).json({ error: "No profile for this company" });
+      return;
+    }
+    res.json({ profile, missingFields: missingProfileFields(profile) });
+  });
+
+  /** Dashboard editor: managers replace their OWN company's profile. */
+  app.put("/api/company-profile", async (req, res) => {
+    const actor = await actorOf(req);
+    if (actor.role !== "manager") {
+      res.status(403).json({ error: "Only managers can edit the company profile." });
+      return;
+    }
+    const profile = req.body?.profile;
+    if (!profile || typeof profile !== "object") {
+      res.status(400).json({ error: "Body must be { profile }" });
+      return;
+    }
+    // companyId always comes from the identity; a body that names another company is rejected.
+    if (profile.companyId !== undefined && profile.companyId !== actor.companyId) {
+      res.status(403).json({ error: "You can only edit your own company's profile." });
+      return;
+    }
+    const saved = await rt.services.companyProfile.replaceCompanyProfile(rt.serviceContext(actor), {
+      ...profile,
+      companyId: actor.companyId,
+    });
+    res.json({ profile: saved, missingFields: missingProfileFields(saved) });
   });
 
   // ── Agent chat ──
   app.post("/api/chat", async (req, res) => {
     const body = chatBody.safeParse(req.body);
     if (!body.success) {
-      res.status(400).json({ error: "Body must be { sessionId: string, message: string }" });
+      res.status(400).json({ error: "Body must be { userId, sessionId, message, messageId? }" });
       return;
     }
-    const result = await rt.harness.handleMessage(body.data.sessionId, body.data.message);
+    const result = await rt.chat(body.data);
     res.status(result.failed ? 502 : 200).json(result);
   });
 
-  app.post("/api/chat/reset", (req, res) => {
+  app.post("/api/chat/reset", async (req, res) => {
     const sessionId = typeof req.body?.sessionId === "string" ? req.body.sessionId : "";
-    if (!sessionId) {
-      res.status(400).json({ error: "sessionId required" });
+    const userId = typeof req.body?.userId === "string" ? req.body.userId : "";
+    if (!sessionId || !userId) {
+      res.status(400).json({ error: "userId and sessionId required" });
       return;
     }
-    rt.harness.resetSession(sessionId);
+    await rt.resetChat(userId, sessionId);
     res.json({ ok: true });
   });
 
-  // ── Direct tool calls (no LLM) ──
+  // ── Direct tool calls (no LLM), executed AS the chosen identity ──
   app.get("/api/tools", (_req, res) => {
     res.json(rt.registry.describe());
   });
 
   app.post("/api/tools/:name", async (req, res) => {
+    const actor = await actorOf(req);
+    const key = z.string().min(1).max(200).optional().parse(req.header("idempotency-key"));
     const result = await rt.registry.execute(req.params.name, req.body ?? {}, {
       sessionId: "direct",
       now: rt.clock(),
+      actor,
+      source: "direct",
+      idempotencyKey: key === undefined ? undefined : `http:${key}`,
     });
-    const status = result.ok
-      ? 200
-      : result.errorType === "unknown_tool"
-        ? 404
-        : result.errorType === "validation_error"
-          ? 400
-          : 500;
-    res.status(status).json(result);
+    res.status(result.ok ? 200 : (STATUS_FOR_ERROR[result.errorType] ?? 500)).json(result);
   });
 
-  // ── Read-only data for the results panel ──
-  app.get("/api/tickets", async (_req, res) => {
-    res.json(await rt.services.tickets.listTickets({ limit: 100 }));
+  // ── Read-only data for the results panel (scoped to the identity's company) ──
+  app.get("/api/tickets", async (req, res) => {
+    const actor = await actorOf(req);
+    res.json(await rt.services.tickets.listTickets(rt.serviceContext(actor), { limit: 100 }));
   });
 
-  app.get("/api/schedules", async (_req, res) => {
-    res.json(await rt.services.scheduling.listDrafts(10));
+  app.get("/api/schedules/inputs", async (req, res) => {
+    const actor = await actorOf(req);
+    res.json(await rt.services.scheduling.getInputs(rt.serviceContext(actor), schedulePeriodSchema.parse(req.query)));
   });
 
-  app.get("/api/company-profile", async (_req, res) => {
-    res.json(await rt.services.companyProfile.getCompanyProfile());
+  app.get("/api/schedules", async (req, res) => {
+    const actor = await actorOf(req);
+    res.json(await rt.services.scheduling.listDrafts(rt.serviceContext(actor), 10));
+  });
+
+  // ── Schedule intake (staff messages → constraints → draft). Managers only; company from x-user-id. ──
+  //
+  // POST /api/schedules/intake
+  //   body: { mode?: "manager_request" | "group_thread",
+  //           text?: string,                                   // exactly one of text / messages
+  //           messages?: { speaker: string; text: string; sentAt?: string }[],
+  //           weekStart?: "YYYY-MM-DD", periodEnd?: "YYYY-MM-DD", // default: next Monday .. +6 days
+  //           useModel?: boolean }                             // false = rules only
+  //   200: IntakeResult (server/src/scheduling/intake/types.ts):
+  //        { mode, messages: {index, speaker, sentAt?, text}[], period: {weekStart, periodEnd},
+  //          constraints: ExtractedConstraint[], questions: {messageIndex, text}[], ignoredMessageIndexes: number[],
+  //          request: ScheduleRequest, model: {used, messagesSent, error?} }
+  //   400 bad body ({ error }), 401 unknown identity, 403 not a manager.
+  //
+  // POST /api/schedules/intake/generate
+  //   body: { intake: IntakeResult, confirmedConstraintIds?: string[] }
+  //   200: { request: ScheduleRequest, schedule: ScheduleResult, dropped: { id: string; reason: string }[] }
+  //        Uses status "apply" constraints plus confirmed ids; every used constraint is re-checked (current company
+  //        roster, evidence quoted from its message, not swap_or_cover, not rejected) and failures land in `dropped`.
+  //   400 bad body / invalid request, 401, 403 not a manager.
+  const managerFor = async (req: Request, res: Response): Promise<Actor | null> => {
+    const actor = await actorOf(req);
+    if (actor.role !== "manager") {
+      res.status(403).json({ error: "Only managers can turn staff messages into a schedule." });
+      return null;
+    }
+    return actor;
+  };
+
+  app.post("/api/schedules/intake", async (req, res) => {
+    const actor = await managerFor(req, res);
+    if (!actor) return;
+    const body = analyzeBodySchema.safeParse(req.body ?? {});
+    if (!body.success) {
+      res.status(400).json({ error: body.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; ") });
+      return;
+    }
+    res.json(await rt.intake.analyze(rt.serviceContext(actor), { ...body.data, actorName: actor.displayName }));
+  });
+
+  app.post("/api/schedules/intake/generate", async (req, res) => {
+    const actor = await managerFor(req, res);
+    if (!actor) return;
+    const body = generateBodySchema.safeParse(req.body ?? {});
+    if (!body.success) {
+      res.status(400).json({ error: body.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; ") });
+      return;
+    }
+    res.json(await rt.intake.generate(rt.serviceContext(actor), body.data));
   });
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const message = err instanceof Error ? err.message : String(err);
+    if (err instanceof UnknownUserError) {
+      res.status(401).json({ error: message });
+      return;
+    }
+    if (isServiceError(err)) {
+      const status = { invalid_input: 400, permission_denied: 403, not_found: 404, conflict: 409, unavailable: 503 }[err.code];
+      res.status(status).json({ error: message, code: err.code });
+      return;
+    }
+    if (err instanceof z.ZodError) {
+      res.status(400).json({ error: err.issues.map((i) => i.message).join("; ") });
+      return;
+    }
     console.error("[http] error:", message);
     res.status(500).json({ error: message });
   });

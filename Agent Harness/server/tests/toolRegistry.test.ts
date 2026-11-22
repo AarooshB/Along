@@ -4,7 +4,12 @@ import { defineTool, ToolRegistry } from "../src/harness/toolRegistry";
 import { MockLLMClient } from "../src/llm/mockLlmClient";
 import { FIXED_NOW, testRuntime } from "./helpers";
 
-const ctx = { sessionId: "test", now: FIXED_NOW };
+const ctx = {
+  sessionId: "test",
+  now: FIXED_NOW,
+  actor: { userId: "u1", companyId: "c1", role: "manager", displayName: "Test" },
+  source: "agent" as const,
+};
 
 function makeRegistry() {
   const calls: unknown[] = [];
@@ -78,16 +83,37 @@ describe("ToolRegistry: registration", () => {
     expect(r.ok && r.output).toEqual({ sum: 42 });
   });
 
-  it("registers the four default business tools with sensible schemas", () => {
+  it("registers the default business tools with sensible schemas", () => {
     const rt = testRuntime(new MockLLMClient([]));
     expect(rt.registry.names().sort()).toEqual(
-      ["create_ticket", "generate_schedule", "get_company_profile", "list_tickets"].sort(),
+      [
+        "create_ticket",
+        "generate_schedule",
+        "get_company_profile",
+        "get_schedule",
+        "list_tickets",
+        "schedule_from_messages",
+        "update_company_profile",
+        "update_ticket",
+        "validate_schedule",
+      ].sort(),
     );
     const create = rt.registry.toLLMTools().find((t) => t.name === "create_ticket")!;
     expect((create.parameters as { required: string[] }).required.sort()).toEqual(["assignee", "title"]);
     const schedule = rt.registry.toLLMTools().find((t) => t.name === "generate_schedule")!;
     // Everything optional, so the model can call it with {} for "next week".
     expect((schedule.parameters as { required?: string[] }).required ?? []).toEqual([]);
+    // The model never sees roster/shift fields, so it cannot invent staff.
+    expect(Object.keys((schedule.parameters as { properties: object }).properties).sort()).toEqual([
+      "availabilityLimits",
+      "periodEnd",
+      "unavailability",
+      "weekStart",
+    ]);
+    // No tool exposes a companyId argument.
+    for (const t of rt.registry.toLLMTools()) {
+      expect(JSON.stringify(t.parameters)).not.toMatch(/companyId|company_id/);
+    }
   });
 });
 

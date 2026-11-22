@@ -1,3 +1,4 @@
+import type { ServiceHttpExchange } from "../contracts";
 import { z } from "zod";
 import type {
   HarnessActor,
@@ -23,6 +24,7 @@ export interface ToolDefinition<TInput = any, TOutput = any> {
    * roster) out of its reach.
    */
   agentInputSchema?: z.ZodType<Partial<TInput>>;
+  outputSchema?: z.ZodType<TOutput>;
   execute(input: TInput, ctx: ToolContext): Promise<TOutput> | TOutput;
   /**
    * Optional: what the model sees as the tool result. Defaults to JSON.stringify(output).
@@ -84,7 +86,7 @@ export const TRUSTED_ARGUMENT_NAMES = ["companyId", "company_id", "company", "us
 
 const ERROR_CODE_MAP: Record<string, ToolErrorType> = {
   invalid_input: "validation_error",
-  conflict: "validation_error",
+  conflict: "conflict",
   permission_denied: "permission_denied",
   not_found: "not_found",
 };
@@ -167,15 +169,18 @@ export class ToolRegistry {
     const started = performance.now();
     const elapsed = () => Math.round(performance.now() - started);
     const tool = this.tools.get(name);
+    const httpTrace: ServiceHttpExchange[] = [];
     const fail = (
       errorType: ToolErrorType,
       message: string,
-      extra: { issues?: ValidationIssue[]; hint?: string; ignoredArguments?: string[] } = {},
+      extra: { issues?: ValidationIssue[]; hint?: string; ignoredArguments?: string[]; input?: unknown } = {},
     ): ToolExecutionResult => ({
       ok: false,
       tool: name,
       errorType,
       message,
+      ...(extra.input === undefined ? {} : { input: extra.input }),
+      ...(httpTrace.length ? { httpTrace } : {}),
       ...(extra.issues ? { issues: extra.issues } : {}),
       ...(extra.ignoredArguments?.length ? { ignoredArguments: extra.ignoredArguments } : {}),
       modelContent: JSON.stringify({ error: errorType, message, ...(extra.hint ? { hint: extra.hint } : {}) }),
@@ -215,7 +220,14 @@ export class ToolRegistry {
     }
 
     try {
-      const output = await tool.execute(parsed.data, ctx);
+      const rawOutput = await tool.execute(parsed.data, {
+        ...ctx,
+        traceHttp: (event) => {
+          httpTrace.push(event);
+          ctx.traceHttp?.(event);
+        },
+      });
+      const output = tool.outputSchema ? tool.outputSchema.parse(rawOutput) : rawOutput;
       const modelContent = tool.formatForModel ? tool.formatForModel(output) : JSON.stringify(output);
       return {
         ok: true,
@@ -223,6 +235,7 @@ export class ToolRegistry {
         input: parsed.data,
         output,
         modelContent,
+        ...(httpTrace.length ? { httpTrace } : {}),
         resultKind: tool.resultKind,
         ...(ignored.length ? { ignoredArguments: ignored } : {}),
         durationMs: elapsed(),
@@ -234,6 +247,7 @@ export class ToolRegistry {
       if (mapped) {
         return fail(mapped, mapped === "validation_error" ? `Invalid arguments for "${name}": ${message}` : message, {
           ignoredArguments: ignored,
+          input: parsed.data,
           hint:
             mapped === "permission_denied"
               ? "Do not retry. Explain to the user that they are not allowed to do this."
@@ -242,6 +256,7 @@ export class ToolRegistry {
       }
       return fail("execution_error", `Tool "${name}" failed: ${message}`, {
         ignoredArguments: ignored,
+        input: parsed.data,
         hint: "The action did NOT complete. Tell the user it failed; do not claim success.",
       });
     }

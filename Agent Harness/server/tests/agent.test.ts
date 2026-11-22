@@ -6,6 +6,10 @@ import { defineTool, ToolRegistry } from "../src/harness/toolRegistry";
 import type { ChatMessage, LLMRequest } from "../src/harness/types";
 import { callTools, MockLLMClient, say } from "../src/llm/mockLlmClient";
 
+const ACTOR = { userId: "u1", companyId: "c1", role: "manager", displayName: "Test Manager" };
+const ACTOR_KEY = { companyId: "c1", userId: "u1" };
+const turn = (sessionId: string, text: string) => ({ sessionId, actor: ACTOR, text });
+
 function setup(script: ConstructorParameters<typeof MockLLMClient>[0], maxIterations = 5) {
   const executed: string[] = [];
   const registry = new ToolRegistry()
@@ -42,7 +46,7 @@ function setup(script: ConstructorParameters<typeof MockLLMClient>[0], maxIterat
       }),
     );
   const llm = new MockLLMClient(script);
-  const harness = new AgentHarness({ llm, registry, systemPrompt: "SYSTEM", maxIterations });
+  const harness = new AgentHarness({ llm, registry, buildContext: "SYSTEM", maxIterations, llmRetries: 0 });
   return { harness, llm, executed };
 }
 
@@ -52,7 +56,7 @@ const lastToolMessage = (req: LLMRequest) =>
 describe("AgentHarness loop", () => {
   it("answers directly when the model calls no tools", async () => {
     const { harness, llm, executed } = setup([say("Hello!")]);
-    const r = await harness.handleMessage("s1", "hi");
+    const r = await harness.handleMessage(turn("s1", "hi"));
     expect(r.reply).toBe("Hello!");
     expect(r.iterations).toBe(1);
     expect(r.failed).toBe(false);
@@ -72,12 +76,13 @@ describe("AgentHarness loop", () => {
         return say("It's sunny in Oslo.");
       },
     ]);
-    const r = await harness.handleMessage("s1", "Weather in Oslo?");
+    const r = await harness.handleMessage(turn("s1", "Weather in Oslo?"));
     expect(r.reply).toBe("It's sunny in Oslo.");
     expect(executed).toEqual(["get_weather:Oslo"]);
     expect(llm.callCount).toBe(2);
     expect(r.trace.map((e) => e.type)).toEqual([
       "user_message",
+      "context",
       "llm_request",
       "llm_response",
       "tool_call",
@@ -97,7 +102,7 @@ describe("AgentHarness loop", () => {
       callTools(["save_note", { text: "Rome is sunny" }]),
       say("Checked the weather and saved a note."),
     ]);
-    const r = await harness.handleMessage("s1", "Check Rome weather and note it");
+    const r = await harness.handleMessage(turn("s1", "Check Rome weather and note it"));
     expect(executed).toEqual(["get_weather:Rome", "save_note:Rome is sunny"]);
     expect(r.iterations).toBe(3);
     expect(r.toolResults.map((t) => t.tool)).toEqual(["get_weather", "save_note"]);
@@ -108,7 +113,7 @@ describe("AgentHarness loop", () => {
       callTools(["get_weather", { city: "A" }], ["get_weather", { city: "B" }]),
       say("done"),
     ]);
-    await harness.handleMessage("s1", "two cities");
+    await harness.handleMessage(turn("s1", "two cities"));
     expect(executed).toEqual(["get_weather:A", "get_weather:B"]);
     const roles = llm.requests[1].messages.map((m) => m.role);
     expect(roles).toEqual(["system", "user", "assistant", "tool", "tool"]);
@@ -125,7 +130,7 @@ describe("AgentHarness loop", () => {
       },
       say("Sunny in Paris."),
     ]);
-    const r = await harness.handleMessage("s1", "Paris weather");
+    const r = await harness.handleMessage(turn("s1", "Paris weather"));
     expect(executed).toEqual(["get_weather:Paris"]);
     const errorEvent = r.trace.find((e) => e.type === "tool_error");
     expect(errorEvent).toMatchObject({ errorType: "validation_error", tool: "get_weather" });
@@ -140,7 +145,7 @@ describe("AgentHarness loop", () => {
         return say("I can't do that.");
       },
     ]);
-    const r = await harness.handleMessage("s1", "launch");
+    const r = await harness.handleMessage(turn("s1", "launch"));
     expect(r.failed).toBe(false);
     expect(r.trace.find((e) => e.type === "tool_error")).toMatchObject({ errorType: "unknown_tool" });
     expect(r.toolResults[0]).toMatchObject({ ok: false, tool: "launch_rockets" });
@@ -154,7 +159,7 @@ describe("AgentHarness loop", () => {
         return say("The service is down, try later.");
       },
     ]);
-    const r = await harness.handleMessage("s1", "do it");
+    const r = await harness.handleMessage(turn("s1", "do it"));
     expect(r.trace.find((e) => e.type === "tool_error")).toMatchObject({ errorType: "execution_error" });
     expect(r.reply).toBe("The service is down, try later.");
   });
@@ -162,7 +167,7 @@ describe("AgentHarness loop", () => {
   it("stops after maxIterations rounds and forces a final answer without tools", async () => {
     const loop = Array.from({ length: 5 }, () => callTools(["get_weather", { city: "Loop" }]));
     const { harness, llm, executed } = setup([...loop, say("Giving up: partial answer.")]);
-    const r = await harness.handleMessage("s1", "loop forever");
+    const r = await harness.handleMessage(turn("s1", "loop forever"));
     expect(executed).toHaveLength(5);
     expect(llm.callCount).toBe(6);
     expect(llm.requests[5].tools).toEqual([]);
@@ -175,7 +180,7 @@ describe("AgentHarness loop", () => {
       [callTools(["get_weather", { city: "X" }]), callTools(["get_weather", { city: "Y" }]), say("ok")],
       1,
     );
-    await harness.handleMessage("s1", "go");
+    await harness.handleMessage(turn("s1", "go"));
     expect(executed).toEqual(["get_weather:X"]);
   });
 
@@ -186,13 +191,13 @@ describe("AgentHarness loop", () => {
       say("Your note was 'buy milk'."),
       say("I don't know about any note."),
     ]);
-    await harness.handleMessage("s1", "note: buy milk");
-    await harness.handleMessage("s1", "what was my note?");
+    await harness.handleMessage(turn("s1", "note: buy milk"));
+    await harness.handleMessage(turn("s1", "what was my note?"));
     const second = llm.requests[2].messages;
     expect(second.map((m) => m.role)).toEqual(["system", "user", "assistant", "tool", "assistant", "user"]);
     expect(second.some((m) => m.role === "tool" && m.content.includes("buy milk"))).toBe(true);
 
-    await harness.handleMessage("s2", "what was my note?");
+    await harness.handleMessage(turn("s2", "what was my note?"));
     expect(llm.requests[3].messages.map((m) => m.role)).toEqual(["system", "user"]);
   });
 
@@ -203,19 +208,28 @@ describe("AgentHarness loop", () => {
       },
       say("Back online."),
     ]);
-    const r = await harness.handleMessage("s1", "hello?");
+    const r = await harness.handleMessage(turn("s1", "hello?"));
     expect(r.failed).toBe(true);
     expect(r.reply).toContain("Could not reach Ollama");
     expect(r.trace.at(-1)).toMatchObject({ type: "error" });
-    await harness.handleMessage("s1", "hello again");
+    await harness.handleMessage(turn("s1", "hello again"));
     expect(llm.requests[1].messages.map((m) => m.role)).toEqual(["system", "user"]);
+  });
+
+  it("partitions history by company and user, not just session id", async () => {
+    const { harness, llm } = setup([say("a"), say("b"), say("c")]);
+    await harness.handleMessage(turn("s1", "company one secret"));
+    await harness.handleMessage({ sessionId: "s1", actor: { ...ACTOR, companyId: "c2" }, text: "hi" });
+    await harness.handleMessage({ sessionId: "s1", actor: { ...ACTOR, userId: "u2" }, text: "hi" });
+    expect(llm.requests[1].messages.map((m) => m.role)).toEqual(["system", "user"]);
+    expect(llm.requests[2].messages.map((m) => m.role)).toEqual(["system", "user"]);
   });
 
   it("resetSession clears context", async () => {
     const { harness, llm } = setup([say("a"), say("b")]);
-    await harness.handleMessage("s1", "one");
-    harness.resetSession("s1");
-    await harness.handleMessage("s1", "two");
+    await harness.handleMessage(turn("s1", "one"));
+    harness.resetSession({ ...ACTOR_KEY, sessionId: "s1" });
+    await harness.handleMessage(turn("s1", "two"));
     expect(llm.requests[1].messages).toHaveLength(2);
   });
 });

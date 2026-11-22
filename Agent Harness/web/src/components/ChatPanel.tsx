@@ -1,26 +1,31 @@
 import { useEffect, useRef, useState } from "react";
+import type { Actor } from "../api";
 
 export interface ChatEntry {
   role: "user" | "assistant" | "error";
   content: string;
-  tools?: { name: string; ok: boolean }[];
+  durationMs?: number;
+  tools?: { name: string; ok: boolean; errorType?: string }[];
 }
 
-const EXAMPLES = [
-  "Generate next week's schedule.",
-  "Create a task for the manager to order inventory.",
-  "What are your opening hours on Saturday?",
-  "Create a task for Priya to deep-clean the espresso machine by Friday.",
-  "What's our refund policy?",
-  "Show me all open tasks.",
-  "Create a task.",
-];
+const EXAMPLES: Record<string, string[]> = {
+  manager: [
+    "Generate next week's schedule.",
+    "What's our refund policy?",
+    "What time do we open tomorrow?",
+    "Show me all open tasks.",
+    "Create a task.",
+  ],
+  employee: ["What's our refund policy?", "Show me my open tasks.", "Mark ticket 1 as done.", "Generate next week's schedule."],
+};
 
 export function ChatPanel(props: {
   messages: ChatEntry[];
   busy: boolean;
   onSend: (text: string) => void;
   onReset: () => void;
+  actor: Actor | null;
+  companyName: string | null;
 }) {
   const [draft, setDraft] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
@@ -44,13 +49,20 @@ export function ChatPanel(props: {
           new conversation
         </button>
       </div>
+      {props.actor && (
+        <div className="context-strip small">
+          Chatting as <b>{props.actor.displayName}</b> <span className={`badge role ${props.actor.role}`}>{props.actor.role}</span>{" "}
+          at <b>{props.companyName ?? props.actor.companyId}</b>
+          <span className="muted"> · testing identity</span>
+        </div>
+      )}
 
       <div className="scroll chat-log">
         {props.messages.length === 0 && (
           <div className="empty">
             <p>Talk to the agent. Try one of these:</p>
             <div className="chips">
-              {EXAMPLES.map((e) => (
+              {(EXAMPLES[props.actor?.role ?? "manager"] ?? []).map((e) => (
                 <button key={e} className="chip" onClick={() => submit(e)} disabled={props.busy}>
                   {e}
                 </button>
@@ -60,13 +72,20 @@ export function ChatPanel(props: {
         )}
         {props.messages.map((m, i) => (
           <div key={i} className={`msg ${m.role}`}>
-            <div className="msg-role">{m.role === "user" ? "You" : m.role === "error" ? "Error" : "Agent"}</div>
+            <div className="msg-role">
+              {m.role === "user" ? "You" : m.role === "error" ? "Error" : "Agent"}
+              {m.durationMs !== undefined && <span className="muted"> · {(m.durationMs / 1000).toFixed(1)}s</span>}
+            </div>
             <div className="msg-body">{m.content}</div>
             {m.tools && m.tools.length > 0 && (
               <div className="msg-tools">
                 {m.tools.map((t, j) => (
-                  <span key={j} className={`tool-pill ${t.ok ? "" : "failed"}`}>
-                    {t.ok ? "✓" : "✕"} {t.name}
+                  <span
+                    key={j}
+                    className={`tool-pill ${t.ok ? "" : t.errorType === "permission_denied" ? "denied" : "failed"}`}
+                    title={t.errorType}
+                  >
+                    {t.ok ? "✓" : t.errorType === "permission_denied" ? "⛔" : "✕"} {t.name}
                   </span>
                 ))}
               </div>
@@ -78,7 +97,7 @@ export function ChatPanel(props: {
             <div className="msg-role">Agent</div>
             <div className="msg-body">
               <span className="dots">Thinking</span>
-              <span className="muted small"> local models can take 10–60s</span>
+              <span className="muted small"> local models can take a few seconds</span>
             </div>
           </div>
         )}

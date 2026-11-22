@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { api, type ToolExecutionResult, type ToolInfo } from "../api";
+import { api, type Actor, type ToolExecutionResult, type ToolInfo } from "../api";
 import { Json } from "./Json";
 
 /** Call any registered tool with raw JSON: same validation + execution path as the agent, no LLM. */
 export function ToolRunner(props: {
   tools: ToolInfo[];
+  actor: Actor | null;
   onResult: (tool: string, args: unknown, status: number, result: ToolExecutionResult) => void;
 }) {
   const [name, setName] = useState("");
@@ -38,7 +39,8 @@ export function ToolRunner(props: {
     }
     setRunning(true);
     try {
-      const { status, body } = await api.callTool(name, args);
+      if (!props.actor) throw new Error("Choose a testing identity first");
+      const { status, body } = await api.callTool(props.actor.userId, name, args);
       setLast({ status, result: body });
       props.onResult(name, args, status, body);
     } catch (err) {
@@ -61,6 +63,16 @@ export function ToolRunner(props: {
         </select>
       </label>
       {tool && <p className="small muted">{tool.description}</p>}
+      {tool && (
+        <p className="small">
+          Runs as <b>{props.actor?.displayName ?? "?"}</b> ({props.actor?.role}) in their company. Allowed roles:{" "}
+          <span className="mono">{tool.allowedRoles?.join(", ") ?? "everyone"}</span>
+          {tool.allowedRoles && props.actor && !tool.allowedRoles.includes(props.actor.role) && (
+            <span className="bad-text"> · this identity will be denied</span>
+          )}
+          {tool.mutating && <span className="muted"> · changes data</span>}
+        </p>
+      )}
 
       {tool && tool.examples.length > 0 && (
         <div className="chips">
@@ -111,7 +123,8 @@ export function ToolRunner(props: {
         </div>
       )}
 
-      {tool && <Json label="JSON schema sent to the model" value={tool.parameters} />}
+      {tool && <Json label="JSON schema sent to the model" value={tool.agentParameters ?? tool.parameters} />}
+      {tool?.agentParameters && <Json label="JSON schema for direct calls (wider)" value={tool.parameters} />}
     </div>
   );
 }

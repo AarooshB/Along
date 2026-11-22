@@ -6,7 +6,7 @@ import { OllamaClient } from "./llm/ollamaClient";
 const runtime = createRuntime(config);
 const app = createApp(runtime);
 
-app.listen(config.port, async () => {
+app.listen(config.port, config.host, async () => {
   console.log(`Agent harness API listening on http://localhost:${config.port}`);
   console.log(`Tools: ${runtime.registry.names().join(", ")}`);
   console.log(`SQLite: ${config.dbPath}`);

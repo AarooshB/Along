@@ -40,10 +40,10 @@ export function renderProfileForModel(p: CompanyProfile): string {
   return lines.join("\n");
 }
 
-export function renderHours(hours: OperatingHoursEntry[]): string {
+export function renderHours(hours: OperatingHoursEntry[], days: Weekday[] = WEEKDAYS): string {
   if (hours.length === 0) return NOT_PROVIDED;
   const byDay = new Map(hours.map((h) => [h.day, h]));
-  return WEEKDAYS.map((d) => `${cap(d.slice(0, 3))} ${hoursFor(byDay.get(d))}`).join("; ");
+  return days.map((d) => `${cap(d.slice(0, 3))} ${hoursFor(byDay.get(d))}`).join("; ");
 }
 
 export function hoursFor(h: OperatingHoursEntry | undefined): string {

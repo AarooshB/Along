@@ -15,7 +15,7 @@
  */
 import type { CompanyProfile, CompanyProfileService } from "../contracts";
 import type { ContextBuilder } from "../harness/agent";
-import { addDays, dateInTimezone, nextMonday, timeInTimezone, weekdayOf } from "../util/dates";
+import { addDays, dateInTimezone, nextMonday, timeInTimezone, WEEKDAYS, weekdayOf } from "../util/dates";
 import { hoursOnDay, missingProfileFields, renderProfileForModel } from "./profileText";
 
 export type ProfileContextMode = "full" | "tool";
@@ -49,6 +49,10 @@ export function createContextBuilder(opts: ContextBuilderOptions): ContextBuilde
       `${label}${cap(weekdayOf(d))} ${d}${profile ? ` (hours: ${hoursOnDay(profile, weekdayOf(d))})` : ""}`;
     const upcoming = Array.from({ length: 7 }, (_, i) => dayLine(addDays(today, i + 1), i === 0 ? "Tomorrow = " : ""));
     const weekStart = nextMonday(today);
+    const thisWeek = addDays(today, -WEEKDAYS.indexOf(weekdayOf(today)));
+    const scheduledWeekDays = WEEKDAYS.map((day, i) => `${cap(day)} ${addDays(weekStart, i)}`).join(", ");
+    const schedulingWeeks = [0, 7, 14, 21].map((offset) =>
+      `${addDays(weekStart, offset)} to ${addDays(weekStart, offset + 6)}`).join(" | ");
     const name = profile?.businessName ?? "this business";
 
     const sections: string[] = [];
@@ -58,7 +62,8 @@ export function createContextBuilder(opts: ContextBuilderOptions): ContextBuilde
       ``,
       `Today is ${dayLine(today, "")}; local time ${timeInTimezone(now, timezone)} (${timezone}).`,
       `Next days: ${upcoming.join("; ")}.`,
-      `"Next week" starts Monday ${weekStart}.`,
+      `"This week" started ${thisWeek}. "Next week" starts Monday ${weekStart}. Next week's dates: ${scheduledWeekDays}.`,
+      `Coming Monday-to-Sunday weeks: ${schedulingWeeks}.`,
       ``,
     );
 
@@ -80,12 +85,19 @@ export function createContextBuilder(opts: ContextBuilderOptions): ContextBuilde
 
     const can = (t: string) => allowedTools.includes(t);
     const rules: string[] = [
-      `Company facts (hours, policies, procedures, locations) may come ONLY from the company profile${mode === "tool" ? " returned by get_company_profile" : " above"} or from tool results. If the answer is not there, say that this information has not been provided yet. Never guess, never use "typical" policies, never fill gaps from general knowledge.`,
+      `Company facts (hours, policies, procedures, locations) may come ONLY from the company profile${mode === "tool" ? " returned by get_company_profile" : " above"} or from tool results. If the answer is not there, say that this information has not been provided yet. Never guess, never use "typical" policies, never fill gaps from general knowledge. If the user asks about a specific policy (e.g. refunds) that is not listed by that name, say "We don't have a <name> policy on file yet"; never present a different policy (e.g. cancellation or billing) as that policy. For a specific policy question, call get_company_profile with "topic" to check.`,
     ];
     if (can("generate_schedule"))
       rules.push(
-        `Schedules: call generate_schedule. For "next week" pass {"weekStart": "${weekStart}"}. If the user says someone is unavailable on a day, pass it in "unavailability". The solver does the assignments; never invent shifts or assignments yourself. Report the status, draft id and any unfilled shifts from the result.`,
+        `New staff schedule: call generate_schedule first. It looks up saved staff and shifts itself; even for a new company, let the tool report missing inputs. For "next week" use weekStart "${weekStart}". For a date range copy BOTH dates exactly, including any month change. For one day set both dates to that day.`,
+        `Schedule changes: copy names as spoken. "Nora unavailable Friday" means unavailability [{employee:"Nora",weekday:"friday"}]. "Sam can only work up to noon on Saturday" means availabilityLimits [{employee:"Sam",weekday:"saturday",end:"12:00"}]. "Off between noon and 3 pm" needs BOTH start "12:00" and end "15:00" in unavailability. For a morning-only limit without a named day, use ONE entry with end "12:00" only. For an unknown day off, ask which day before making any schedule call.`,
       );
+    if (can("schedule_from_messages"))
+      rules.push(`Staff text messages: when the user pastes or forwards messages from employees or a group chat (lines like "Maya: I can't do Saturday"), call schedule_from_messages. It reads the pasted messages itself; pass only weekStart/periodEnd if the user names the period. Report its applied constraints and its questions; never apply a hedge, swap or cover offer yourself.`);
+    if (!can("generate_schedule") && can("get_schedule"))
+      rules.push(`Staff member permissions: if asked to generate, draft, or change a schedule, reply that a manager is required. Call get_schedule only if asked to read an existing draft.`);
+    if (can("get_schedule"))
+      rules.push(`Read an existing draft with get_schedule. To check an existing draft for conflicts, call validate_schedule if available. Omit scheduleId when the user says "latest". Only the solver makes assignments.`);
     if (can("create_ticket"))
       rules.push(
         `Tasks: to create a task/ticket/to-do/reminder call create_ticket. It needs WHAT (title) and WHO (assignee: a person's name or a role) from the user's request. If either is missing, ask one short question instead of calling the tool. Convert relative dates ("Friday", "tomorrow") to YYYY-MM-DD with the dates above, and set dueTime (HH:MM) only if the user gave or implied a time. If the deadline is vague ("soon", "later"), ask. To see tasks call list_tickets${can("update_ticket") ? "; to change status/assignee/due date call update_ticket with the ticket number" : ""}.`,

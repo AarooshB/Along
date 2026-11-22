@@ -9,10 +9,12 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { addDays, TIME_RE, weekdayOf } from "../util/dates";
+import { addDays, weekdayOf } from "../util/dates";
 import {
   companyProfileSchema,
   employeeSchema,
+  endTimeSchema,
+  timeSchema,
   roleRequirementSchema,
   roleSchema,
   weekdaySchema,
@@ -22,9 +24,11 @@ import type { Shift } from "../contracts";
 export const shiftTemplateSchema = z.object({
   label: z.string().min(1),
   days: z.array(weekdaySchema).min(1),
-  start: z.string().regex(TIME_RE),
-  end: z.string().regex(TIME_RE),
-  requiredEmployees: z.number().int().min(1),
+  start: timeSchema,
+  end: endTimeSchema,
+  requiredEmployees: z.number().int().min(1).max(50),
+  requiredSkills: z.array(z.string().min(1)).max(30).optional(),
+  priority: z.number().int().min(1).max(10).optional(),
   requiredRoles: z.array(roleRequirementSchema).optional(),
 });
 
@@ -40,6 +44,10 @@ export const companySeedSchema = z.object({
   profile: companyProfileSchema,
   employees: z.array(employeeSchema),
   shiftTemplates: z.array(shiftTemplateSchema),
+  schedulingConstraints: z.object({
+    minRestMinutes: z.number().int().min(0).max(10_080).optional(),
+    maxConsecutiveDays: z.number().int().min(1).max(29).optional(),
+  }).optional(),
   testUsers: z.array(testUserSchema).min(1),
 });
 
@@ -73,11 +81,10 @@ export function loadCompanySeeds(dir: string): CompanySeed[] {
   return seeds;
 }
 
-/** Expand weekly templates into concrete shifts for the 7 days starting at `weekStart`. */
-export function buildWeekShifts(templates: ShiftTemplate[], weekStart: string): Shift[] {
+/** Expand recurring templates over the inclusive scheduling period. */
+export function buildWeekShifts(templates: ShiftTemplate[], weekStart: string, periodEnd = addDays(weekStart, 6)): Shift[] {
   const shifts: Shift[] = [];
-  for (let d = 0; d < 7; d++) {
-    const date = addDays(weekStart, d);
+  for (let date = weekStart; date <= periodEnd; date = addDays(date, 1)) {
     const day = weekdayOf(date);
     for (const t of templates) {
       if (!t.days.includes(day)) continue;

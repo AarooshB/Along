@@ -6,7 +6,7 @@ import type {
   ServiceContext,
 } from "../contracts";
 import { ServiceError } from "../contracts/errors";
-import { companyProfileSchema } from "../contracts/schemas";
+import { companyProfilePatchSchema, companyProfileSchema } from "../contracts/schemas";
 import type { DB } from "./db";
 
 /**
@@ -30,47 +30,74 @@ export class SqliteCompanyProfileService implements CompanyProfileService {
   }
 
   async getCompanyProfile(ctx: ServiceContext): Promise<CompanyProfile | null> {
+    return this.readProfile(ctx.companyId);
+  }
+
+  private readProfile(companyId: string): CompanyProfile | null {
     const row = this.db
       .prepare(`SELECT profile_json FROM company_profiles WHERE company_id = ?`)
-      .get(ctx.companyId) as { profile_json: string } | undefined;
+      .get(companyId) as { profile_json: string } | undefined;
     if (!row) return null;
     const parsed = companyProfileSchema.safeParse(JSON.parse(row.profile_json));
     if (!parsed.success) {
       throw new ServiceError(
         "unavailable",
-        `Stored profile for ${ctx.companyId} is invalid: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
+        `Stored profile for ${companyId} is invalid: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
       );
     }
     return parsed.data;
   }
 
-  async updateCompanyProfile(ctx: ServiceContext, patch: CompanyProfilePatch): Promise<CompanyProfile> {
-    const current = await this.getCompanyProfile(ctx);
-    if (!current) throw new ServiceError("not_found", `No company profile exists for this company.`);
-    const next: CompanyProfile = { ...current };
-    if (patch.businessName !== undefined) next.businessName = patch.businessName;
-    if (patch.businessType !== undefined) next.businessType = patch.businessType;
-    if (patch.description !== undefined) next.description = patch.description;
-    if (patch.timezone !== undefined) next.timezone = patch.timezone;
-    if (patch.locations !== undefined) next.locations = patch.locations;
-    if (patch.operatingHours !== undefined) {
-      const byDay = new Map(current.operatingHours.map((h) => [h.day, h]));
-      for (const h of patch.operatingHours) byDay.set(h.day, h);
-      next.operatingHours = [...byDay.values()];
-    }
-    if (patch.companyPolicies !== undefined) {
-      next.companyPolicies = upsertByTopic(current.companyPolicies, patch.companyPolicies);
-    }
-    if (patch.relevantBusinessInformation !== undefined) {
-      next.relevantBusinessInformation = upsertByTopic(
-        current.relevantBusinessInformation,
-        patch.relevantBusinessInformation,
+  async updateCompanyProfile(ctx: ServiceContext, input: CompanyProfilePatch): Promise<CompanyProfile> {
+    this.requireManager(ctx);
+    const parsed = companyProfilePatchSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new ServiceError(
+        "invalid_input",
+        parsed.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; "),
       );
     }
-    return this.replaceCompanyProfile(ctx, next);
+    const patch = parsed.data;
+    return this.db.transaction(() => {
+      const current = this.readProfile(ctx.companyId);
+      if (!current) throw new ServiceError("not_found", "No company profile exists for this company.");
+      const next: CompanyProfile = { ...current };
+      if (patch.businessName !== undefined) next.businessName = patch.businessName;
+      if (patch.businessType !== undefined) next.businessType = patch.businessType;
+      if (patch.description !== undefined) next.description = patch.description;
+      if (patch.timezone !== undefined) next.timezone = patch.timezone;
+      if (patch.locations !== undefined) next.locations = patch.locations;
+      if (patch.operatingHours !== undefined) {
+        const byDay = new Map(current.operatingHours.map((h) => [h.day, h]));
+        for (const h of patch.operatingHours) byDay.set(h.day, h);
+        next.operatingHours = [...byDay.values()];
+      }
+      if (patch.companyPolicies !== undefined) {
+        next.companyPolicies = upsertByTopic(current.companyPolicies, patch.companyPolicies);
+      }
+      if (patch.relevantBusinessInformation !== undefined) {
+        next.relevantBusinessInformation = upsertByTopic(
+          current.relevantBusinessInformation,
+          patch.relevantBusinessInformation,
+        );
+      }
+      return this.writeProfile(ctx, next);
+    }).immediate();
   }
 
   async replaceCompanyProfile(ctx: ServiceContext, profile: CompanyProfile): Promise<CompanyProfile> {
+    return this.writeProfile(ctx, profile);
+  }
+
+  private requireManager(ctx: ServiceContext): void {
+    if (ctx.actor.role !== "manager") {
+      throw new ServiceError("permission_denied", "Only managers can edit the company profile.");
+    }
+  }
+
+  /** Synchronous so onboarding can save the profile and manager in the same transaction. */
+  writeProfile(ctx: ServiceContext, profile: CompanyProfile): CompanyProfile {
+    this.requireManager(ctx);
     if (profile.companyId !== ctx.companyId) {
       // A profile can never be moved to / written into another company.
       throw new ServiceError("permission_denied", "companyId in the profile does not match the current company.");
@@ -110,11 +137,7 @@ export class SqliteCompanyProfileService implements CompanyProfileService {
 }
 
 function upsertByTopic<T extends { topic: string }>(current: T[], updates: T[]): T[] {
-  const out = [...current];
-  for (const u of updates) {
-    const i = out.findIndex((x) => x.topic === u.topic);
-    if (i >= 0) out[i] = u;
-    else out.push(u);
-  }
-  return out;
+  const byTopic = new Map(current.map((entry) => [entry.topic, entry]));
+  for (const entry of updates) byTopic.set(entry.topic, entry);
+  return [...byTopic.values()];
 }

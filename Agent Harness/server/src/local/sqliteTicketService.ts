@@ -8,6 +8,7 @@ import type {
   TicketStatus,
   UpdateTicketInput,
 } from "../contracts";
+import { ServiceError } from "../contracts/errors";
 import type { DB } from "./db";
 
 interface TicketRow {
@@ -40,76 +41,82 @@ export class SqliteTicketService implements TicketService {
   ) {}
 
   async createTicket(ctx: ServiceContext, input: CreateTicketInput): Promise<CreateTicketResult> {
-    const dueDate = input.dueDate ?? null;
-    const dueTime = input.dueTime ?? null;
-    const existing = this.db
-      .prepare(
-        `SELECT * FROM tickets
-         WHERE company_id = ? AND status = 'open'
-           AND LOWER(TRIM(title)) = LOWER(TRIM(?)) AND LOWER(assignee) = LOWER(?)
-           AND due_date IS ? AND due_time IS ?
-         ORDER BY id LIMIT 1`,
-      )
-      .get(ctx.companyId, input.title, input.assignee, dueDate, dueTime) as TicketRow | undefined;
-    if (existing) return { ticket: toTicket(existing), deduplicated: true };
+    // Hold the write lock through the duplicate check and insert, including when
+    // the same database is opened by more than one process.
+    return this.db.transaction(() => {
+      const dueDate = input.dueDate ?? null;
+      const dueTime = input.dueTime ?? null;
+      const existing = this.db
+        .prepare(
+          `SELECT * FROM tickets
+           WHERE company_id = ? AND status = 'open'
+             AND LOWER(TRIM(title)) = LOWER(TRIM(?)) AND LOWER(assignee) = LOWER(?)
+             AND due_date IS ? AND due_time IS ?
+           ORDER BY id LIMIT 1`,
+        )
+        .get(ctx.companyId, input.title, input.assignee, dueDate, dueTime) as TicketRow | undefined;
+      if (existing) return { ticket: toTicket(existing), deduplicated: true };
 
-    const now = this.clock().toISOString();
-    const info = this.db
-      .prepare(
-        `INSERT INTO tickets (company_id, title, description, assignee, assignee_employee_id, due_date, due_time,
-                              status, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        ctx.companyId,
-        input.title,
-        input.description ?? "",
-        input.assignee,
-        input.assigneeEmployeeId ?? null,
-        dueDate,
-        dueTime,
-        input.status ?? "open",
-        ctx.actor.userId,
-        now,
-        now,
-      );
-    return { ticket: (await this.getTicket(ctx, Number(info.lastInsertRowid)))!, deduplicated: false };
+      const now = this.clock().toISOString();
+      const row = this.db
+        .prepare(
+          `INSERT INTO tickets (company_id, title, description, assignee, assignee_employee_id, due_date, due_time,
+                                status, created_by, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+        )
+        .get(
+          ctx.companyId,
+          input.title,
+          input.description ?? "",
+          input.assignee,
+          input.assigneeEmployeeId ?? null,
+          dueDate,
+          dueTime,
+          input.status ?? "open",
+          ctx.actor.userId,
+          now,
+          now,
+        ) as TicketRow;
+      return { ticket: toTicket(row), deduplicated: false };
+    }).immediate();
   }
 
   async getTicket(ctx: ServiceContext, ticketId: number): Promise<Ticket | null> {
-    const row = this.db
-      .prepare(`SELECT * FROM tickets WHERE id = ? AND company_id = ?`)
-      .get(ticketId, ctx.companyId) as TicketRow | undefined;
+    const row = this.findTicket(ctx.companyId, ticketId);
     return row ? toTicket(row) : null;
   }
 
   async updateTicket(ctx: ServiceContext, input: UpdateTicketInput): Promise<Ticket | null> {
-    const current = await this.getTicket(ctx, input.ticketId);
-    if (!current) return null;
-    const next = {
-      status: input.status ?? current.status,
-      assignee: input.assignee ?? current.assignee,
-      assigneeEmployeeId:
-        input.assignee !== undefined ? (input.assigneeEmployeeId ?? null) : current.assigneeEmployeeId,
-      dueDate: input.dueDate !== undefined ? input.dueDate : current.dueDate,
-      dueTime: input.dueTime !== undefined ? input.dueTime : current.dueTime,
-    };
-    this.db
-      .prepare(
-        `UPDATE tickets SET status = ?, assignee = ?, assignee_employee_id = ?, due_date = ?, due_time = ?, updated_at = ?
-         WHERE id = ? AND company_id = ?`,
-      )
-      .run(
-        next.status,
-        next.assignee,
-        next.assigneeEmployeeId,
-        next.dueDate,
-        next.dueTime,
-        this.clock().toISOString(),
-        input.ticketId,
-        ctx.companyId,
-      );
-    return this.getTicket(ctx, input.ticketId);
+    // Read and authorize against the current assignment under the same lock as the write.
+    return this.db.transaction(() => {
+      const current = this.findTicket(ctx.companyId, input.ticketId);
+      if (!current) return null;
+
+      if (ctx.actor.role !== "manager") {
+        const editsDetails = [input.assignee, input.assigneeEmployeeId, input.dueDate, input.dueTime]
+          .some((value) => value !== undefined);
+        if (editsDetails || !ctx.actor.employeeId || ctx.actor.employeeId !== current.assignee_employee_id) {
+          throw new ServiceError("permission_denied", "Employees can change only the status of tickets assigned to them.");
+        }
+      }
+
+      const row = this.db
+        .prepare(
+          `UPDATE tickets SET status = ?, assignee = ?, assignee_employee_id = ?, due_date = ?, due_time = ?, updated_at = ?
+           WHERE id = ? AND company_id = ? RETURNING *`,
+        )
+        .get(
+          input.status ?? current.status,
+          input.assignee ?? current.assignee,
+          input.assignee !== undefined ? (input.assigneeEmployeeId ?? null) : current.assignee_employee_id,
+          input.dueDate !== undefined ? input.dueDate : current.due_date,
+          input.dueTime !== undefined ? input.dueTime : current.due_time,
+          this.clock().toISOString(),
+          input.ticketId,
+          ctx.companyId,
+        ) as TicketRow | undefined;
+      return row ? toTicket(row) : null;
+    }).immediate();
   }
 
   async listTickets(ctx: ServiceContext, filter: ListTicketsInput = {}): Promise<Ticket[]> {
@@ -121,12 +128,18 @@ export class SqliteTicketService implements TicketService {
     }
     if (filter.assignee) {
       // Match the display name, the first name, or the role the ticket was assigned to.
-      where.push("(LOWER(assignee) = LOWER(?) OR LOWER(assignee) LIKE LOWER(?) || ' %')");
+      where.push("(LOWER(assignee) = LOWER(?) OR INSTR(LOWER(assignee), LOWER(?) || ' ') = 1)");
       params.push(filter.assignee, filter.assignee);
     }
     const sql = `SELECT * FROM tickets WHERE ${where.join(" AND ")} ORDER BY id DESC LIMIT ?`;
     const rows = this.db.prepare(sql).all(...params, filter.limit ?? 20) as TicketRow[];
     return rows.map(toTicket);
+  }
+
+  private findTicket(companyId: string, ticketId: number): TicketRow | undefined {
+    return this.db
+      .prepare(`SELECT * FROM tickets WHERE id = ? AND company_id = ?`)
+      .get(ticketId, companyId) as TicketRow | undefined;
   }
 }
 

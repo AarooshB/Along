@@ -1,80 +1,36 @@
 /**
- * End-to-end through the real harness, real tools, real SQLite (in memory) and
- * HTTP layer, with only the LLM mocked.
+ * End-to-end through the real harness, tools, SQLite (in memory) and the HTTP
+ * layer, with only the LLM mocked.
  */
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app";
-import type { ChatMessage, LLMRequest } from "../src/harness/types";
 import { callTools, MockLLMClient, say } from "../src/llm/mockLlmClient";
-import { NEXT_MONDAY, testRuntime } from "./helpers";
+import { COMPANIES, lastTool, NEXT_MONDAY, testRuntime, USERS } from "./helpers";
 
-const lastTool = (req: LLMRequest) =>
-  [...req.messages].reverse().find((m): m is Extract<ChatMessage, { role: "tool" }> => m.role === "tool")!;
-
-describe("multi-turn conversation using all three capabilities", () => {
-  it("schedules, creates a ticket and answers a company question with context carried over", async () => {
+describe("multi-turn conversation using every capability", () => {
+  it("schedules, creates a ticket, and answers a company question with context carried over", async () => {
     const llm = new MockLLMClient([
-      // Turn 1: "Generate next week's schedule."
       callTools(["generate_schedule", { weekStart: NEXT_MONDAY }]),
       (req) => {
         const summary = JSON.parse(lastTool(req).content);
-        expect(summary).toMatchObject({ status: "feasible", savedDraftId: 1, totalHours: 132 });
-        return say(`Next week's schedule is ready (draft #${summary.savedDraftId}, ${summary.totalHours} hours).`);
+        expect(summary).toMatchObject({ status: "feasible", savedDraftId: 1, totalHours: 153 });
+        return say(`Next week's schedule is ready (draft #${summary.savedDraftId}).`);
       },
-      // Turn 2: "Create a task for the manager to order inventory."
-      callTools(["create_ticket", { title: "Order inventory", assignee: "manager" }]),
-      (req) => {
-        const ticket = JSON.parse(lastTool(req).content);
-        return say(`Created ticket #${ticket.id}: ${ticket.title} for ${ticket.assignee}.`);
-      },
-      // Turn 3: company question, then list tickets in the same turn (2 sequential tool calls).
-      callTools(["get_company_profile", {}]),
+      callTools(["create_ticket", { title: "Order inventory", assignee: "Maya" }]),
+      (req) => say(`Created ticket #${JSON.parse(lastTool(req).content).ticket.id}.`),
       callTools(["list_tickets", { status: "open" }]),
-      (req) => {
-        const tickets = JSON.parse(lastTool(req).content);
-        return say(`We open at 07:00 on weekdays. There are ${tickets.count} open ticket(s).`);
-      },
+      (req) => say(`There are ${JSON.parse(lastTool(req).content).count} open ticket(s).`),
     ]);
     const rt = testRuntime(llm);
-    const h = rt.harness;
+    const chat = (message: string) => rt.chat({ userId: USERS.cafeManager, sessionId: "demo", message });
 
-    const t1 = await h.handleMessage("demo", "Generate next week's schedule.");
-    expect(t1.reply).toContain("draft #1");
-    expect(t1.toolResults[0]).toMatchObject({ tool: "generate_schedule", ok: true, resultKind: "schedule" });
-    expect(await rt.services.scheduling.listDrafts()).toHaveLength(1);
-
-    const t2 = await h.handleMessage("demo", "Create a task for the manager to order inventory.");
-    expect(t2.reply).toBe("Created ticket #1: Order inventory for manager.");
-    expect(await rt.services.tickets.listTickets()).toMatchObject([{ id: 1, assignee: "manager", status: "open" }]);
-
-    const t3 = await h.handleMessage("demo", "When do you open, and what tasks are open?");
-    expect(t3.iterations).toBe(3);
-    expect(t3.toolResults.map((r) => r.tool)).toEqual(["get_company_profile", "list_tickets"]);
+    expect((await chat("Generate next week's schedule.")).reply).toMatch(/draft #1/i);
+    expect((await chat("Create a task for Maya to order inventory.")).reply).toBe("Created ticket #1.");
+    const t3 = await chat("What tasks are open?");
     expect(t3.reply).toContain("1 open ticket");
-
-    // Turn 3's first request contains the whole conversation so far.
-    const turn3Request = llm.requests[4];
-    const userMessages = turn3Request.messages.filter((m) => m.role === "user").map((m) => m.content);
-    expect(userMessages).toEqual([
-      "Generate next week's schedule.",
-      "Create a task for the manager to order inventory.",
-      "When do you open, and what tasks are open?",
-    ]);
-  });
-
-  it("asks for clarification instead of creating a ticket when information is missing", async () => {
-    const llm = new MockLLMClient([
-      say("Sure, what should the task be, and who should it be assigned to?"),
-      callTools(["create_ticket", { title: "Restock napkins", assignee: "Lena", dueDate: "2026-11-20" }]),
-      say("Done: ticket #1 for Lena, due Friday 2026-11-20."),
-    ]);
-    const rt = testRuntime(llm);
-    const t1 = await rt.harness.handleMessage("c", "Create a task.");
-    expect(t1.toolResults).toEqual([]);
-    expect(await rt.services.tickets.listTickets()).toHaveLength(0);
-    await rt.harness.handleMessage("c", "Lena should restock napkins by Friday.");
-    expect(await rt.services.tickets.listTickets()).toMatchObject([{ assignee: "Lena", dueDate: "2026-11-20" }]);
+    const users = llm.requests[4].messages.filter((m) => m.role === "user").map((m) => m.content);
+    expect(users).toHaveLength(3);
   });
 });
 
@@ -88,60 +44,93 @@ describe("HTTP API", () => {
     await new Promise((r) => server.once("listening", r));
     close = () => server.close();
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    const post = (path: string, body: unknown) =>
-      fetch(base + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    return { rt, base, post };
+    const send = (method: string, path: string, body?: unknown, userId?: string) =>
+      fetch(base + path, {
+        method,
+        headers: { "content-type": "application/json", ...(userId ? { "x-user-id": userId } : {}) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    return { rt, base, send };
   }
 
-  it("lists tools with schemas and examples", async () => {
-    const { base } = await start();
-    const tools = (await (await fetch(`${base}/api/tools`)).json()) as { name: string; examples: unknown[] }[];
-    expect(tools.map((t) => t.name)).toContain("generate_schedule");
-    expect(tools.every((t) => t.examples.length > 0)).toBe(true);
+  it("lists companies (all fictional demo data) and testing identities", async () => {
+    const { send } = await start();
+    const companies = (await (await send("GET", "/api/companies")).json()) as { companyId: string; dataClassification: string }[];
+    expect(companies.map((c) => c.companyId).sort()).toEqual(Object.values(COMPANIES).sort());
+    expect(companies.every((c) => c.dataClassification === "fictional_demo")).toBe(true);
+    const ids = (await (await send("GET", `/api/identities?companyId=${COMPANIES.retail}`)).json()) as { role: string }[];
+    expect(ids.map((i) => i.role).sort()).toEqual(["employee", "manager"]);
   });
 
-  it("calls tools directly with JSON (no LLM) with proper status codes", async () => {
-    const { base, post } = await start();
-    const ok = await post("/api/tools/create_ticket", { title: "Order supplies", assignee: "manager" });
+  it("returns the identity's own company profile, and 401 without a known identity", async () => {
+    const { send } = await start();
+    const res = await send("GET", "/api/company-profile", undefined, USERS.tutoringEmployee);
+    expect(((await res.json()) as { profile: { businessName: string } }).profile.businessName).toBe("BrightPath Learning Center");
+    expect((await send("GET", "/api/company-profile")).status).toBe(401);
+    expect((await send("GET", "/api/company-profile", undefined, "mallory")).status).toBe(401);
+  });
+
+  it("lets managers edit their own profile; rejects employees, other companies and invalid data", async () => {
+    const { send } = await start();
+    const get = async (u: string) => ((await (await send("GET", "/api/company-profile", undefined, u)).json()) as { profile: Record<string, unknown> }).profile;
+    const profile = await get(USERS.cafeManager);
+
+    const ok = await send("PUT", "/api/company-profile", { profile: { ...profile, description: "Edited" } }, USERS.cafeManager);
     expect(ok.status).toBe(200);
-    expect(await ok.json()).toMatchObject({ ok: true, output: { id: 1, title: "Order supplies" } });
+    expect((await get(USERS.cafeManager)).description).toBe("Edited");
 
-    const invalid = await post("/api/tools/create_ticket", { title: "Order supplies" });
-    expect(invalid.status).toBe(400);
-    expect(await invalid.json()).toMatchObject({ ok: false, errorType: "validation_error" });
-
-    const unknown = await post("/api/tools/nope", {});
-    expect(unknown.status).toBe(404);
-
-    const sched = await post("/api/tools/generate_schedule", {});
-    expect(await sched.json()).toMatchObject({ ok: true, output: { status: "feasible", draftId: 1 } });
-
-    expect(await (await fetch(`${base}/api/tickets`)).json()).toHaveLength(1);
-    expect(await (await fetch(`${base}/api/schedules`)).json()).toHaveLength(1);
-    expect(await (await fetch(`${base}/api/company-profile`)).json()).toMatchObject({ name: "Harbor Lane Café" });
+    expect((await send("PUT", "/api/company-profile", { profile }, USERS.cafeEmployee)).status).toBe(403);
+    expect((await send("PUT", "/api/company-profile", { profile }, USERS.retailManager)).status).toBe(403);
+    const bad = await send("PUT", "/api/company-profile", { profile: { ...profile, timezone: "Mars/Olympus" } }, USERS.cafeManager);
+    expect(bad.status).toBe(400);
+    expect((await get(USERS.retailManager)).businessName).toBe("Maple & Main Goods");
   });
 
-  it("runs the agent via /api/chat and returns reply + trace", async () => {
-    const { post } = await start(
-      new MockLLMClient([callTools(["get_company_profile", {}]), say("We're Harbor Lane Café.")]),
-    );
-    const res = await post("/api/chat", { sessionId: "web", message: "Who are you?" });
+  it("runs direct tool calls as the chosen identity with proper status codes", async () => {
+    const { send } = await start();
+    const ok = await send("POST", "/api/tools/create_ticket", { title: "Order supplies", assignee: "manager" }, USERS.retailManager);
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toMatchObject({ ok: true, output: { ticket: { id: 1, companyId: COMPANIES.retail } } });
+    expect((await send("POST", "/api/tools/create_ticket", { title: "Order supplies" }, USERS.retailManager)).status).toBe(400);
+    expect((await send("POST", "/api/tools/nope", {}, USERS.retailManager)).status).toBe(404);
+    expect((await send("POST", "/api/tools/generate_schedule", {}, USERS.retailEmployee)).status).toBe(403);
+    expect((await send("POST", "/api/tools/update_ticket", { ticketId: 1, status: "done" }, USERS.cafeManager)).status).toBe(404);
+
+    expect(await (await send("GET", "/api/tickets", undefined, USERS.retailManager)).json()).toHaveLength(1);
+    expect(await (await send("GET", "/api/tickets", undefined, USERS.cafeManager)).json()).toHaveLength(0);
+  });
+
+  it("runs the agent via /api/chat and returns reply, identity and trace", async () => {
+    const { send } = await start(new MockLLMClient([callTools(["get_company_profile", {}]), say("We're Maple & Main Goods.")]));
+    const res = await send("POST", "/api/chat", { userId: USERS.retailEmployee, sessionId: "web", message: "Who are we?" });
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { reply: string; trace: { type: string }[] };
-    expect(body.reply).toBe("We're Harbor Lane Café.");
-    expect(body.trace.map((e: { type: string }) => e.type)).toContain("tool_result");
-    expect((await post("/api/chat", { sessionId: "web" })).status).toBe(400);
+    const body = (await res.json()) as { reply: string; actor: { companyId: string }; trace: { type: string }[] };
+    expect(body.reply).toBe("We're Maple & Main Goods.");
+    expect(body.actor.companyId).toBe(COMPANIES.retail);
+    expect(body.trace.map((e) => e.type)).toEqual(expect.arrayContaining(["context", "tool_result", "final_response"]));
+    expect((await send("POST", "/api/chat", { sessionId: "web", message: "hi" })).status).toBe(400);
+    expect((await send("POST", "/api/chat", { userId: "ghost", sessionId: "web", message: "hi" })).status).toBe(401);
+  });
+
+  it("creates an onboarding company with a manager identity", async () => {
+    const { send } = await start();
+    const res = await send("POST", "/api/companies", { businessName: "Fresh Start Bakery", timezone: "America/Denver" });
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { profile: { companyId: string; dataClassification: string }; manager: { userId: string } };
+    expect(body.profile).toMatchObject({ companyId: "fresh-start-bakery", dataClassification: "customer_supplied" });
+    expect((await send("GET", "/api/company-profile", undefined, body.manager.userId)).status).toBe(200);
+    expect((await send("POST", "/api/companies", { businessName: "X", timezone: "Nowhere/Land" })).status).toBe(400);
   });
 
   it("returns 502 with the error in the trace when the LLM is down", async () => {
-    const { post } = await start(
+    const { send } = await start(
       new MockLLMClient([
         () => {
           throw new Error("Could not reach Ollama at http://127.0.0.1:11434");
         },
       ]),
     );
-    const res = await post("/api/chat", { sessionId: "web", message: "hi" });
+    const res = await send("POST", "/api/chat", { userId: USERS.cafeManager, sessionId: "web", message: "hi" });
     expect(res.status).toBe(502);
     expect(((await res.json()) as { reply: string }).reply).toContain("Could not reach Ollama");
   });

@@ -74,6 +74,7 @@
   "employees": [
     {
       "id": "cafe-1", "name": "Maya Chen", "role": "Shift Manager", "qualifiedRoles": ["Barista"], "maxHours": 40,
+      "minPreferredHours": 27,
       "availability": [
         { "day": "monday", "start": "06:00", "end": "17:30" },
         { "day": "tuesday", "start": "06:00", "end": "17:30" },
@@ -84,6 +85,7 @@
     },
     {
       "id": "cafe-2", "name": "Jordan Ruiz", "role": "Shift Manager", "qualifiedRoles": ["Barista"], "maxHours": 32,
+      "minPreferredHours": 24,
       "availability": [
         { "day": "wednesday", "start": "06:00", "end": "17:30" },
         { "day": "thursday", "start": "06:00", "end": "17:30" },
@@ -94,16 +96,21 @@
     },
     {
       "id": "cafe-3", "name": "Priya Patel", "role": "Barista", "maxHours": 30,
+      "minPreferredHours": 18,
       "availability": [
         { "day": "monday", "start": "06:00", "end": "17:30" },
         { "day": "tuesday", "start": "06:00", "end": "17:30" },
+        { "day": "tuesday", "start": "12:00", "end": "17:30" },
         { "day": "wednesday", "start": "06:00", "end": "17:30" },
         { "day": "saturday", "start": "07:00", "end": "16:30" },
         { "day": "sunday", "start": "07:00", "end": "16:30" }
       ]
     },
     {
-      "id": "cafe-4", "name": "Sam Okafor", "role": "Barista", "maxHours": 25,
+      "id": "cafe-4", "name": "Sam Okafor", "role": "Barista", "maxHours": 28,
+      "minPreferredHours": 14,
+      "preferredShifts": [{ "day": "tuesday", "start": "06:00", "end": "12:00" }, { "day": "saturday", "start": "07:00", "end": "12:00" }],
+      "undesiredShifts": [{ "day": "sunday", "start": "12:00", "end": "16:30" }],
       "availability": [
         { "day": "tuesday", "start": "06:00", "end": "17:30" },
         { "day": "thursday", "start": "06:00", "end": "17:30" },
@@ -113,7 +120,9 @@
       ]
     },
     {
-      "id": "cafe-5", "name": "Lena Novak", "role": "Barista", "maxHours": 20,
+      "id": "cafe-5", "name": "Lena Novak", "role": "Barista", "maxHours": 26,
+      "approvedTimeOff": [{ "date": "2026-11-29", "start": "12:00", "end": "16:30" }],
+      "minPreferredHours": 12,
       "availability": [
         { "day": "monday", "start": "06:00", "end": "12:00" },
         { "day": "wednesday", "start": "06:00", "end": "12:00" },
@@ -124,6 +133,7 @@
     },
     {
       "id": "cafe-6", "name": "Theo Martins", "role": "Barista", "qualifiedRoles": ["Shift Manager"], "maxHours": 24,
+      "minPreferredHours": 15,
       "availability": [
         { "day": "monday", "start": "12:00", "end": "17:30" },
         { "day": "tuesday", "start": "12:00", "end": "17:30" },
@@ -132,10 +142,11 @@
       ]
     }
   ],
+  "schedulingConstraints": { "minRestMinutes": 30, "maxConsecutiveDays": 5 },
   "shiftTemplates": [
     {
       "label": "Morning", "days": ["monday", "tuesday", "wednesday", "thursday", "friday"],
-      "start": "06:00", "end": "12:00", "requiredEmployees": 2,
+      "start": "06:00", "end": "12:00", "requiredEmployees": 2, "priority": 2,
       "requiredRoles": [{ "role": "Shift Manager", "count": 1 }, { "role": "Barista", "count": 1 }]
     },
     {

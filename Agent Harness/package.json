@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Minimal local agent harness (Ollama tool calling + Zod + SQLite) with a React test playground.",
+  "description": "Small-business agent harness (Ollama tool calling + Zod + SQLite) with company-scoped context, permissions and a React test dashboard.",
   "scripts": {
     "dev": "concurrently -n server,web -c blue,magenta \"npm:dev:server\" \"npm:dev:web\"",
     "dev:server": "tsx watch server/src/index.ts",
@@ -13,7 +13,11 @@
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p web/tsconfig.json",
     "build:web": "vite build --config web/vite.config.ts",
-    "smoke": "tsx scripts/smoke.ts"
+    "smoke": "tsx scripts/smoke.ts",
+    "benchmark": "tsx scripts/benchmark.ts",
+    "engines:mock": "tsx scripts/mock-engines.ts",
+    "benchmark:scheduling": "tsx scripts/scheduling-benchmark.ts",
+    "test:solver": ".venv/bin/python -m pytest scheduling/tests"
   },
   "engines": {
     "node": ">=20"

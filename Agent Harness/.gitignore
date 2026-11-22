@@ -1,4 +1,3 @@
-node_modules/
 dist/
 web/dist/
 *.db
@@ -6,3 +5,8 @@ web/dist/
 *.db-wal
 *.db-shm
 .env
+
+node_modules
+.venv/
+.pytest_cache/
+__pycache__/

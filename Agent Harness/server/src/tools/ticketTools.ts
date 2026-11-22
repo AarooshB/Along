@@ -1,87 +1,166 @@
-import type { TicketService } from "../contracts";
-import { createTicketSchema, listTicketsSchema } from "../contracts/schemas";
-import { defineTool, ToolInputError } from "../harness/toolRegistry";
+import type { EmployeeDirectory, ServiceContext, Ticket, TicketService } from "../contracts";
+import { createTicketSchema, listTicketsSchema, updateTicketSchema } from "../contracts/schemas";
+import { defineTool, ToolError, ToolInputError, ToolPermissionError } from "../harness/toolRegistry";
 import type { ToolContext } from "../harness/types";
+import { dateInTimezone } from "../util/dates";
+import { assertDueDateGrounded, assertTitleGrounded, serviceCtx } from "./common";
 
-export function createTicketTools(service: TicketService) {
+export { assertTitleGrounded } from "./common";
+
+export interface TicketToolDeps {
+  tickets: TicketService;
+  employees: EmployeeDirectory;
+  /** Company timezone (for "is this due date in the past?"). */
+  timezoneOf: (companyId: string) => Promise<string>;
+}
+
+export function createTicketTools(deps: TicketToolDeps) {
   const createTicket = defineTool({
     name: "create_ticket",
     description:
-      "Create and save a task ticket. Requires a title and an assignee (a name or a role like 'manager'). " +
-      "Due date is optional (YYYY-MM-DD). If the user did not say WHAT the task is or WHO should do it, " +
-      "do not call this tool: ask the user a short clarification question instead.",
+      "Create and save a task ticket for the current company. Requires a title and an assignee (a person's name or a role " +
+      "like 'manager'); the name is matched against the company's staff. Optional dueDate (YYYY-MM-DD) and dueTime (HH:MM). " +
+      "If the user did not say WHAT the task is or WHO should do it, do not call this tool: ask instead.",
     inputSchema: createTicketSchema,
+    mutating: true,
     resultKind: "ticket",
     examples: [
       {
-        label: "Valid ticket",
-        input: {
-          title: "Order supplies",
-          description: "Order cups, lids and coffee beans for next week",
-          assignee: "manager",
-          dueDate: "2026-11-27",
-        },
+        label: "Valid ticket (role assignee)",
+        input: { title: "Order supplies", description: "Order cups, lids and coffee beans", assignee: "manager", dueDate: "2026-11-27" },
       },
       { label: "Invalid (missing assignee, bad date)", input: { title: "Fix sink", dueDate: "Friday" } },
+      { label: "Unknown employee", input: { title: "Count register", assignee: "Zed" } },
     ],
-    execute: (input, ctx) => {
+    execute: async (input, ctx) => {
       assertTitleGrounded(input.title, ctx);
-      return service.createTicket(input);
+      assertDueDateGrounded(input.dueDate, ctx);
+      const sctx = serviceCtx(ctx);
+      await assertNotPast(deps, ctx, input.dueDate);
+      const who = await resolveAssignee(deps.employees, sctx, input.assignee);
+      const result = await deps.tickets.createTicket(sctx, {
+        ...input,
+        assignee: who.assignee,
+        assigneeEmployeeId: who.assigneeEmployeeId,
+      });
+      return { ...result, assigneeResolution: who.resolution };
     },
+    formatForModel: (r) =>
+      JSON.stringify({
+        saved: true,
+        ticket: pickTicket(r.ticket),
+        deduplicated: r.deduplicated,
+        note: r.deduplicated
+          ? "An identical open ticket already existed, so no duplicate was created. Tell the user it already exists."
+          : "Confirm to the user using this ticket number.",
+      }),
   });
 
   const listTickets = defineTool({
     name: "list_tickets",
     description:
-      "List saved task tickets, newest first. Optionally filter by status (open, in_progress, done) or assignee.",
+      "List the current company's task tickets, newest first. Optional filters: status (open, in_progress, done) and assignee (name or role).",
     inputSchema: listTicketsSchema,
     resultKind: "tickets",
     examples: [
       { label: "All tickets", input: {} },
       { label: "Open tickets for manager", input: { status: "open", assignee: "manager" } },
     ],
-    execute: async (input) => {
-      const tickets = await service.listTickets(input);
+    execute: async (input, ctx) => {
+      const tickets = await deps.tickets.listTickets(serviceCtx(ctx), input);
       return { count: tickets.length, tickets };
     },
+    formatForModel: (r) => JSON.stringify({ count: r.count, tickets: r.tickets.map(pickTicket) }),
   });
 
-  return [createTicket, listTickets];
+  const updateTicket = defineTool({
+    name: "update_ticket",
+    description:
+      "Change an existing ticket of the current company: status (open, in_progress, done), assignee, dueDate or dueTime. " +
+      "Needs the ticket number (call list_tickets first if you don't know it). Employees may only change the status of tickets assigned to them.",
+    inputSchema: updateTicketSchema,
+    mutating: true,
+    resultKind: "ticket",
+    examples: [
+      { label: "Mark ticket #1 done", input: { ticketId: 1, status: "done" } },
+      { label: "Reassign ticket #1", input: { ticketId: 1, assignee: "manager" } },
+    ],
+    execute: async (input, ctx) => {
+      const sctx = serviceCtx(ctx);
+      const current = await deps.tickets.getTicket(sctx, input.ticketId);
+      // Tickets of other companies are indistinguishable from non-existent ones.
+      if (!current) throw new ToolError("not_found", `Ticket #${input.ticketId} does not exist for this company.`);
+      if (ctx.actor.role !== "manager") {
+        if (input.assignee !== undefined || input.dueDate !== undefined || input.dueTime !== undefined) {
+          throw new ToolPermissionError("Employees can only change the status of a ticket, not its assignee or due date.");
+        }
+        if (!ctx.actor.employeeId || current.assigneeEmployeeId !== ctx.actor.employeeId) {
+          throw new ToolPermissionError(
+            `Ticket #${current.id} is assigned to ${current.assignee}; employees can only update their own tickets.`,
+          );
+        }
+      }
+      if (input.dueDate !== current.dueDate) assertDueDateGrounded(input.dueDate, ctx);
+      await assertNotPast(deps, ctx, input.dueDate);
+      let assignee: { assignee?: string; assigneeEmployeeId?: string | null } = {};
+      if (input.assignee !== undefined) {
+        const who = await resolveAssignee(deps.employees, sctx, input.assignee);
+        assignee = { assignee: who.assignee, assigneeEmployeeId: who.assigneeEmployeeId };
+      }
+      const updated = await deps.tickets.updateTicket(sctx, { ...input, ...assignee });
+      if (!updated) throw new ToolError("not_found", `Ticket #${input.ticketId} does not exist for this company.`);
+      return { ticket: updated, previous: pickTicket(current) };
+    },
+    formatForModel: (r) => JSON.stringify({ saved: true, ticket: pickTicket(r.ticket), previous: r.previous }),
+  });
+
+  return [createTicket, listTickets, updateTicket];
 }
 
-// ── Grounding guard ──
-// Small models sometimes invent a task (or copy an earlier one) when the user just
-// says "Create a task." We require at least one meaningful word of the title to
-// appear in the user's current message, or in the clarification question the agent
-// just asked (so "Who should fix the sink?" -> "Sam." still works). Words are
-// compared by their first 5 letters so "napkin"/"napkins", "clean"/"cleaning" match.
-// Direct tool calls (no conversation) skip the check.
-
-const GENERIC_WORDS = new Set([
-  "task", "tasks", "ticket", "tickets", "todo", "reminder", "remind", "item", "thing", "things",
-  "something", "stuff", "create", "make", "new", "general", "please", "the", "and", "for", "with",
-]);
-
-function stems(text: string): Set<string> {
-  return new Set(
-    text
-      .toLowerCase()
-      .split(/[^\p{L}\p{N}]+/u)
-      .filter((w) => w.length >= 3 && !GENERIC_WORDS.has(w))
-      .map((w) => w.slice(0, 5)),
-  );
+function pickTicket(t: Ticket) {
+  return {
+    id: t.id,
+    title: t.title,
+    assignee: t.assignee,
+    dueDate: t.dueDate,
+    dueTime: t.dueTime,
+    status: t.status,
+    ...(t.description ? { description: t.description } : {}),
+  };
 }
 
-export function assertTitleGrounded(title: string, ctx: ToolContext): void {
-  const convo = ctx.conversation;
-  if (!convo) return;
-  const sources = [convo.userMessage];
-  if (convo.lastAssistantMessage?.trim().endsWith("?")) sources.push(convo.lastAssistantMessage);
-  const said = stems(sources.join(" "));
-  const titleStems = [...stems(title)];
-  if (titleStems.length > 0 && titleStems.some((s) => said.has(s))) return;
-  throw new ToolInputError(
-    `The task title "${title}" is not based on anything the user said in this request. ` +
-      `Do not guess. Ask the user what the task is and who should do it.`,
-  );
+async function assertNotPast(deps: TicketToolDeps, ctx: ToolContext, dueDate: string | null | undefined) {
+  if (!dueDate) return;
+  const today = dateInTimezone(ctx.now, await deps.timezoneOf(ctx.actor.companyId));
+  if (dueDate < today) {
+    throw new ToolInputError(`Due date ${dueDate} is in the past (today is ${today}). Ask the user for the correct date.`);
+  }
+}
+
+/**
+ * Resolve the assignee against THIS company's roster: a unique person -> their
+ * canonical name; a role -> the role; ambiguous / unknown -> error so the model
+ * asks instead of guessing. Companies with no roster on file accept free text.
+ */
+export async function resolveAssignee(directory: EmployeeDirectory, sctx: ServiceContext, raw: string) {
+  const roster = await directory.listEmployees(sctx);
+  if (roster.length === 0) {
+    return { assignee: raw, assigneeEmployeeId: null, resolution: "unresolved" as const };
+  }
+  const match = await directory.resolveEmployee(sctx, raw);
+  switch (match.status) {
+    case "matched":
+      return { assignee: match.employee.name, assigneeEmployeeId: match.employee.id, resolution: "employee" as const };
+    case "role":
+      return { assignee: match.role, assigneeEmployeeId: null, resolution: "role" as const };
+    case "ambiguous":
+      throw new ToolInputError(
+        `"${raw}" matches more than one employee: ${match.candidates.map((c) => `${c.name} (${c.role ?? "staff"})`).join(", ")}. Ask the user which one.`,
+      );
+    case "not_found":
+      throw new ToolInputError(
+        `Nobody named "${raw}" works at this company, and it is not a known role. ` +
+          `Staff: ${roster.map((e) => `${e.name} (${e.role ?? "staff"})`).join(", ")}. Ask the user who should do it.`,
+      );
+  }
 }

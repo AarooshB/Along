@@ -1,3 +1,5 @@
+import type { ServiceHttpExchange } from "../contracts";
+
 /**
  * Core harness types. Nothing in here knows about specific tools, business
  * services, or Ollama.
@@ -87,6 +89,8 @@ export interface ToolContext {
   /** "agent" = model-generated call; "direct" = dashboard/integration call with explicit JSON. */
   source: "agent" | "direct";
   turnId?: string;
+  idempotencyKey?: string;
+  traceHttp?: (event: ServiceHttpExchange) => void;
   /**
    * Present for agent calls. Lets a tool check that model-generated arguments
    * are grounded in what the user actually said.
@@ -106,6 +110,7 @@ export type ToolErrorType =
   | "validation_error"
   | "permission_denied"
   | "not_found"
+  | "conflict"
   | "execution_error";
 
 export interface ValidationIssue {
@@ -126,6 +131,7 @@ export type ToolExecutionResult =
       /** Trusted fields the model tried to set (e.g. companyId) that were dropped. */
       ignoredArguments?: string[];
       durationMs: number;
+      httpTrace?: ServiceHttpExchange[];
     }
   | {
       ok: false;
@@ -133,9 +139,11 @@ export type ToolExecutionResult =
       errorType: ToolErrorType;
       message: string;
       issues?: ValidationIssue[];
+      input?: unknown;
       modelContent: string;
       ignoredArguments?: string[];
       durationMs: number;
+      httpTrace?: ServiceHttpExchange[];
     };
 
 // ───────────── Tracing ─────────────
@@ -184,10 +192,12 @@ export type TraceEventData =
       tool: string;
       errorType: ToolErrorType;
       message: string;
+      input?: unknown;
       issues?: ValidationIssue[];
       ignoredArguments?: string[];
       durationMs: number;
     }
+  | { type: "tool_http"; iteration: number; callId: string; tool: string; exchange: ServiceHttpExchange }
   | { type: "max_iterations_reached"; iterations: number }
   | { type: "reply_guard"; reason: string; originalReply: string }
   | { type: "turn_replayed"; messageId: string }

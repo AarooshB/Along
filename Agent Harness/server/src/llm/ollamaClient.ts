@@ -69,6 +69,28 @@ export class OllamaClient implements LLMClient {
         throw new LLMError(`Ollama returned 400: ${text}`, false);
       }
     }
+    // Ollama's tool-call parser sometimes rejects a malformed generation with a 500
+    // ("XML syntax error ... <function>"). Re-sampling at a higher temperature usually
+    // produces a well-formed call; an identical retry at low temperature repeats the error.
+    if (res.status === 500) {
+      const text = await res.text();
+      if (/syntax error|parse|unexpected|invalid character|tool call/i.test(text)) {
+        const options = body.options as Record<string, unknown>;
+        options.temperature = Math.min(1, ((options.temperature as number) ?? 0.2) + 0.5);
+        options.seed = Date.now() % 100000;
+        res = await this.post("/api/chat", body);
+        if (res.status === 500) {
+          const again = await res.text();
+          throw new LLMError(
+            `The model produced a tool call that Ollama could not parse, twice (Ollama 500: ${again.slice(0, 160)}). ` +
+              `Nothing was run for that step.`,
+            true,
+          );
+        }
+      } else {
+        throw new LLMError(`Ollama returned 500: ${text}`, true);
+      }
+    }
     if (res.status === 404) {
       throw new LLMError(`Ollama model "${this.opts.model}" not found. Run: ollama pull ${this.opts.model}`, false);
     }

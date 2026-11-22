@@ -9,7 +9,7 @@ import type {
 } from "../contracts";
 import { hasRole } from "./scheduler/solver";
 import type { DB } from "./db";
-import type { CompanySeed, ShiftTemplate } from "./seeds";
+import type { CompanySeed } from "./seeds";
 
 /**
  * MOCK identity store + roster.
@@ -18,7 +18,7 @@ import type { CompanySeed, ShiftTemplate } from "./seeds";
  *  - Rosters and shift templates come from the seed files (Action Engine data).
  */
 export class LocalDirectory implements IdentityService, EmployeeDirectory {
-  private readonly rosters = new Map<string, { employees: Employee[]; shiftTemplates: ShiftTemplate[] }>();
+  private readonly rosters = new Map<string, Pick<CompanySeed, "employees" | "shiftTemplates" | "schedulingConstraints">>();
 
   constructor(private readonly db: DB) {}
 
@@ -27,7 +27,11 @@ export class LocalDirectory implements IdentityService, EmployeeDirectory {
       `INSERT OR IGNORE INTO users (user_id, company_id, role, display_name, employee_id) VALUES (?, ?, ?, ?, ?)`,
     );
     for (const s of seeds) {
-      this.rosters.set(s.profile.companyId, { employees: s.employees, shiftTemplates: s.shiftTemplates });
+      this.rosters.set(s.profile.companyId, {
+        employees: s.employees,
+        shiftTemplates: s.shiftTemplates,
+        schedulingConstraints: s.schedulingConstraints,
+      });
       for (const u of s.testUsers) {
         insert.run(u.userId, s.profile.companyId, u.role, u.displayName, u.employeeId ?? null);
       }

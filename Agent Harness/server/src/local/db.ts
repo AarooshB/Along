@@ -14,7 +14,7 @@ export function openDatabase(path: string): DB {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   const db = new Database(path);
   if (path !== ":memory:") db.pragma("journal_mode = WAL");
-  migrate(db);
+  db.transaction(() => migrate(db)).immediate();
   return db;
 }
 
@@ -97,5 +97,13 @@ function migrate(db: DB): void {
       created_at  TEXT NOT NULL,
       PRIMARY KEY (company_id, user_id, session_id, message_id)
     );
+  `);
+
+  const draftColumns = columns(db, "schedule_drafts");
+  if (!draftColumns.has("idempotency_key")) db.exec("ALTER TABLE schedule_drafts ADD COLUMN idempotency_key TEXT");
+  if (!draftColumns.has("request_hash")) db.exec("ALTER TABLE schedule_drafts ADD COLUMN request_hash TEXT");
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS drafts_idempotency ON schedule_drafts (company_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL
   `);
 }

@@ -59,6 +59,7 @@
   "employees": [
     {
       "id": "ret-1", "name": "Rosa Delgado", "role": "Manager", "qualifiedRoles": ["Sales Associate"], "maxHours": 40,
+      "minPreferredHours": 27,
       "availability": [
         { "day": "monday", "start": "09:00", "end": "19:30" },
         { "day": "tuesday", "start": "09:00", "end": "19:30" },
@@ -69,6 +70,7 @@
     },
     {
       "id": "ret-2", "name": "Ben Carter", "role": "Manager", "qualifiedRoles": ["Sales Associate"], "maxHours": 36,
+      "minPreferredHours": 27,
       "availability": [
         { "day": "wednesday", "start": "09:00", "end": "19:30" },
         { "day": "thursday", "start": "09:00", "end": "19:30" },
@@ -79,6 +81,7 @@
     },
     {
       "id": "ret-3", "name": "Alex Kim", "role": "Sales Associate", "maxHours": 32,
+      "minPreferredHours": 16,
       "availability": [
         { "day": "monday", "start": "09:00", "end": "19:30" },
         { "day": "tuesday", "start": "09:00", "end": "19:30" },
@@ -89,6 +92,7 @@
     },
     {
       "id": "ret-4", "name": "Mia Johnson", "role": "Sales Associate", "maxHours": 28,
+      "minPreferredHours": 14,
       "availability": [
         { "day": "monday", "start": "14:00", "end": "19:30" },
         { "day": "tuesday", "start": "14:00", "end": "19:30" },
@@ -100,6 +104,7 @@
     },
     {
       "id": "ret-5", "name": "Omar Farouk", "role": "Sales Associate", "maxHours": 30,
+      "minPreferredHours": 14,
       "availability": [
         { "day": "tuesday", "start": "09:00", "end": "19:30" },
         { "day": "wednesday", "start": "09:00", "end": "19:30" },
@@ -116,13 +121,18 @@
       "requiredRoles": [{ "role": "Manager", "count": 1 }]
     },
     {
-      "label": "Closing", "days": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday"],
+      "label": "Closing", "days": ["monday", "tuesday", "wednesday", "thursday", "friday"],
       "start": "14:30", "end": "19:30", "requiredEmployees": 2,
       "requiredRoles": [{ "role": "Manager", "count": 1 }]
     },
     {
+      "label": "Saturday peak and closing", "days": ["saturday"],
+      "start": "14:30", "end": "19:30", "requiredEmployees": 3, "priority": 3,
+      "requiredRoles": [{ "role": "Manager", "count": 1 }]
+    },
+    {
       "label": "Sunday", "days": ["sunday"],
-      "start": "10:30", "end": "17:30", "requiredEmployees": 2,
+      "start": "10:30", "end": "17:30", "requiredEmployees": 3, "priority": 2,
       "requiredRoles": [{ "role": "Manager", "count": 1 }]
     }
   ],

@@ -11,5 +11,5 @@
     "noEmit": true,
     "types": []
   },
-  "include": ["src", "../server/src/harness/types.ts", "../server/src/contracts/index.ts"]
+  "include": ["src", "../server/src/harness/types.ts", "../server/src/contracts/index.ts", "../server/src/scheduling/intake/types.ts"]
 }

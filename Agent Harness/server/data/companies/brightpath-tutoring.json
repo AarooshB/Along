@@ -65,6 +65,7 @@
   "employees": [
     {
       "id": "tut-1", "name": "Dana Whitfield", "role": "Administrator", "qualifiedRoles": ["Tutor"], "maxHours": 40,
+      "skills": ["Math", "Literacy", "Test prep"], "minPreferredHours": 15,
       "availability": [
         { "day": "monday", "start": "14:00", "end": "20:00" },
         { "day": "tuesday", "start": "14:00", "end": "20:00" },
@@ -76,6 +77,7 @@
     },
     {
       "id": "tut-2", "name": "Elijah Brooks", "role": "Administrator", "maxHours": 30,
+      "skills": [], "minPreferredHours": 15,
       "availability": [
         { "day": "monday", "start": "14:30", "end": "20:00" },
         { "day": "tuesday", "start": "14:30", "end": "20:00" },
@@ -87,6 +89,7 @@
     },
     {
       "id": "tut-3", "name": "Sam Lee", "role": "Tutor", "maxHours": 25,
+      "skills": ["Math", "Science"], "minPreferredHours": 12,
       "availability": [
         { "day": "monday", "start": "15:00", "end": "20:00" },
         { "day": "tuesday", "start": "15:00", "end": "20:00" },
@@ -97,6 +100,7 @@
     },
     {
       "id": "tut-4", "name": "Sam Ortiz", "role": "Tutor", "maxHours": 20,
+      "skills": ["Math", "Literacy", "Test prep"], "minPreferredHours": 12,
       "availability": [
         { "day": "tuesday", "start": "15:00", "end": "20:00" },
         { "day": "thursday", "start": "15:00", "end": "20:00" },
@@ -106,6 +110,7 @@
     },
     {
       "id": "tut-5", "name": "Nora Haddad", "role": "Tutor", "maxHours": 20,
+      "skills": ["Literacy", "Science"], "minPreferredHours": 12,
       "availability": [
         { "day": "monday", "start": "15:00", "end": "20:00" },
         { "day": "wednesday", "start": "15:00", "end": "20:00" },
@@ -115,6 +120,7 @@
     },
     {
       "id": "tut-6", "name": "Ivy Tran", "role": "Tutor", "maxHours": 15,
+      "skills": ["Math", "Literacy"], "minPreferredHours": 10,
       "availability": [
         { "day": "monday", "start": "15:00", "end": "20:00" },
         { "day": "wednesday", "start": "15:00", "end": "20:00" },
@@ -122,16 +128,17 @@
       ]
     }
   ],
+  "schedulingConstraints": { "maxConsecutiveDays": 5 },
   "shiftTemplates": [
     {
       "label": "Afternoon sessions", "days": ["monday", "tuesday", "wednesday", "thursday", "friday"],
       "start": "15:00", "end": "20:00", "requiredEmployees": 3,
-      "requiredRoles": [{ "role": "Administrator", "count": 1 }, { "role": "Tutor", "count": 2 }]
+      "requiredRoles": [{ "role": "Administrator", "count": 1 }, { "role": "Tutor", "skills": ["Math"], "count": 1 }, { "role": "Tutor", "skills": ["Literacy"], "count": 1 }]
     },
     {
       "label": "Saturday sessions", "days": ["saturday"],
       "start": "09:00", "end": "15:00", "requiredEmployees": 4,
-      "requiredRoles": [{ "role": "Administrator", "count": 1 }, { "role": "Tutor", "count": 3 }]
+      "requiredRoles": [{ "role": "Administrator", "count": 1 }, { "role": "Tutor", "skills": ["Math"], "count": 1 }, { "role": "Tutor", "skills": ["Literacy"], "count": 1 }, { "role": "Tutor", "skills": ["Test prep"], "count": 1 }]
     }
   ],
   "testUsers": [

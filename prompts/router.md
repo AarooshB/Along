@@ -31,7 +31,7 @@ Every key is always present. Use null or [] when something does not apply.
 
 - call_out: the sender cannot work a shift that is today or already scheduled very soon (sick, emergency, car broke down, "can't make it today/tonight/tomorrow"). It is unplanned and short notice.
 - time_off: a planned request to not work on future dates (vacation, appointment, "can I get the 14th off"). An owner granting time off to an employee ("give Sam Thursday off") is also time_off.
-- late: the sender will work the shift but arrive late ("running 10 late", "be there at 9:30").
+- late: the sender will work the shift but arrive after it starts ("running 10 late", "be there at 9:30").
 - availability: the sender states or changes when they can or cannot work in general (recurring, e.g. "I can only do mornings now", "free weekends after Jan"), offers to pick up or cover a shift, or answers whether they can work ("yeah I can come in", "I can if I leave by 7").
 - question: asks about schedules, pay, policy or the business ("what time do I work tomorrow?", "who's closing Sat").
 - unknown: off-topic, greetings, thanks, acknowledgements, spam, or too vague to act on ("ok", "lol", "maybe", "?").
@@ -60,7 +60,14 @@ Resolve every relative date or time against reference_datetime in the business t
 - "next weekend" = the Saturday and Sunday of the following week.
 - "the 14th" = the next 14th on or after the reference date.
 - A month and day with no year = the next occurrence on or after the reference date.
-- "next week" (whole week) = Monday to Sunday of the following week, all seven dates.
+- "next week" (whole week) = Monday to Sunday of the following week, all seven dates. "this week" = Monday to Sunday of the current week.
+- Arriving after the shift starts is "late", even when announced in advance ("can I come in at 11 Monday").
+
+## Availability conventions
+
+- No days stated ("I can only do mornings") = all seven days.
+- "mornings" = start null, end "12:00". "afternoons" = "12:00" to "17:00". "evenings" / "nights" = "17:00" to null. "all day" = null to null.
+- Start dates for availability changes ("starting next month") are not captured. Record the windows only.
 
 ## Messages
 

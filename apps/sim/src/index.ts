@@ -7,7 +7,9 @@ import {
   RuleBasedRouter,
   RuleBasedTicketExtractor,
   pollingScheduler,
+  advanceClock,
   dispatchDue,
+  runTicketSweep,
   formatShift,
   processInbound,
   receiveWebhook,
@@ -116,11 +118,13 @@ const HELP = `
   ${c.bold('+1555…: <text>')}      text from any phone number (e.g. an unknown sender)
   :who                 people, consent, open prompts
   :requests            all requests and their state
+  :tickets             all tickets, status, priority, assignee
   :schedule            the week's shifts
-  :advance <30m|2h|1d> move the clock forward and send anything now due
+  :advance <30m|2h|1d> move the clock forward, firing reminders and digests at their own times
+                       (also works without the colon: advance 2h)
   :at <YYYY-MM-DD HH:mm>  set the clock (business local time)
   :dup                 re-deliver the last webhook (duplicate test)
-  :reset               wipe and re-seed at the current clock
+  :reset [YYYY-MM-DD HH:mm]  wipe and re-seed at the current clock (or at that local time)
   :quit
 `;
 
@@ -146,6 +150,21 @@ async function command(line: string): Promise<boolean> {
           console.log(`  ${c.bold(p.name.padEnd(7))} ${p.phone}  ${c.dim(flags)}`);
           for (const pr of open)
             console.log(`      ${c.yellow('?')} ${pr.summary} ${c.dim(`(${pr.kind})`)}`);
+        }
+      });
+      break;
+    case 'tickets':
+      await db.withTenant(tenantId, async (s) => {
+        for (const t of await s.tickets.listTickets()) {
+          const who = people.find((p) => p.id === t.assigneeId)?.name ?? '-';
+          const from = people.find((p) => p.id === t.createdBy)?.name ?? '?';
+          const extra =
+            t.status === 'snoozed' && t.snoozedUntil
+              ? ` until ${format(new TZDate(t.snoozedUntil.getTime(), tz), 'EEE h:mm a')}`
+              : '';
+          console.log(
+            `  #${String(t.number).padEnd(4)} ${t.status.padEnd(12)} ${t.priority.padEnd(7)} ${who.padEnd(7)} ${c.dim(`${t.title} (from ${from})${extra}`)}`,
+          );
         }
       });
       break;
@@ -182,9 +201,9 @@ async function command(line: string): Promise<boolean> {
         console.log(c.red('  usage: :advance 30m | 2h | 1d'));
         break;
       }
-      clock.advance(ms);
+      // Steps through every due time on the way, so reminders print at their own times.
+      await advanceClock(deps, clock, ms, [tenantId]);
       console.log(c.dim(`  now ${localNow()}`));
-      await dispatchDue(deps);
       await showDeferred();
       break;
     }
@@ -197,6 +216,7 @@ async function command(line: string): Promise<boolean> {
       const [, y, mo, d, h, mi] = m.map(Number) as [number, number, number, number, number, number];
       clock.set(new Date(new TZDate(y, mo - 1, d, h, mi, 0, tz).getTime()));
       console.log(c.dim(`  now ${localNow()}`));
+      if (tenantId) await runTicketSweep(deps);
       await dispatchDue(deps);
       await showDeferred();
       break;
@@ -205,9 +225,23 @@ async function command(line: string): Promise<boolean> {
       if (lastWebhook) await deliver(lastWebhook);
       else console.log(c.dim('  nothing to re-deliver'));
       break;
-    case 'reset':
+    case 'reset': {
+      // Optional start time: ":reset 2026-11-23 15:20" seeds as of then.
+      const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})$/.exec(arg);
+      if (m) {
+        const [, y, mo, d, hh, mi] = m.map(Number) as [
+          number,
+          number,
+          number,
+          number,
+          number,
+          number,
+        ];
+        clock.set(new Date(new TZDate(y, mo - 1, d, hh, mi, 0, tz).getTime()));
+      }
       await reset();
       break;
+    }
     default:
       console.log(c.red(`  unknown command :${cmd}`) + c.dim('  (try :help)'));
   }
@@ -257,7 +291,9 @@ async function main(): Promise<void> {
       if (line && !line.startsWith('#')) {
         if (!tty) console.log(c.dim(`sim> ${line}`));
         try {
-          if (line.startsWith(':')) {
+          if (/^advance\s/i.test(line)) {
+            await command(`:${line}`);
+          } else if (line.startsWith(':')) {
             if (!(await command(line))) break;
           } else {
             await text(line);

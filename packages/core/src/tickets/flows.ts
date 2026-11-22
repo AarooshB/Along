@@ -39,7 +39,11 @@ export function ticketExtra(t: Ticket, timezone: string, now: Date): string {
   const parts: string[] = [];
   if (t.location && !t.title.toLowerCase().includes(t.location.toLowerCase()))
     parts.push(t.location);
-  if (t.dueAt) parts.push(`due ${formatDue(t.dueAt, timezone, now)}`);
+  if (t.dueAt) {
+    // Date-only due times are stored as 11:59 PM, so "past" is right for both kinds.
+    const past = t.dueAt.getTime() < now.getTime();
+    parts.push(`${past ? 'was due' : 'due'} ${formatDue(t.dueAt, timezone, now)}`);
+  }
   return parts.length ? `, ${parts.join(', ')}` : '';
 }
 

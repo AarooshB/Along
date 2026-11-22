@@ -21,22 +21,23 @@ Core promise to the owner: "Stop managing the schedule in your head and your tex
 
 ## 3. Locked product decisions
 
-| Topic | Decision |
-|---|---|
-| Replace vs integrate | Replace manual scheduling. No integration with scheduling software. |
-| Channel | Photon (Spectrum) for iMessage, with SMS/RCS fallback. WhatsApp via Photon as a later option. Build behind a channel adapter interface so Twilio can be swapped in. |
-| Phone numbers | Dedicated number per business. |
-| Conversations | 1:1 only. No group chats in MVP. |
-| Manager interface | Text-first, with no app and no login. Exception: a read-only schedule page opened by a signed link (see section 6). |
-| Autonomy | Suggest-only for each business's first 30 days. After that, the owner unlocks auto-approval rule by rule (see section 9). |
-| Payroll | Out of scope. Send a weekly scheduled-hours summary to the owner instead. |
-| Model hosting | No hard requirement. Use the easiest option: hosted open-weights models through OpenRouter (or one OpenAI-compatible provider). No self-hosting. |
-| Team | 3 people. Pilot as soon as possible. |
-| Cost | Keep it cheap. Free or low tiers everywhere in the MVP. |
+| Topic                | Decision                                                                                                                                                            |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Replace vs integrate | Replace manual scheduling. No integration with scheduling software.                                                                                                 |
+| Channel              | Photon (Spectrum) for iMessage, with SMS/RCS fallback. WhatsApp via Photon as a later option. Build behind a channel adapter interface so Twilio can be swapped in. |
+| Phone numbers        | Dedicated number per business.                                                                                                                                      |
+| Conversations        | 1:1 only. No group chats in MVP.                                                                                                                                    |
+| Manager interface    | Text-first, with no app and no login. Exception: a read-only schedule page opened by a signed link (see section 6).                                                 |
+| Autonomy             | Suggest-only for each business's first 30 days. After that, the owner unlocks auto-approval rule by rule (see section 9).                                           |
+| Payroll              | Out of scope. Send a weekly scheduled-hours summary to the owner instead.                                                                                           |
+| Model hosting        | No hard requirement. Use the easiest option: hosted open-weights models through OpenRouter (or one OpenAI-compatible provider). No self-hosting.                    |
+| Team                 | 3 people. Pilot as soon as possible.                                                                                                                                |
+| Cost                 | Keep it cheap. Free or low tiers everywhere in the MVP.                                                                                                             |
 
 ## 4. Scope
 
 ### Phase 1 (pilot)
+
 1. **Text onboarding:** owner sets up the business, roster, roles, staffing needs and basic rules by text. Accepts photos of paper schedules or contact lists (vision model extracts, owner confirms).
 2. **Employee opt-in:** every employee gets a consent message and must reply before automated messages start.
 3. **Availability collection:** recurring and one-off, by text, with scheduled nudges for missing replies.
@@ -48,10 +49,12 @@ Core promise to the owner: "Stop managing the schedule in your head and your tex
 9. **Weekly scheduled-hours summary** to the owner, adjusted for swaps and call-outs.
 
 ### Phase 2
+
 - Auto-generated draft schedules from a constraint solver (OR-Tools CP-SAT in a small Python service). Deferred because it needs clean availability and staffing data, which Phase 1 collects.
 - Company knowledge base (policies, procedures) with RAG.
 
 ### Later
+
 - Issue tracking ("we're almost out of cups"), onboarding Q&A, task tracking, group chats, WhatsApp, customer-facing support.
 
 ## 5. Architecture: message pipeline
@@ -69,6 +72,7 @@ Inbound webhook (Photon / Twilio / test adapter)
 ```
 
 Rules:
+
 - **The LLM proposes. Deterministic code decides and executes.** No tool may change state without passing validation and permission checks in code.
 - **Every inbound message is processed at most once.** Use idempotency keys. Webhooks will retry.
 - **Every state change writes an audit log row.**
@@ -94,14 +98,14 @@ Rules:
 
 All model choices live in config so we can swap them by changing a string.
 
-| Tier | Job | Model |
-|---|---|---|
-| 0 | Confirmations, STOP/HELP, numbered replies, first-pass date parsing | No LLM (regex, chrono-node) |
-| 1 | Intent classification, entity extraction, profile-memory extraction | Cheapest small model that passes router evals |
-| 2 | Multi-step requests, manager instructions, ambiguity | Kimi K2.6, non-thinking mode, via OpenRouter |
-| 2v | Photos of paper schedules and contact lists | A vision-capable model (Kimi K2.6 if quality holds up) |
-| 3 | Rare hard cases | K2.6 thinking mode, or escalate to the owner |
-| emb | Knowledge search (Phase 2) | Hosted embedding model |
+| Tier | Job                                                                 | Model                                                  |
+| ---- | ------------------------------------------------------------------- | ------------------------------------------------------ |
+| 0    | Confirmations, STOP/HELP, numbered replies, first-pass date parsing | No LLM (regex, chrono-node)                            |
+| 1    | Intent classification, entity extraction, profile-memory extraction | Cheapest small model that passes router evals          |
+| 2    | Multi-step requests, manager instructions, ambiguity                | Kimi K2.6, non-thinking mode, via OpenRouter           |
+| 2v   | Photos of paper schedules and contact lists                         | A vision-capable model (Kimi K2.6 if quality holds up) |
+| 3    | Rare hard cases                                                     | K2.6 thinking mode, or escalate to the owner           |
+| emb  | Knowledge search (Phase 2)                                          | Hosted embedding model                                 |
 
 Config keys: `MODEL_ROUTER`, `MODEL_AGENT`, `MODEL_AGENT_HARD`, `MODEL_VISION`, `MODEL_EMBED`.
 
@@ -143,6 +147,7 @@ Store all times in UTC. Convert with the tenant's timezone at the edges.
 ## 11. Key workflows
 
 **Coverage:** "I can't work Friday 3-8, can someone cover?"
+
 1. Identify the user and the matching shift. If ambiguous, ask.
 2. Find eligible coworkers: available, qualified, not over hour limits, not a minor-hours violation.
 3. Ask them one by one or in small batches (configurable). Create a pending prompt for each.

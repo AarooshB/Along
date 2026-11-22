@@ -26,9 +26,15 @@ importers:
       '@types/node':
         specifier: ^26.6.6
         version: 26.6.6
+      drizzle-orm:
+        specifier: ~0.45.4
+        version: 0.45.4(postgres@3.4.9)
       eslint:
         specifier: ^10.15.0
         version: 10.15.0
+      postgres:
+        specifier: 3.4.9
+        version: 3.4.9
       prettier:
         specifier: ^3.10.1
         version: 3.10.1

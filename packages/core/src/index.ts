@@ -1,2 +1,16 @@
 export * from './domain';
 export * from './ports';
+export * from './errors';
+export * from './permissions';
+export * from './state-machine';
+export * from './actions';
+export * from './guard';
+export * from './outbound';
+export * from './fast-path';
+export * from './router';
+export * from './time';
+export { copy } from './copy';
+export { receiveWebhook, type GatewayDeps, type GatewayResult } from './pipeline/gateway';
+export { processInbound, type InboundJob, type PipelineDeps } from './pipeline/processor';
+export { PROMPT_TTL_MS } from './pipeline/turn';
+export { InboundQueue } from './pipeline/queue';

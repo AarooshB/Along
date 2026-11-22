@@ -76,8 +76,4 @@ pnpm sim            # chat yourself: "maria: we're out of markers", ":help" for 
 pnpm test           # run all the tests
 ```
 
-## TODO
-
-- [ ] Make it in Flask, because it's easy and readable.
-
 For the full design and technical details, see `CLAUDE.md`.

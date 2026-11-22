@@ -17,6 +17,11 @@ export const configSchema = z.object({
   FAKE_WEBHOOK_SECRET: z.string().min(8),
   ROUTER_CONFIDENCE_THRESHOLD: z.coerce.number().min(0).max(1).default(0.6),
 
+  // Durable ticket reminders: 'inngest' (local dev server via `pnpm inngest:dev`) or 'poll'
+  // (in-process sweep every 5 s). The Inngest SDK itself reads INNGEST_DEV, INNGEST_EVENT_KEY
+  // and INNGEST_SIGNING_KEY from the environment.
+  TICKET_SCHEDULER: z.enum(['inngest', 'poll']).default('inngest'),
+
   // LLM settings: unused in Milestone 1, validated so they are ready for Milestone 2.
   OPENROUTER_API_KEY: z.string().optional(),
   OPENROUTER_BASE_URL: z.url().default('https://openrouter.ai/api/v1'),

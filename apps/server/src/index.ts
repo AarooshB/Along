@@ -10,11 +10,14 @@ import {
   consoleLogger,
   dispatchDue,
   processInbound,
+  runTicketSweep,
   systemClock,
   type PipelineDeps,
 } from '@along/core';
 import { createDatabase } from '@along/db';
+import { serve as inngestServe } from 'inngest/hono';
 import { createApp } from './app';
+import { InngestTicketScheduler, createInngest, ticketFunctions } from './inngest';
 
 const config = loadConfig();
 const logger = consoleLogger(config.LOG_LEVEL);
@@ -28,6 +31,11 @@ const fake = new FakeAdapter(
 );
 const adapters = new AdapterRegistry([fake]);
 
+// Ticket reminders: Inngest by default (run `pnpm inngest:dev` alongside), or an in-process
+// sweep with TICKET_SCHEDULER=poll when no Inngest dev server is around.
+const inngest = createInngest({ isDev: config.NODE_ENV !== 'production' });
+const useInngest = config.TICKET_SCHEDULER === 'inngest';
+
 const deps: PipelineDeps = {
   db,
   adapters,
@@ -37,7 +45,7 @@ const deps: PipelineDeps = {
   routerConfidenceThreshold: config.ROUTER_CONFIDENCE_THRESHOLD,
   ticketExtractor: new RuleBasedTicketExtractor(),
   duplicateDetector: new KeywordOverlapDetector(),
-  ticketScheduler: pollingScheduler,
+  ticketScheduler: useInngest ? new InngestTicketScheduler(inngest) : pollingScheduler,
 };
 
 let dispatching = false;
@@ -45,6 +53,7 @@ async function dispatch(): Promise<void> {
   if (dispatching) return;
   dispatching = true;
   try {
+    if (!useInngest) await runTicketSweep(deps);
     await dispatchDue(deps);
   } catch (err) {
     logger.error('dispatch failed', { error: err instanceof Error ? err.message : String(err) });
@@ -58,8 +67,21 @@ const queue = new InboundQueue(async (job) => {
   await dispatch();
 }, logger);
 
-const app = createApp({ db, adapters, logger, enqueue: (job) => queue.push(job) });
-// Deferred (quiet hours) and retried messages.
+const app = createApp({
+  db,
+  adapters,
+  logger,
+  enqueue: (job) => queue.push(job),
+  ...(useInngest
+    ? {
+        inngest: inngestServe({
+          client: inngest,
+          functions: ticketFunctions(inngest, { db, clock: systemClock, logger, adapters }),
+        }),
+      }
+    : {}),
+});
+// Deferred (quiet hours) and retried messages (and, in poll mode, ticket timers).
 const ticker = setInterval(() => void dispatch(), 5_000);
 
 const server = serve({ fetch: app.fetch, port: config.PORT }, (info) =>

@@ -18,7 +18,9 @@
     "typecheck": "pnpm -r --parallel typecheck",
     "lint": "eslint .",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "inngest:dev": "npx --yes inngest-cli@1.50.0 dev -u http://localhost:3000/api/inngest --no-discovery",
+    "sim:tickets": "pnpm sim < apps/sim/scripts/tickets-tutoring.txt"
   },
   "devDependencies": {
     "@along/channels": "workspace:*",

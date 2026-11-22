@@ -1,4 +1,5 @@
 import type { SentRecord } from '@along/channels';
+import { fireTicketTimer } from '@along/core';
 import { sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
@@ -43,6 +44,27 @@ describe('reminders', () => {
     // Dana still sees it each morning, and nothing else loops.
     expect(to(sent, 'dana').filter((s) => s.message.text.startsWith('Morning'))).toHaveLength(3);
     expect((await ticket(h, 14)).timerAt).toBeNull();
+  });
+
+  it('a wakeup a moment early still fires (schedulers sleep with second precision)', async () => {
+    await h.text('maria', 'a student fell in room 3 and is hurt');
+    const t = await ticket(h, 14);
+    h.clock.set(new Date(t.timerAt!.getTime() - 400));
+    const next = await fireTicketTimer(h.deps, {
+      tenantId: h.demo.tenantId,
+      ticketId: t.id,
+      version: t.version,
+    });
+    expect(next).toEqual([expect.objectContaining({ version: t.version + 1 })]);
+    expect((await ticket(h, 14)).reminderStep).toBe(1);
+    // A stale version (superseded wakeup) changes nothing.
+    expect(
+      await fireTicketTimer(h.deps, {
+        tenantId: h.demo.tenantId,
+        ticketId: t.id,
+        version: t.version,
+      }),
+    ).toEqual([]);
   });
 
   it('acknowledging an urgent ticket stops the escalation', async () => {

@@ -64,6 +64,8 @@ function timerOutbox(
   };
 }
 
+export const EARLY_WAKE_TOLERANCE_MS = 5_000;
+
 const RECURRING: ReadonlySet<TimerKind> = new Set(['reping', 'repeat', 'escalate', 'snooze_end']);
 
 /**
@@ -86,13 +88,16 @@ export async function fireTicketTimer(
       version: ticket.version,
       at: ticket.timerAt,
     };
-    if (ticket.timerAt.getTime() > now.getTime()) return [self];
+    // Schedulers wake with second-level precision; a timer a moment away counts as due
+    // (and is run at its own time), rather than bouncing back as "not yet".
+    if (ticket.timerAt.getTime() > now.getTime() + EARLY_WAKE_TOLERANCE_MS) return [self];
+    const at = new Date(Math.max(now.getTime(), ticket.timerAt.getTime()));
 
     const tenant = await store.getTenant();
     const ctx: TicketContext = {
       store,
       actor: { kind: 'system', reason: `ticket #${ticket.number} timer` },
-      now,
+      now: at,
       tenant,
       wakeups: [],
     };

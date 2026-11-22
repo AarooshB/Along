@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { ticketCommandSchema } from './tickets/commands';
+import { TICKET_ROLES } from './tickets/enums';
 
 // ---- Enumerations (the db package builds its Postgres enums from these arrays) ----
 
@@ -29,7 +31,15 @@ export type RequestState = (typeof REQUEST_STATES)[number];
 export const APPROVAL_DECISIONS = ['approved', 'rejected'] as const;
 export type ApprovalDecision = (typeof APPROVAL_DECISIONS)[number];
 
-export const PROMPT_KINDS = ['coverage_offer', 'manager_approval', 'disambiguation'] as const;
+export const PROMPT_KINDS = [
+  'coverage_offer',
+  'manager_approval',
+  'disambiguation',
+  // Milestone T: one open prompt per ticket per participant; free-text note; owner yes/no.
+  'ticket_followup',
+  'ticket_note',
+  'ticket_reassign_approval',
+] as const;
 export type PromptKind = (typeof PROMPT_KINDS)[number];
 
 export const PROMPT_STATUSES = ['open', 'resolved', 'expired', 'cancelled'] as const;
@@ -37,6 +47,10 @@ export type PromptStatus = (typeof PROMPT_STATUSES)[number];
 
 export const AUTONOMY_LEVELS = ['suggest', 'act_and_notify', 'auto'] as const;
 export type AutonomyLevel = (typeof AUTONOMY_LEVELS)[number];
+
+/** Action types an autonomy rule can cover: the request types plus ticket reassignment. */
+export const AUTONOMY_ACTIONS = [...REQUEST_TYPES, 'ticket_reassign'] as const;
+export type AutonomyAction = (typeof AUTONOMY_ACTIONS)[number];
 
 export const OUTBOUND_STATUSES = [
   'queued', // ready to send once send_after passes
@@ -62,6 +76,11 @@ export const OUTBOUND_PURPOSES = [
   'owner_alert',
   'prompt',
   'request_update',
+  'ticket_notice',
+  'ticket_reminder',
+  'ticket_escalation',
+  'ticket_digest',
+  'ticket_update',
 ] as const;
 export type OutboundPurpose = (typeof OUTBOUND_PURPOSES)[number];
 
@@ -71,6 +90,8 @@ export const answerSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('yes') }),
   z.object({ kind: z.literal('no') }),
   z.object({ kind: z.literal('number'), value: z.number().int().positive() }),
+  z.object({ kind: z.literal('ticket'), command: ticketCommandSchema }),
+  z.object({ kind: z.literal('text'), text: z.string().min(1) }),
 ]);
 export type Answer = z.infer<typeof answerSchema>;
 
@@ -88,6 +109,19 @@ export const promptPayloadSchema = z.discriminatedUnion('kind', [
     kind: z.literal('disambiguation'),
     candidatePromptIds: z.array(z.uuid()).min(2),
     answer: answerSchema,
+  }),
+  z.object({
+    kind: z.literal('ticket_followup'),
+    ticketId: z.uuid(),
+    ticketNumber: z.number().int().positive(),
+    role: z.enum(TICKET_ROLES),
+  }),
+  z.object({ kind: z.literal('ticket_note'), ticketId: z.uuid() }),
+  z.object({
+    kind: z.literal('ticket_reassign_approval'),
+    ticketId: z.uuid(),
+    toUserId: z.uuid(),
+    requestedById: z.uuid(),
   }),
 ]);
 export type PromptPayload = z.infer<typeof promptPayloadSchema>;
@@ -130,6 +164,15 @@ export interface Tenant {
   quietHoursEnd: string;
   trustRampStart: Date | null;
   createdAt: Date;
+  /** Local "HH:MM" opening time (morning digests, business-hour reminders). */
+  opensAt: string;
+  closesAt: string;
+  /** ISO weekdays, 1 = Monday … 7 = Sunday. */
+  businessDays: number[];
+  /** Named places reports can mention ("Room 3"). */
+  locations: string[];
+  /** Max non-urgent ticket pings per person per day; overflow goes to the next digest. */
+  ticketPingCap: number;
 }
 
 export interface User {
@@ -171,6 +214,7 @@ export interface PendingPrompt {
   userId: string;
   kind: PromptKind;
   requestId: string | null;
+  ticketId: string | null;
   /** Full text that was sent. */
   question: string;
   /** Short label used when listing prompts for disambiguation. */

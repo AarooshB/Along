@@ -15,7 +15,7 @@ export function auditActor(actor: Actor): AuditActor {
     : { type: 'system', reason: actor.reason };
 }
 
-function assertSameTenant(actor: Actor, tenantId: string): void {
+export function assertSameTenant(actor: Actor, tenantId: string): void {
   if (actor.kind === 'user' && actor.user.tenantId !== tenantId) {
     throw new PermissionError('Actor belongs to a different tenant');
   }

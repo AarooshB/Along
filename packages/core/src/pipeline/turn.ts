@@ -12,11 +12,17 @@ import type {
 import { enqueueOutbound, outboundKey } from '../outbound';
 import type { Actor } from '../permissions';
 import type { NewPrompt, TenantStore } from '../ports';
+import type { TicketContext } from '../tickets/actions';
+import { TICKET_PROMPT_TTL_MS, type TicketOutbox } from '../tickets/flows';
+import type { TicketWakeup } from '../tickets/scheduler';
 
 export const PROMPT_TTL_MS = {
   coverage_offer: 24 * 3600_000,
   manager_approval: 48 * 3600_000,
   disambiguation: 30 * 60_000,
+  ticket_followup: TICKET_PROMPT_TTL_MS,
+  ticket_note: 2 * 3600_000,
+  ticket_reassign_approval: 48 * 3600_000,
 } as const;
 
 /**
@@ -27,6 +33,9 @@ export const PROMPT_TTL_MS = {
 export class Turn {
   private slots = new Map<string, number>();
   private ownersCache: User[] | null = null;
+  private approversCache: User[] | null = null;
+  /** Ticket wakeups planned during this turn; scheduled after the transaction commits. */
+  readonly wakeups: TicketWakeup[] = [];
 
   constructor(
     readonly store: TenantStore,
@@ -46,6 +55,22 @@ export class Turn {
   asSystem(reason: string): ActionContext {
     const actor: Actor = { kind: 'system', reason: `${reason} (msg ${this.message.id})` };
     return { store: this.store, actor, now: this.now };
+  }
+
+  /** Ticket action context with the sender as actor. */
+  get ticketCtx(): TicketContext {
+    return { ...this.asSender, tenant: this.tenant, wakeups: this.wakeups };
+  }
+
+  ticketSystemCtx(reason: string): TicketContext {
+    return { ...this.asSystem(reason), tenant: this.tenant, wakeups: this.wakeups };
+  }
+
+  /** Ticket messages sent from this turn use the turn's inbound-derived idempotency keys. */
+  get outbox(): TicketOutbox {
+    return {
+      send: (to, body, o) => this.send(to, body, { purpose: o.purpose, urgency: o.urgency }),
+    };
   }
 
   private key(purpose: string, recipientId: string): string {
@@ -83,13 +108,26 @@ export class Turn {
     return this.ownersCache;
   }
 
-  async ownerName(): Promise<string> {
-    const [first] = await this.owners();
+  /**
+   * Who handles day-to-day approvals, alerts and escalations: the managers if the business has
+   * any, otherwise the owners. (With no manager this is exactly M1's owner-only behaviour.)
+   */
+  async approvers(): Promise<User[]> {
+    if (!this.approversCache) {
+      const managers = await this.store.listUsers(['manager']);
+      this.approversCache = managers.length ? managers : await this.owners();
+    }
+    return this.approversCache;
+  }
+
+  /** Name used in texts like "I've let Dana know". */
+  async approverName(): Promise<string> {
+    const [first] = await this.approvers();
     return first?.name ?? 'the owner';
   }
 
-  async notifyOwners(body: string, urgency: Urgency = 'normal'): Promise<void> {
-    for (const owner of await this.owners()) {
+  async notifyApprovers(body: string, urgency: Urgency = 'normal'): Promise<void> {
+    for (const owner of await this.approvers()) {
       if (owner.id === this.sender.id) continue;
       await this.send(owner, body, { purpose: 'owner_alert', urgency });
     }

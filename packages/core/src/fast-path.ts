@@ -100,8 +100,11 @@ export function parseConsentKeyword(text: string): ConsentKeyword | null {
   return null;
 }
 
-/** Whether a prompt can take this answer. */
+/** Whether a prompt can take this answer. Ticket prompts and yes/no prompts never overlap. */
 export function promptAccepts(prompt: PendingPrompt, answer: Answer): boolean {
+  if (prompt.kind === 'ticket_followup') return answer.kind === 'ticket';
+  if (prompt.kind === 'ticket_note') return answer.kind === 'text';
+  if (answer.kind === 'ticket' || answer.kind === 'text') return false;
   if (prompt.options.length > 0) {
     return answer.kind === 'number' && answer.value <= prompt.options.length;
   }

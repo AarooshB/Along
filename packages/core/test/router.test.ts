@@ -40,9 +40,28 @@ describe('RuleBasedRouter', () => {
     });
   });
   it('returns unknown with zero confidence otherwise', async () => {
-    expect(await route('we are almost out of cups')).toMatchObject({
+    // Milestone T: "we are almost out of cups" (the old example here) is now a ticket.
+    expect(await route('my cousin wants to apply to work here')).toMatchObject({
       intent: 'unknown',
       confidence: 0,
     });
+  });
+  it('classifies tasks and problems as tickets', async () => {
+    for (const text of [
+      'we are almost out of cups',
+      "we're out of printed algebra 2 worksheets for the 4pm group",
+      'the projector in room 2 is broken',
+      'printer not working again',
+      "can someone call Ava's mom about pickup",
+      'remind me to order SAT prep books friday',
+      'we need more dry erase markers in room 1',
+    ]) {
+      expect((await route(text)).intent, text).toBe('ticket');
+    }
+  });
+  it('keeps shift talk out of tickets', async () => {
+    expect((await route('can someone cover my shift friday')).intent).toBe('call_out');
+    expect((await route('I need Friday off')).intent).toBe('time_off');
+    expect((await route('can someone take my shift tomorrow')).intent).not.toBe('ticket');
   });
 });

@@ -7,16 +7,17 @@ import { answerPrompt } from './prompt-handlers';
 import { PROMPT_TTL_MS, type Turn } from './turn';
 
 /**
- * Resolves a bare reply (yes/no/number) against the sender's open prompts.
- * Returns an outcome label, or null to fall through to the router.
+ * Resolves a bare reply (yes/no/number, or a ticket command like "done") against the sender's
+ * open prompts. Returns an outcome label, or null to fall through to the router.
  *
  *  - 0 open prompts: nothing to answer.
  *  - 1 matching prompt: resolve it.
  *  - 2+ matching: the provider's reply-to id picks one if present, otherwise ask which one
  *    with a numbered list (a `disambiguation` prompt). Correctness never depends on reply ids.
  */
-export async function runFastPath(turn: Turn, answer: Answer): Promise<string | null> {
+export async function runFastPath(turn: Turn, input: Answer): Promise<string | null> {
   const { store, sender, now } = turn;
+  let answer = input;
 
   // Lazily expire prompts whose time has passed, so they're closed (and audited) before
   // anything looks at them. listOpenPrompts already excludes them by expires_at.
@@ -26,14 +27,32 @@ export async function runFastPath(turn: Turn, answer: Answer): Promise<string | 
 
   const open = await store.listOpenPrompts(sender.id, now);
   const disambiguation = open.filter((p) => p.kind === 'disambiguation').at(-1);
-  const targets = open.filter((p) => p.kind !== 'disambiguation');
+  const all = open.filter((p) => p.kind !== 'disambiguation' && p.kind !== 'ticket_note');
 
   if (disambiguation && disambiguation.payload.kind === 'disambiguation') {
     if (answer.kind === 'number') {
-      return resolveDisambiguation(turn, disambiguation, answer.value, targets);
+      return resolveDisambiguation(turn, disambiguation, answer.value, all);
     }
-    // A new yes/no while we were waiting for a number: start over with the new answer.
+    // A new answer while we were waiting for a number: start over with the new answer.
     await closePrompt(turn.asSender, disambiguation.id, 'cancelled', 'superseded');
+  }
+
+  // Ticket prompts and yes/no prompts never compete for the same answer, so open tickets
+  // can't make a "yes" to an approval ambiguous. With only tickets open, "ok"/"yes" = "on it".
+  const ticketTargets = all.filter((p) => p.kind === 'ticket_followup');
+  const otherTargets = all.filter((p) => p.kind !== 'ticket_followup');
+  let targets: PendingPrompt[];
+  if (answer.kind === 'ticket') {
+    targets = ticketTargets;
+  } else if (answer.kind === 'yes' && otherTargets.length === 0 && ticketTargets.length > 0) {
+    answer = { kind: 'ticket', command: { verb: 'ack' } };
+    targets = ticketTargets;
+  } else {
+    targets = otherTargets;
+    if (targets.length === 0 && ticketTargets.length > 0) {
+      await turn.reply(copy.ticketReplyHint());
+      return 'fast_path_ticket_hint';
+    }
   }
 
   if (targets.length === 0) {
@@ -56,13 +75,21 @@ export async function runFastPath(turn: Turn, answer: Answer): Promise<string | 
     return 'fast_path_unmatched_answer';
   }
 
+  // Ticket prompts are listed (and picked) by ticket number; anything else by position.
+  const keyOf = (p: PendingPrompt, i: number): string =>
+    answer.kind === 'ticket' && p.payload.kind === 'ticket_followup'
+      ? String(p.payload.ticketNumber)
+      : String(i + 1);
   const prompt = await createPrompt(turn.asSystem('disambiguate reply'), {
     userId: sender.id,
     kind: 'disambiguation',
     requestId: null,
-    question: copy.disambiguate(candidates.map((p) => p.summary)),
+    question:
+      answer.kind === 'ticket'
+        ? copy.ticketDisambiguate(candidates.map((p) => p.summary))
+        : copy.disambiguate(candidates.map((p) => p.summary)),
     summary: 'Which one?',
-    options: candidates.map((p, i) => ({ key: String(i + 1), label: p.summary })),
+    options: candidates.map((p, i) => ({ key: keyOf(p, i), label: p.summary })),
     payload: { kind: 'disambiguation', candidatePromptIds: candidates.map((p) => p.id), answer },
     expiresAt: new Date(now.getTime() + PROMPT_TTL_MS.disambiguation),
   });
@@ -91,9 +118,15 @@ async function resolveDisambiguation(
 ): Promise<string> {
   if (prompt.payload.kind !== 'disambiguation') throw new Error('not a disambiguation prompt');
   const ids = prompt.payload.candidatePromptIds;
-  const chosenId = ids[choice - 1];
+  // Options are keyed "1".."n" (M1) or by ticket number; the key's position picks the id.
+  const index = prompt.options.findIndex((o) => o.key === String(choice));
+  const chosenId = index >= 0 ? ids[index] : undefined;
   if (!chosenId) {
-    await turn.reply(copy.replyNumber(ids.length));
+    await turn.reply(
+      prompt.payload.answer.kind === 'ticket'
+        ? copy.ticketDisambiguate(prompt.options.map((o) => o.label))
+        : copy.replyNumber(ids.length),
+    );
     return 'fast_path_reask';
   }
   try {

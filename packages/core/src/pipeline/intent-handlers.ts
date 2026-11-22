@@ -4,6 +4,7 @@ import type { RequestType, Shift } from '../domain';
 import { isManager } from '../permissions';
 import type { RouterResult } from '../router';
 import { formatLocalDate, formatShift, localDayRange } from '../time';
+import { handleTicketCapture, type TicketDeps } from './ticket-handlers';
 import type { Turn } from './turn';
 
 const HOUR = 3600_000;
@@ -18,7 +19,13 @@ export async function handleIntent(
   turn: Turn,
   routed: RouterResult,
   threshold: number,
+  tickets: TicketDeps,
 ): Promise<string> {
+  // Anyone can log a ticket, owners and managers included ("remind me to order books").
+  if (routed.intent === 'ticket' && routed.confidence >= threshold) {
+    return handleTicketCapture(turn, tickets);
+  }
+
   // Managers' free-text instructions need the Milestone 2 agent. Don't escalate a manager
   // to themselves.
   if (isManager(turn.sender)) {
@@ -35,6 +42,8 @@ export async function handleIntent(
       return handleShiftRequest(turn, routed, 'coverage');
     case 'time_off':
       return handleShiftRequest(turn, routed, 'time_off');
+    case 'ticket':
+      return handleTicketCapture(turn, tickets);
     case 'availability':
     case 'question':
     case 'unknown':
@@ -60,7 +69,7 @@ async function handleLate(turn: Turn, routed: RouterResult): Promise<string> {
       ? { minutesLate: routed.entities.minutesLate }
       : {}),
   });
-  await turn.notifyOwners(
+  await turn.notifyApprovers(
     copy.lateAlert(
       turn.sender.name,
       routed.entities.minutesLate,
@@ -68,7 +77,7 @@ async function handleLate(turn: Turn, routed: RouterResult): Promise<string> {
     ),
     'urgent',
   );
-  await turn.reply(copy.lateAck(await turn.ownerName()));
+  await turn.reply(copy.lateAck(await turn.approverName()));
   return 'late_recorded';
 }
 
@@ -105,7 +114,7 @@ async function handleShiftRequest(
       ? ` (scheduled: ${shifts.map((s) => formatShift(s, tz)).join('; ')})`
       : '';
 
-  for (const owner of await turn.owners()) {
+  for (const owner of await turn.approvers()) {
     await turn.ask(
       owner,
       {
@@ -124,7 +133,7 @@ async function handleShiftRequest(
       { urgency: type === 'coverage' ? 'urgent' : 'normal' },
     );
   }
-  const ownerName = await turn.ownerName();
+  const ownerName = await turn.approverName();
   await turn.reply(
     copy.requestAck(
       ownerName,
@@ -142,7 +151,7 @@ async function escalateTurn(turn: Turn, routed: RouterResult, reason: string): P
     intent: routed.intent,
     sourceMessageId: turn.message.id,
   });
-  await turn.notifyOwners(copy.escalationToOwner(turn.sender.name, turn.message.text));
-  await turn.reply(copy.escalationAck(await turn.ownerName()));
+  await turn.notifyApprovers(copy.escalationToOwner(turn.sender.name, turn.message.text));
+  await turn.reply(copy.escalationAck(await turn.approverName()));
   return 'escalated';
 }

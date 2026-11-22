@@ -78,3 +78,95 @@ export function formatTime(at: Date, timezone: string): string {
 export function formatLocalDate(date: string, timezone: string): string {
   return formatDay(localDayRange(date, timezone).from, timezone);
 }
+
+// ---- Business hours ----
+
+export interface BusinessHours {
+  timezone: string;
+  /** Local "HH:MM". */
+  opensAt: string;
+  closesAt: string;
+  /** ISO weekdays, 1 = Monday … 7 = Sunday. */
+  businessDays: number[];
+}
+
+const MINUTE = 60_000;
+
+const isoWeekday = (d: TZDate): number => d.getDay() || 7;
+
+/** The UTC instant of a tenant-local wall-clock time on a tenant-local date (YYYY-MM-DD). */
+export function localTimeOn(date: string, hhmm: string, timezone: string): Date {
+  const [y, mo, d] = date.split('-').map(Number);
+  const mins = toMinutes(hhmm);
+  const t = new TZDate(
+    y ?? 1970,
+    (mo ?? 1) - 1,
+    d ?? 1,
+    Math.floor(mins / 60),
+    mins % 60,
+    0,
+    timezone,
+  );
+  return new Date(t.getTime());
+}
+
+/** Local YYYY-MM-DD `days` after the given local date. */
+export function addLocalDays(date: string, days: number, timezone: string): string {
+  const [y, mo, d] = date.split('-').map(Number);
+  return format(
+    new TZDate(y ?? 1970, (mo ?? 1) - 1, (d ?? 1) + days, 12, 0, 0, timezone),
+    'yyyy-MM-dd',
+  );
+}
+
+export function isBusinessDay(date: string, bh: BusinessHours): boolean {
+  const noon = new TZDate(localTimeOn(date, '12:00', bh.timezone).getTime(), bh.timezone);
+  return bh.businessDays.includes(isoWeekday(noon));
+}
+
+/** Length of one business day in minutes. */
+export function businessDayMinutes(bh: BusinessHours): number {
+  return Math.max(0, toMinutes(bh.closesAt) - toMinutes(bh.opensAt));
+}
+
+/** The first opening instant strictly after `after`. Null if the tenant has no business days. */
+export function nextOpening(after: Date, bh: BusinessHours): Date | null {
+  let date = localDate(after, bh.timezone);
+  for (let i = 0; i < 15; i++) {
+    if (isBusinessDay(date, bh)) {
+      const open = localTimeOn(date, bh.opensAt, bh.timezone);
+      if (open.getTime() > after.getTime()) return open;
+    }
+    date = addLocalDays(date, 1, bh.timezone);
+  }
+  return null;
+}
+
+/**
+ * Adds business minutes: time only counts while the business is open. A start outside
+ * opening hours begins counting at the next opening. Falls back to wall-clock minutes if the
+ * tenant has no business hours configured.
+ */
+export function addBusinessMinutes(start: Date, minutes: number, bh: BusinessHours): Date {
+  if (bh.businessDays.length === 0 || businessDayMinutes(bh) === 0) {
+    return new Date(start.getTime() + minutes * MINUTE);
+  }
+  let remaining = minutes * MINUTE;
+  let cursor = start.getTime();
+  let date = localDate(start, bh.timezone);
+  for (let i = 0; i < 400; i++) {
+    if (isBusinessDay(date, bh)) {
+      const open = localTimeOn(date, bh.opensAt, bh.timezone).getTime();
+      const close = localTimeOn(date, bh.closesAt, bh.timezone).getTime();
+      if (cursor < open) cursor = open;
+      if (cursor < close) {
+        const available = close - cursor;
+        if (remaining <= available) return new Date(cursor + remaining);
+        remaining -= available;
+      }
+    }
+    date = addLocalDays(date, 1, bh.timezone);
+    cursor = Math.max(cursor, localTimeOn(date, '00:00', bh.timezone).getTime());
+  }
+  return new Date(cursor + remaining);
+}

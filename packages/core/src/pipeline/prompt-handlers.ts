@@ -3,6 +3,7 @@ import { copy } from '../copy';
 import type { Answer, PendingPrompt, ShiftRequest, User } from '../domain';
 import { ConflictError } from '../errors';
 import { formatLocalDate, formatShift } from '../time';
+import { answerTicketFollowup, onReassignApproval, onTicketNote } from './ticket-handlers';
 import type { Turn } from './turn';
 
 /** Short description of a request for texts: "your Fri Nov 27, 3 PM–7 PM shift". */
@@ -41,6 +42,9 @@ export async function answerPrompt(
   prompt: PendingPrompt,
   answer: Answer,
 ): Promise<string> {
+  // A ticket follow-up stays open while the ticket is on the person's plate; closing the
+  // ticket closes it. Every other prompt is answered exactly once.
+  if (prompt.payload.kind === 'ticket_followup') return answerTicketFollowup(turn, prompt, answer);
   try {
     await resolvePrompt(turn.asSender, prompt.id, answer);
   } catch (err) {
@@ -59,6 +63,10 @@ export async function answerPrompt(
     case 'disambiguation':
       // Handled by the fast path before calling answerPrompt on the chosen target.
       return 'disambiguation_resolved';
+    case 'ticket_note':
+      return onTicketNote(turn, prompt.payload.ticketId, answer);
+    case 'ticket_reassign_approval':
+      return onReassignApproval(turn, prompt.payload, answer);
   }
 }
 
@@ -84,7 +92,7 @@ async function onCoverageOffer(turn: Turn, requestId: string, answer: Answer): P
   );
   const requester = await turn.store.getUser(updated.requesterId);
   const shift = await describeRequest(turn, updated);
-  for (const owner of await turn.owners()) {
+  for (const owner of await turn.approvers()) {
     await turn.ask(
       owner,
       {
@@ -106,7 +114,7 @@ async function onCoverageOffer(turn: Turn, requestId: string, answer: Answer): P
       { urgency: 'urgent' },
     );
   }
-  await turn.reply(copy.coverageAcceptedThanks(turn.sender.name, await turn.ownerName()));
+  await turn.reply(copy.coverageAcceptedThanks(turn.sender.name, await turn.approverName()));
   return 'coverage_accepted';
 }
 

@@ -21,6 +21,7 @@ import type {
   User,
   UserRole,
 } from './domain';
+import type { TicketStore } from './tickets/ports';
 
 export interface Clock {
   now(): Date;
@@ -59,6 +60,7 @@ export interface NewPrompt {
   userId: string;
   kind: PromptKind;
   requestId: string | null;
+  ticketId?: string | null;
   question: string;
   summary: string;
   options: PromptOption[];
@@ -94,6 +96,8 @@ export interface NewOutbound {
  */
 export interface TenantStore {
   readonly tenantId: string;
+  /** Ticket data in the same tenant transaction (Milestone T). */
+  readonly tickets: TicketStore;
 
   getTenant(): Promise<Tenant>;
   getPrimaryChannelLine(): Promise<ChannelLine>;
@@ -177,6 +181,8 @@ export interface TenantStore {
   markOutboundFinal(id: string, status: 'failed' | 'blocked', error: string): Promise<void>;
   countRecentOutbound(toAddress: string, purpose: OutboundPurpose, since: Date): Promise<number>;
   listOutbound(): Promise<OutboundRecord[]>;
+  /** Earliest send_after among deferred messages, for the simulator's clock stepping. */
+  nextScheduledOutboundAt(): Promise<Date | null>;
 }
 
 export interface Database {
@@ -192,6 +198,8 @@ export interface Database {
   ): Promise<{ tenantId: string; channelLineId: string } | null>;
   /** Tenants that have outbound messages due at `now`. */
   tenantsWithDueOutbound(now: Date): Promise<string[]>;
+  /** Tenants with at least one ticket not in a terminal status (reminder sweep, digests). */
+  tenantsWithOpenTickets(): Promise<string[]>;
 }
 
 export interface Logger {

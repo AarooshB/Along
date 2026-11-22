@@ -38,18 +38,18 @@ New migration `0002_tickets.sql` (drizzle-generated from `schema.ts`) plus a han
 ### New tables (all with `tenant_id`, `unique(tenant_id, id)`, composite FKs, forced RLS)
 
 - `tickets`: `tenant_id, number (unique per tenant), title, details, location, category,
-  priority, status, created_by, assignee_id, source_message_id, due_at, snoozed_until,
-  reminder_count, last_reminded_at, resolved_by, resolution_note, merged_into_ticket_id,
-  created_at, updated_at`, plus scheduling state: `version` (compare-and-set, bumped on every
+priority, status, created_by, assignee_id, source_message_id, due_at, snoozed_until,
+reminder_count, last_reminded_at, resolved_by, resolution_note, merged_into_ticket_id,
+created_at, updated_at`, plus scheduling state: `version` (compare-and-set, bumped on every
   write), `timer_at` (next durable wakeup, null when nothing is scheduled),
   `reminder_anchor_at`, `reminder_step`, `escalated_at`, `due_reminded_at`,
   `held_for_digest_at`, `last_digest_mention_at`, `snooze_resume_status`.
 - `ticket_events`: `id bigserial, tenant_id, ticket_id, type, actor_type, actor_id, data jsonb,
-  created_at`. Append-only for `along_app` (UPDATE/DELETE revoked, like `audit_log`).
+created_at`. Append-only for `along_app` (UPDATE/DELETE revoked, like `audit_log`).
 - `ticket_reminder_policies`: `tenant_id, priority (unique per tenant), notify_on_create,
-  reping_minutes int[], repeat_business_minutes, escalate_after_minutes,
-  escalate_after_business_minutes, due_date_reminder, digest_weekly_after_days,
-  counts_toward_cap, break_quiet_hours`.
+reping_minutes int[], repeat_business_minutes, escalate_after_minutes,
+escalate_after_business_minutes, due_date_reminder, digest_weekly_after_days,
+counts_toward_cap, break_quiet_hours`.
 - `ticket_routing_rules`: `tenant_id, category (unique per tenant), assignee_id`.
 
 ### RLS (`0003_tickets_rls.sql`)
@@ -94,9 +94,9 @@ const pollingScheduler: TicketScheduler   // no-op; the sweep finds due timers (
 ## 3. Domain logic (pure, unit-tested)
 
 - `tickets/state-machine.ts`: `open → acknowledged | in_progress | snoozed | blocked | done |
-  cancelled | merged`; `acknowledged`/`in_progress`/`blocked` → each other, `open` (reassign
+cancelled | merged`; `acknowledged`/`in_progress`/`blocked` → each other, `open` (reassign
   resets to open), `snoozed`, and the terminal states; `snoozed → open | acknowledged |
-  in_progress` (wake) or terminal. `done`, `cancelled`, `merged` are terminal.
+in_progress` (wake) or terminal. `done`, `cancelled`, `merged` are terminal.
 - `tickets/permissions.ts`: system, owner and managers can do anything. An employee who is the
   assignee may ack/start/block/snooze/done/note; an employee who is the requester may
   done/cancel/note. Nobody else. Reassign, priority change and merge are owner/manager only.
@@ -113,12 +113,12 @@ const pollingScheduler: TicketScheduler   // no-op; the sweep finds due timers (
 - `time.ts` (M1) gains `addBusinessMinutes`, `nextOpening`, `localTimeOn`.
 - `DEFAULT_REMINDER_POLICIES` (seed and fallback):
 
-| priority | on create | re-pings | repeat | escalate | due date | digest | cap | quiet hours |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| urgent | notify | 15, 45 min | – | 60 min (after the last re-ping) | – | yes | exempt | respected unless `break_quiet_hours` |
-| high | notify | – | 2 business h | 1 business day | – | yes | counts | respected |
-| normal | notify | – | – | – | one reminder at opening on the due date | daily | counts | respected |
-| low | – | – | – | – | – | daily for 7 days, then weekly | – | respected |
+| priority | on create | re-pings   | repeat       | escalate                        | due date                                | digest                        | cap    | quiet hours                          |
+| -------- | --------- | ---------- | ------------ | ------------------------------- | --------------------------------------- | ----------------------------- | ------ | ------------------------------------ |
+| urgent   | notify    | 15, 45 min | –            | 60 min (after the last re-ping) | –                                       | yes                           | exempt | respected unless `break_quiet_hours` |
+| high     | notify    | –          | 2 business h | 1 business day                  | –                                       | yes                           | counts | respected                            |
+| normal   | notify    | –          | –            | –                               | one reminder at opening on the due date | daily                         | counts | respected                            |
+| low      | –         | –          | –            | –                               | –                                       | daily for 7 days, then weekly | –      | respected                            |
 
 Acknowledging ("on it") cancels escalation but not the reminder cadence. Quiet hours: a timer
 that comes due inside quiet hours for a ticket whose policy can't break them shifts its schedule
@@ -261,15 +261,15 @@ ticker stay as in M1.
 
 ## Self-check (Step 0)
 
-| Check | Result | How |
-| --- | --- | --- |
-| Reuses M1 pending prompts for manager replies (no new prompt table or matcher) | **Yes** | New `prompt_kind` values in `pending_prompts`. Ticket commands are a new `Answer` kind resolved by the same `runFastPath` (reply-to → single → `disambiguation`). The `#N` reference is a direct lookup by ticket number, not a prompt matcher. |
-| Reuses M1 audit logging (ticket_events is extra) | **Yes** | Every ticket action calls `store.writeAudit` (`ticket.*` actions) and also writes a `ticket_events` row in the same transaction. |
-| Every message goes through the M1 outbound path with idempotency keys | **Yes** | In-turn: `Turn.send` (inbound-id keys). Timers and digests: `enqueueOutbound` with `ticket:<id>:<kind>:<version>:<recipient>` / `ticket-digest:<user>:<date>`. Sent only by `dispatchDue`. |
-| M1 quiet hours and consent/STOP apply to every ticket message | **Yes** | All of them go through `evaluateOutbound` (consent first, quiet hours for normal urgency). Urgent tickets only use `urgency: 'urgent'` when the tenant policy allows breaking quiet hours. `dispatchDue` re-checks consent. STOP parsing stays first in the pipeline and bare "cancel" stays STOP. |
-| Every new table has tenant_id and RLS matching M1 | **Yes** | The four new tables have `tenant_id`, composite FKs, and ENABLE + FORCE + the `tenant_isolation` policy in `0003_tickets_rls.sql`. They are added to `TENANT_TABLES`, so the M1 catalog test enforces it. |
-| Ticket capture goes through the M1 router interface (new intent) | **Yes** | `INTENTS` += `ticket`, `RuleBasedRouter` patterns, `routerResultSchema` validation, `handleIntent` dispatch. No separate entry point. |
-| No LLM calls, only interfaces with rule-based stubs | **Yes** | `IntentRouter`, `TicketExtractor`, `DuplicateDetector` each have a rule-based implementation only. |
+| Check                                                                          | Result  | How                                                                                                                                                                                                                                                                                                |
+| ------------------------------------------------------------------------------ | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reuses M1 pending prompts for manager replies (no new prompt table or matcher) | **Yes** | New `prompt_kind` values in `pending_prompts`. Ticket commands are a new `Answer` kind resolved by the same `runFastPath` (reply-to → single → `disambiguation`). The `#N` reference is a direct lookup by ticket number, not a prompt matcher.                                                    |
+| Reuses M1 audit logging (ticket_events is extra)                               | **Yes** | Every ticket action calls `store.writeAudit` (`ticket.*` actions) and also writes a `ticket_events` row in the same transaction.                                                                                                                                                                   |
+| Every message goes through the M1 outbound path with idempotency keys          | **Yes** | In-turn: `Turn.send` (inbound-id keys). Timers and digests: `enqueueOutbound` with `ticket:<id>:<kind>:<version>:<recipient>` / `ticket-digest:<user>:<date>`. Sent only by `dispatchDue`.                                                                                                         |
+| M1 quiet hours and consent/STOP apply to every ticket message                  | **Yes** | All of them go through `evaluateOutbound` (consent first, quiet hours for normal urgency). Urgent tickets only use `urgency: 'urgent'` when the tenant policy allows breaking quiet hours. `dispatchDue` re-checks consent. STOP parsing stays first in the pipeline and bare "cancel" stays STOP. |
+| Every new table has tenant_id and RLS matching M1                              | **Yes** | The four new tables have `tenant_id`, composite FKs, and ENABLE + FORCE + the `tenant_isolation` policy in `0003_tickets_rls.sql`. They are added to `TENANT_TABLES`, so the M1 catalog test enforces it.                                                                                          |
+| Ticket capture goes through the M1 router interface (new intent)               | **Yes** | `INTENTS` += `ticket`, `RuleBasedRouter` patterns, `routerResultSchema` validation, `handleIntent` dispatch. No separate entry point.                                                                                                                                                              |
+| No LLM calls, only interfaces with rule-based stubs                            | **Yes** | `IntentRouter`, `TicketExtractor`, `DuplicateDetector` each have a rule-based implementation only.                                                                                                                                                                                                 |
 
 **Result: all seven checks pass, so I continued without waiting.** Two notes for review: (1) two
 M1 assertions change because the spec reclassifies "almost out of …" from unknown to ticket;

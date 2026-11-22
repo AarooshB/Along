@@ -8,6 +8,7 @@ export const INTENTS = [
   'time_off',
   'late',
   'availability',
+  'ticket',
   'question',
   'unknown',
 ] as const;
@@ -49,7 +50,7 @@ const PATTERNS: { intent: Exclude<Intent, 'unknown' | 'question'>; re: RegExp }[
   },
   {
     intent: 'time_off',
-    re: /\b(day off|days off|time off|take .{0,30}\boff\b|have .{0,30}\boff\b|request .{0,20}\boff\b|vacation|pto|out of town)\b/,
+    re: /\b(day off|days off|time off|take .{0,30}\boff\b|have .{0,30}\boff\b|(need|want) .{0,30}\boff\b|request .{0,20}\boff\b|vacation|pto|out of town)\b/,
   },
   {
     intent: 'call_out',
@@ -59,7 +60,16 @@ const PATTERNS: { intent: Exclude<Intent, 'unknown' | 'question'>; re: RegExp }[
     intent: 'availability',
     re: /\b(availability|available|free on|free every|can work|can do)\b/,
   },
+  {
+    // Milestone T: a task or problem. After the shift patterns, so "can someone cover Friday"
+    // stays a call-out and "I need Friday off" stays time off.
+    intent: 'ticket',
+    re: /\b(out of|low on|almost out|running (low|out)|short on|broken|broke|not working|(isn'?t|aren'?t|stopped) working|(doesn'?t|don'?t) work|leak(ing|s)?|need(s)?|can (someone|somebody|anyone)|could (someone|somebody|anyone)|remind me to|please (fix|order|print|call|check|clean|get|buy|restock)|unsupervised|injur(ed|y)|emergency)\b/,
+  },
 ];
+
+/** Shift talk is never a ticket ("can someone take my shift"); the agent handles it later. */
+const SHIFT_TALK = /\b(shifts?|cover(ing)?|swap|day off|time off)\b/;
 
 const QUESTION = /\?\s*$|^(what|when|who|where|how|why|is|are|do|does|can|could|should|am)\b/;
 
@@ -87,7 +97,9 @@ export class RuleBasedRouter implements IntentRouter {
       /\b(\d{1,3})\s*(m|min|mins|minute|minutes)\b/.exec(text) ?? /\b(\d{1,3})\s+late\b/.exec(text);
     if (late?.[1]) entities.minutesLate = Number(late[1]);
 
-    const match = PATTERNS.find((p) => p.re.test(text));
+    const match = PATTERNS.find(
+      (p) => p.re.test(text) && !(p.intent === 'ticket' && SHIFT_TALK.test(text)),
+    );
     if (match) {
       return Promise.resolve({ intent: match.intent, entities, confidence: 0.8 });
     }

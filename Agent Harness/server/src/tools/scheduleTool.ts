@@ -131,20 +131,23 @@ export function checkSchedulingReply(reply: string, results: ToolResultSummary[]
       intake: { constraints: ExtractedConstraint[]; questions: IntakeQuestion[]; model?: { error?: string } };
       schedule: unknown;
       dropped?: { id: string }[];
+      staffTexts?: { omitted?: number };
     };
+    const source = last.tool === "schedule_from_staff_texts" ? "staff texts" : "messages";
     const dropped = new Set((out.dropped ?? []).map((d) => d.id));
     const applied = out.intake.constraints.filter((c) => c.status === "apply" && !dropped.has(c.id));
     const rejected = out.intake.constraints.filter((c) => c.status === "rejected").length;
     lines.push(applied.length
       ? `Applied from the messages:\n${applied.slice(0, 12).map((c) => `- ${describeConstraint(c)}`).join("\n")}`
       : "No constraints from the messages could be applied automatically.");
-    if (applied.length > 12) lines.push(`Applied ${applied.length - 12} more constraints. Review the full list in the schedule intake result.`);
+    if (applied.length > 12) lines.push(`Applied ${applied.length - 12} more constraints. See Schedule Planner for the full list.`);
     if (out.intake.questions.length) {
       lines.push(`Needs your confirmation:\n${out.intake.questions.slice(0, 8).map((q) => `- ${q.text}`).join("\n")}`);
       if (out.intake.questions.length > 8) lines.push(`${out.intake.questions.length - 8} more questions need your review.`);
     }
     if (rejected) lines.push(`${rejected} statement(s) were not used.`);
-    if (out.intake.model?.error) lines.push("The model could not review the whole thread. Check the draft against the staff messages.");
+    if (out.intake.model?.error) lines.push(`The model could not review all the ${source}. Check the draft against them.`);
+    if (out.staffTexts?.omitted) lines.push(`${out.staffTexts.omitted} older staff text(s) were left out to stay within the size limit; the newest ones were used.`);
     r = scheduleResultSchema.parse(out.schedule);
   } else {
     r = last.tool === "get_schedule" ? scheduleDraftSchema.parse(last.output).result : scheduleResultSchema.parse(last.output);

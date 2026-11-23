@@ -241,6 +241,26 @@ describe("I schedule from staff texts", () => {
     if (!empty.ok) expect(empty.message).toMatch(/No staff availability texts/);
   });
 
+  it("keeps the newest staff texts within the intake size limit instead of failing (merge regression)", async () => {
+    const rt = runtime();
+    const filler = "x".repeat(380);
+    // 200 stored texts ≈ 78k characters, over the 64k intake limit; the last one is a real absence.
+    for (let i = 0; i < 199; i++) {
+      rt.staffTexts.record(COMPANIES.cafe, {
+        channel: "imessage", conversationId: "c", messageId: `bulk-${i}`, employeeId: "cafe-4", speaker: "Sam Okafor",
+        text: `${i} ${filler}`, sentAt: new Date(FIXED_NOW.getTime() - (300 - i) * 60_000).toISOString(), chatType: "group",
+      });
+    }
+    await rt.imessage.handle(text(PHONES.priya, "I can't work Saturday"));
+    const res = await rt.registry.execute("schedule_from_staff_texts", {}, await toolCtx(rt, USERS.cafeManager));
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    const out = res.output as ScheduleFromStaffTextsOutput;
+    expect(out.staffTexts.omitted).toBeGreaterThan(0);
+    expect(out.staffTexts.count + out.staffTexts.omitted).toBe(200);
+    expect(out.intake.request.unavailability).toEqual([expect.objectContaining({ employee: "Priya Patel", date: SATURDAY })]);
+  });
+
   it("ignores a period the manager did not name", async () => {
     const rt = runtime();
     await textIn(rt);

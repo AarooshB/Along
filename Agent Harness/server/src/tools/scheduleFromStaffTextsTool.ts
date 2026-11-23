@@ -12,6 +12,7 @@ import { defineTool } from "../harness/toolRegistry";
 import { localWallClock } from "../channels/classifyStaffText";
 import type { StaffTextStore } from "../channels/staffTexts";
 import type { IntakeService } from "../scheduling/intake/service";
+import { MAX_INTAKE_CHARS, MAX_INTAKE_MESSAGES } from "../scheduling/intake/limits";
 import { addDays, dateInTimezone, nextMonday } from "../util/dates";
 import { serviceCtx } from "./common";
 import { periodNamed, summarizeIntake, type ScheduleFromMessagesOutput } from "./scheduleFromMessagesTool";
@@ -22,7 +23,8 @@ export const SCHEDULE_FROM_STAFF_TEXTS = "schedule_from_staff_texts";
 export const STAFF_TEXT_LOOKBACK_DAYS = 28;
 
 export interface ScheduleFromStaffTextsOutput extends ScheduleFromMessagesOutput {
-  staffTexts: { count: number; since: string };
+  /** `omitted`: older texts left out because one intake analysis has a size limit. */
+  staffTexts: { count: number; since: string; omitted: number };
 }
 
 export function createScheduleFromStaffTextsTool(deps: {
@@ -52,14 +54,15 @@ export function createScheduleFromStaffTextsTool(deps: {
       const periodEnd = named ? input.periodEnd : undefined;
 
       const since = addDays(weekStart, -STAFF_TEXT_LOOKBACK_DAYS);
-      const texts = deps.staffTexts.list(service.companyId, { from: `${since}T00:00:00.000Z` });
-      if (!texts.length) {
+      const listed = deps.staffTexts.list(service.companyId, { from: `${since}T00:00:00.000Z` });
+      if (!listed.length) {
         throw new ServiceError(
           "not_found",
           "No staff availability texts have been received yet. Staff can text the assistant (e.g. \"I can't work Saturday\"), " +
             "or make the schedule without them.",
         );
       }
+      const texts = newestThatFit(listed);
       const messages = texts.map((t) => ({ speaker: t.speaker, text: t.text, sentAt: localWallClock(t.sentAt, timezone) }));
       const result = await deps.intake.analyze(service, {
         mode: "group_thread",
@@ -73,9 +76,23 @@ export function createScheduleFromStaffTextsTool(deps: {
         intake: { ...result, request: generated.request },
         schedule: generated.schedule,
         dropped: generated.dropped,
-        staffTexts: { count: texts.length, since },
+        staffTexts: { count: texts.length, since, omitted: listed.length - texts.length },
       };
     },
     formatForModel: (out) => summarizeIntake(out),
   });
+}
+
+/**
+ * One intake analysis takes at most MAX_INTAKE_MESSAGES messages and MAX_INTAKE_CHARS characters.
+ * Keep the NEWEST texts that fit (input is oldest first), so a late correction is never the one
+ * left out, and keep them in order.
+ */
+export function newestThatFit<T extends { text: string }>(texts: T[]): T[] {
+  let budget = MAX_INTAKE_CHARS;
+  let first = texts.length;
+  while (first > 0 && texts.length - first < MAX_INTAKE_MESSAGES && texts[first - 1].text.length <= budget) {
+    budget -= texts[--first].text.length;
+  }
+  return texts.slice(first);
 }

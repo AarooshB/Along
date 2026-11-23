@@ -92,7 +92,7 @@ export function summarizeIntake(out: ScheduleFromMessagesOutput): string {
     questions: out.intake.questions.slice(0, 5).map((q) => q.text.slice(0, 240)),
     rejected: rejected.length,
     rejectedReasons: rejected.slice(0, 5).map((c) => `${c.evidence.slice(0, 120)}: ${c.reason ?? "not applied"}`),
-    ...(out.intake.model.error ? { partialReview: "The model could not review the whole thread." } : {}),
+    ...(out.intake.model.error ? { partialReview: "The model could not review all the messages." } : {}),
     schedule: JSON.parse(summarizeSchedule(out.schedule)),
   });
 }

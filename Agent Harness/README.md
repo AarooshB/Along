@@ -73,7 +73,22 @@ For customer data, use `PHOTON_DATA_MODE=customer` with a provisioned profile an
 
 The API listens on loopback and defaults to `.data/agenttest1.db`, independently of the Playground's `DB_PATH`. Keep the dedicated database and the Interaction Interface receipt database for continuity. The existing `PORT`, Ollama and scheduling variables still apply. `PHOTON_TRACE_LOG` controls diagnostic logging and defaults to off since traces can contain business data. Keep memory enabled.
 
-Managers can ask about stored company facts, remember and correct explicit preferences, read and manage tickets, and generate, read or validate staffing drafts. Drafts from pasted messages use the deterministic intake rules, and only verified constraints feed the draft. The Harness has no appointment calendar or schedule publication service. See the [manager architecture](docs/architecture.md#photon-manager-experiment) and [evaluation](docs/testing-strategy.md#photon-manager-evaluation).
+### Crunch Tutor (default demo company)
+
+`npm run start:crunch` runs the manager API for Crunch Tutor ([server/data/companies/crunch-tutor.json](server/data/companies/crunch-tutor.json)) with its own database at `.data/crunch-tutor.db`. You still set `PHOTON_AGENT_API_KEY` and `PHOTON_MANAGER_PHONE` (in `.env` or the shell). The profile comes from the Crunch Tutor company sheet. The staff names, availability, timezone, address and two policies are assumed placeholders, so edit the JSON before using real data. A database stays linked to the first company and phone that used it, so keep a separate `PHOTON_DB_PATH` per company.
+
+What the manager can text:
+
+| Text | What happens |
+| --- | --- |
+| “Add a task to follow up on unpaid invoices by Friday” | Saved right away. With nobody named, it goes on the manager's own list. “for Jamie …” assigns it to that staff member. |
+| “What tasks do I have?” · “What tasks are open?” · “What tasks does Jamie have?” | Read straight from the database in code (`server/src/manager/reads.ts`); no model call. |
+| “Mark task 2 done” · “Reopen task 2” | Applied right away. |
+| “What’s the schedule?” · “Who’s working Saturday?” · “When am I working?” | Reads the latest staffing draft in code. With no draft saved, it says how to make one. |
+| “Make next week’s schedule” | The CP-SAT solver drafts it after you reply with the `CONFIRM` code. |
+| “Update our cancellation policy …” | Profile edits also need the `CONFIRM` code. |
+
+Managers can ask about stored company facts, remember and correct explicit preferences, read and manage tasks, and generate, read or validate staffing drafts. Drafts from pasted messages use the deterministic intake rules, and only verified constraints feed the draft. The Harness has no appointment calendar or schedule publication service. See the [manager architecture](docs/architecture.md#photon-manager-experiment) and [evaluation](docs/testing-strategy.md#photon-manager-evaluation).
 
 ## Verify
 

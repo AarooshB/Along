@@ -59,6 +59,11 @@ export class ManagerStore {
         reply        TEXT,
         tool_result  TEXT
       );
+      CREATE TABLE IF NOT EXISTS photon_manager_team (
+        id         INTEGER PRIMARY KEY CHECK (id = 1),
+        names      TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
       CREATE UNIQUE INDEX IF NOT EXISTS photon_manager_processing ON photon_manager_turns (status)
         WHERE status = 'processing';
       CREATE TABLE IF NOT EXISTS photon_manager_proposals (
@@ -79,6 +84,19 @@ export class ManagerStore {
         throw new Error("This database is already linked to a different Photon manager configuration.");
       }
     }).immediate();
+  }
+
+  /** The team the manager last described in a text ("I got 3 employees A, B and C"). */
+  team(): string[] | undefined {
+    const row = this.db.prepare("SELECT names FROM photon_manager_team WHERE id = 1").get() as { names: string } | undefined;
+    return row ? JSON.parse(row.names) as string[] : undefined;
+  }
+
+  saveTeam(names: string[]): void {
+    this.db.prepare(`
+      INSERT INTO photon_manager_team (id, names, updated_at) VALUES (1, ?, ?)
+      ON CONFLICT (id) DO UPDATE SET names = excluded.names, updated_at = excluded.updated_at
+    `).run(JSON.stringify(names), new Date().toISOString());
   }
 
   conversationId(): string | null {

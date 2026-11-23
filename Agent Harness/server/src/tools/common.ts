@@ -119,7 +119,7 @@ export function timezoneMentioned(tz: string, text: string, now: Date): boolean 
 }
 
 const DATE_WORDS =
-  /\b(today|tonight|tomorrow|tmrw|yesterday|week|weekend|month|eod|eow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun|jan(uary)?|feb(ruary)?|march|apr(il)?|june?|july?|aug(ust)?|sep(t|tember)?|oct(ober)?|nov(ember)?|dec(ember)?|\d{1,2}(st|nd|rd|th)|\d{4}-\d{2}-\d{2}|\d{1,2}\/\d{1,2})\b/i;
+  /\b(today|tonight|tomorrow|tmrw|yesterday|days?|weeks?|weekend|months?|eod|eow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun|jan(uary)?|feb(ruary)?|march|apr(il)?|june?|july?|aug(ust)?|sep(t|tember)?|oct(ober)?|nov(ember)?|dec(ember)?|\d{1,2}(st|nd|rd|th)|\d{4}-\d{2}-\d{2}|\d{1,2}\/\d{1,2})\b/i;
 
 /**
  * Agent-only guard: a due date may only be set when the user mentioned some date

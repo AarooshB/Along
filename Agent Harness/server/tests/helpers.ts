@@ -18,6 +18,7 @@ export const COMPANIES = {
   tutoring: "brightpath-tutoring",
   cafe: "harbor-lane-cafe",
   retail: "maple-main-goods",
+  crunch: "crunch-tutor",
 } as const;
 
 export const USERS = {
@@ -27,6 +28,8 @@ export const USERS = {
   cafeEmployee: "cafe-employee",
   retailManager: "retail-manager",
   retailEmployee: "retail-employee",
+  crunchManager: "crunch-manager",
+  crunchEmployee: "crunch-employee",
 } as const;
 
 export const SEEDS = loadCompanySeeds(resolve("server/data/companies"));

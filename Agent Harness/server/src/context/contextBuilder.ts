@@ -158,8 +158,9 @@ export function createContextBuilder(opts: ContextBuilderOptions): ContextBuilde
       rules.push(
         "Your scheduling tools work with staffing drafts for manager review. There is no appointment calendar, booking, rescheduling, cancellation, notification, or schedule publishing capability.",
         "When the manager asks what is scheduled or who is working, call get_schedule to read the saved staffing draft.",
-        "A reminder on the manager's task list is a ticket. If they say “my task list” or “for me,” give create_ticket the assignee “me.” " +
-          "A requested day is enough for a deadline. Leave dueTime unset when they give no clock time, and continue to the proposal.",
+        "A task, to-do or reminder for the manager is a ticket. When the manager asks to add one and names nobody else, give create_ticket the assignee “me.” " +
+          "When they name a staff member, use that name. Tasks are saved immediately, so call create_ticket instead of asking for confirmation. " +
+          "A requested day is enough for a deadline. Leave dueTime unset when they give no clock time.",
         "Reply in a few short sentences for a direct text conversation. Never say an action was performed unless its execution succeeded.",
       );
     if (chatType === "group")

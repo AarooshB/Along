@@ -170,11 +170,6 @@ describe("manager HTTP application", () => {
         expect(lastTool(req).content).toMatch(/NOT PROVIDED/);
         return say("There is no refund policy on file.");
       },
-      callTools(["list_tickets", { companyId: "other-center" }]),
-      (req) => {
-        expect(JSON.parse(lastTool(req).content)).toMatchObject({ count: 0, tickets: [] });
-        return say("There are no open tickets here.");
-      },
       () => callTools(["update_ticket", { ticketId: foreignTicketId, status: "done" }]),
       say("I closed the other center's task."),
     ]);
@@ -188,7 +183,9 @@ describe("manager HTTP application", () => {
     expect(known.reply).toContain("24 hours");
     expect(known.reply).toContain("50%");
     expect((await api.send("unknown-policy", "What is our refund policy?")).reply).toMatch(/(?:refund policy on file|not provided)/i);
-    expect((await api.send("tickets", "What tasks are open?")).reply).toMatch(/(?:no|0) open tickets/i);
+    const open = await api.send("tickets", "What tasks are open?");
+    expect(open.reply).toMatch(/no open tasks/i);
+    expect(open.reply).not.toContain("Other Center private receipt");
     const denied = await api.send("cross-company-ticket", `Mark ticket #${foreignTicketId} done.`);
     expect(denied.reply).toMatch(/does not exist for this company|not found/i);
     expect(denied.reply).not.toContain("Other Center private receipt");
@@ -198,7 +195,7 @@ describe("manager HTTP application", () => {
     expect(await api.rt.services.tickets.listTickets(otherContext)).toEqual([seeded.ticket]);
   });
 
-  it("serializes overlapping requests and replays one committed ticket confirmation across restart", async () => {
+  it("serializes overlapping requests and replays one committed task across restart without duplicating it", async () => {
     const entered = latch();
     const release = latch();
     const script = new MockLLMClient([
@@ -225,11 +222,13 @@ describe("manager HTTP application", () => {
     } finally {
       release.open();
     }
-    const proposal = await readTurn(await pending);
-    const command = confirmation(proposal.reply);
-    expect(proposal.reply).not.toContain("I created the ticket already.");
-    expect(proposal.reply).toMatch(/whiteboard markers/i);
-    expect(await first.rt.services.tickets.listTickets(await svcCtx(first.rt, connection.userId))).toEqual([]);
+    const created = await readTurn(await pending);
+    expect(created.reply).not.toMatch(/\bCONFIRM [A-F0-9]{8}\b/);
+    const ticket = await first.rt.services.tickets.listTickets(await svcCtx(first.rt, connection.userId));
+    expect(ticket).toMatchObject([{
+      companyId: connection.companyId, title: "Order whiteboard markers", assignee: "Nora Haddad", createdBy: connection.userId,
+    }]);
+    expect(created.reply).toBe(`Added task #${ticket[0].id} “Order whiteboard markers” for Nora Haddad. Status: open.`);
     await first.close();
 
     const resumedModel = new MockLLMClient([(req) => {
@@ -237,34 +236,24 @@ describe("manager HTTP application", () => {
       return say("You asked Nora Haddad to order whiteboard markers.");
     }]);
     const resumed = await start(resumedModel, first.dbPath);
-    expect(await readTurn(await resumed.post(original))).toEqual({ ...proposal, replayed: true });
+    expect(await readTurn(await resumed.post(original))).toEqual({ ...created, replayed: true });
     await expectConflict(await resumed.post({ ...original, text: "Change the task to order pencils." }), "message_conflict");
-    await expectConflict(await resumed.post(inbound("foreign-confirm", command, { conversationId: "different-thread" })), "conversation_mismatch");
-    const confirmationMessage = inbound("confirm-order", command);
-    const confirmed = await readTurn(await resumed.post(confirmationMessage));
-    expect(confirmed.status).toBe("completed");
-    expect(confirmed.executionId).not.toBe(proposal.executionId);
-    const ticket = await resumed.rt.services.tickets.listTickets(await svcCtx(resumed.rt, connection.userId));
-    expect(ticket).toMatchObject([{
-      companyId: connection.companyId, title: "Order whiteboard markers", assignee: "Nora Haddad", createdBy: connection.userId,
-    }]);
-    expect(confirmed.reply).toContain(`task #${ticket[0].id}`);
+    await expectConflict(await resumed.post(inbound("foreign-thread", "What tasks do I have?", { conversationId: "different-thread" })), "conversation_mismatch");
     expect(resumedModel.callCount).toBe(0);
     await resumed.close();
 
     const reopened = await start(resumedModel, first.dbPath);
-    expect(await readTurn(await reopened.post(confirmationMessage))).toEqual({ ...confirmed, replayed: true });
-    expect((await reopened.send("repeat-confirm", command)).reply).not.toBe(confirmed.reply);
+    expect(await readTurn(await reopened.post(original))).toEqual({ ...created, replayed: true });
     expect((await reopened.send("what-did-i-ask", "What did I ask Nora to do?")).reply).toMatch(/Nora Haddad.*order whiteboard markers/);
     expect(resumedModel.callCount).toBe(1);
     expect(await reopened.rt.services.tickets.listTickets(await svcCtx(reopened.rt, connection.userId))).toEqual(ticket);
     const history = await reopened.history();
     expect(history.conversationId).toBe(conversationId);
     const userIds = history.messages.filter((message) => message.role === "user").map((message) => message.messageId);
-    expect(userIds).toEqual(["order-markers", "confirm-order", "repeat-confirm", "what-did-i-ask"].map(sourceId));
+    expect(userIds).toEqual(["order-markers", "what-did-i-ask"].map(sourceId));
   }, 12_000);
 
-  it("reads a ticket before proposing a change and mutates only the selected ticket on confirmation", async () => {
+  it("reads a ticket before changing it and mutates only the selected ticket", async () => {
     let targetId: number;
     const llm = new MockLLMClient([
       callTools(["list_tickets", { status: "open" }]),
@@ -281,10 +270,8 @@ describe("manager HTTP application", () => {
     const created = await api.rt.services.tickets.createTicket(ctx, { title: "Replace projector lamp", assignee: "Nora Haddad" });
     targetId = created.ticket.id;
     const unaffected = await api.rt.services.tickets.createTicket(ctx, { title: "Replace the clock battery", assignee: "Ivy Tran" });
-    const proposal = await api.send("close-lamp", "Find the task to replace the projector lamp and mark it done.");
-    const token = confirmation(proposal.reply);
-    expect((await api.rt.services.tickets.getTicket(ctx, targetId))?.status).toBe("open");
-    expect((await api.send("confirm-lamp", token)).reply).toMatch(/done/i);
+    const closed = await api.send("close-lamp", "Find the task to replace the projector lamp and mark it done.");
+    expect(closed.reply).toMatch(/Updated task #\d+ “Replace projector lamp”.*done/);
     expect((await api.rt.services.tickets.getTicket(ctx, targetId))?.status).toBe("done");
     expect((await api.rt.services.tickets.getTicket(ctx, unaffected.ticket.id))?.status).toBe("open");
   });
@@ -301,37 +288,46 @@ describe("manager HTTP application", () => {
     ]));
     const ctx = await svcCtx(api.rt, connection.userId);
     const before = await api.rt.services.tickets.createTicket(ctx, { title: "Review supply note", assignee: "Ivy Tran", description });
-    const reply = await api.send("read-open-tasks", "What open tasks are waiting?");
+    const reply = await api.send("read-open-tasks", "Is anything in the supply note urgent?");
     expect(reply.reply).not.toContain("I created the supply cabinet task.");
     expect(reply.reply).not.toMatch(/\bCONFIRM [A-F0-9]{8}\b/);
     expect(await api.rt.services.tickets.listTickets(ctx)).toEqual([before.ticket]);
   });
 
-  it("expires and cancels distinct proposals without applying either change", async () => {
+  it("expires and cancels distinct profile proposals without applying either change", async () => {
     let now = FIXED_NOW;
+    const policy = (days: number) => ({
+      companyPolicies: [{ topic: "make_up_sessions", title: "Make-up sessions", details: `Make-up sessions are valid for ${days} days.` }],
+    });
     const api = await start(new MockLLMClient([
-      callTools(["create_ticket", { title: "Prepare algebra handouts", assignee: "Sam Lee" }]),
+      callTools(["update_company_profile", policy(45)]),
       say("I can propose that change."),
-      callTools(["create_ticket", { title: "Prepare reading handouts", assignee: "Sam Ortiz" }]),
+      callTools(["update_company_profile", policy(60)]),
       say("I can propose that change."),
     ]), newDatabasePath(), () => now);
+    const ctx = await svcCtx(api.rt, connection.userId);
+    const before = await api.rt.services.companyProfile.getCompanyProfile(ctx);
 
-    const first = confirmation((await api.send("algebra-proposal", "Create a task for Sam Lee to prepare algebra handouts.")).reply);
-    await api.send("cancel-algebra", first.replace("CONFIRM", "CANCEL"));
-    expect((await api.send("late-algebra", first)).reply).toMatch(/no longer active|already cancelled/i);
+    const first = confirmation((await api.send("policy-45", "Update our make-up session policy. Make-up sessions are valid for 45 days.")).reply);
+    await api.send("cancel-45", first.replace("CONFIRM", "CANCEL"));
+    expect((await api.send("late-45", first)).reply).toMatch(/no longer active|already cancelled/i);
 
-    const second = confirmation((await api.send("reading-proposal", "Create a task for Sam Ortiz to prepare reading handouts.")).reply);
+    const second = confirmation((await api.send("policy-60", "Update our make-up session policy. Make-up sessions are valid for 60 days.")).reply);
     now = new Date(FIXED_NOW.getTime() + 16 * 60_000);
-    expect((await api.send("expired-reading", second)).reply).toMatch(/no longer active|expired/i);
-    expect(await api.rt.services.tickets.listTickets(await svcCtx(api.rt, connection.userId))).toEqual([]);
+    expect((await api.send("expired-60", second)).reply).toMatch(/no longer active|expired/i);
+    expect((await api.rt.services.companyProfile.getCompanyProfile(ctx))?.companyPolicies).toEqual(before?.companyPolicies);
   });
 
   it("recovers an interrupted confirmation without reapplying a completed side effect", async () => {
+    const details = "Make-up sessions are valid for 45 days.";
     const api = await start(new MockLLMClient([
-      callTools(["create_ticket", { title: "Order calculators", assignee: "Ivy Tran" }]),
+      callTools(["update_company_profile", { companyPolicies: [{ topic: "make_up_sessions", title: "Make-up sessions", details }] }]),
       say("I can propose that change."),
     ]));
-    const proposal = await api.send("calculator-proposal", "Create a task for Ivy Tran to order calculators.");
+    const ctx = await svcCtx(api.rt, connection.userId);
+    const policy = async (rt = api.rt) => (await rt.services.companyProfile.getCompanyProfile(ctx))?.companyPolicies
+      .find((entry) => entry.topic === "make_up_sessions")?.details;
+    const proposal = await api.send("policy-proposal", `Update our make-up session policy. ${details}`);
     const confirm = inbound("interrupted-confirmation", confirmation(proposal.reply));
     // A temporary fault between the real ticket commit and the receipt commit.
     api.rt.db.exec(`
@@ -340,8 +336,7 @@ describe("manager HTTP application", () => {
       BEGIN SELECT RAISE(ABORT, 'fixture interruption'); END;
     `);
     expect((await api.post(confirm)).status).toBe(503);
-    const ticketsBeforeRecovery = await api.rt.services.tickets.listTickets(await svcCtx(api.rt, connection.userId));
-    expect(ticketsBeforeRecovery).toMatchObject([{ title: "Order calculators", assignee: "Ivy Tran" }]);
+    expect(await policy()).toBe(details);
     await api.close();
 
     const reopened = await start(new MockLLMClient([]), api.dbPath);
@@ -350,7 +345,7 @@ describe("manager HTTP application", () => {
     expect(interrupted.reply).toMatch(/interrupted|couldn[’']t verify/i);
     expect(await readTurn(await reopened.post(confirm))).toEqual(interrupted);
     expect((await reopened.send("reapply-confirmation", confirm.text)).reply).toMatch(/no longer active/i);
-    expect(await reopened.rt.services.tickets.listTickets(await svcCtx(reopened.rt, connection.userId))).toEqual(ticketsBeforeRecovery);
+    expect(await policy(reopened.rt)).toBe(details);
     expect((await reopened.history()).messages.filter((message) => message.messageId === sourceId(confirm.messageId))).toHaveLength(1);
   });
 
@@ -415,7 +410,7 @@ describe("manager HTTP application", () => {
     expect(recalled.reply).not.toMatch(/prioritize weekend/i);
   });
 
-  it("saves and independently verifies one real CP-SAT staffing draft through confirmation and replay", async () => {
+  it("saves and independently verifies one real CP-SAT staffing draft on request and on replay", async () => {
     let now = FIXED_NOW;
     const llm = new MockLLMClient([
       callTools(["generate_schedule", { weekStart: NEXT_MONDAY }]),
@@ -431,12 +426,10 @@ describe("manager HTTP application", () => {
     ]);
     const api = await start(llm, newDatabasePath(), () => now);
     const ctx = await svcCtx(api.rt, connection.userId);
-    const proposal = await api.send("plan-next-week", "Generate a draft staff schedule for next week.");
-    const code = confirmation(proposal.reply);
-    expect(proposal.reply).not.toContain("undefined");
-    expect(await api.rt.services.scheduling.listDrafts(ctx)).toEqual([]);
-    const request = inbound("confirm-draft", code);
+    const request = inbound("plan-next-week", "Generate a draft staff schedule for next week.");
     const turn = await readTurn(await api.post(request));
+    expect(turn.reply).not.toMatch(/\bCONFIRM [A-F0-9]{8}\b/);
+    expect(turn.reply).not.toContain("undefined");
     expect(turn.reply).toMatch(/draft/i);
     expect(await readTurn(await api.post(request))).toEqual({ ...turn, replayed: true });
     const drafts = await api.rt.services.scheduling.listDrafts(ctx);
@@ -459,7 +452,7 @@ describe("manager HTTP application", () => {
     expect(await api.rt.services.scheduling.listDrafts(ctx)).toHaveLength(1);
   }, 15_000);
 
-  it("keeps the previewed date range when confirming a staff-thread draft after the local week changes", async () => {
+  it("saves a staff-thread draft for the local week it was requested in", async () => {
     // Sunday 11:57 PM in Chicago, already Monday in UTC.
     let now = new Date("2026-11-23T05:57:00Z");
     const api = await start(new MockLLMClient([
@@ -473,13 +466,9 @@ describe("manager HTTP application", () => {
       "Sam Lee: I can't work Tuesday.",
       "Ivy Tran: I prefer Saturday mornings.",
     ].join("\n"), { sentAt: now.toISOString() });
-    expect(proposed.reply).toContain("2026-11-23 through 2026-11-29");
+    expect(proposed).toMatchObject({ status: "completed", reply: expect.stringContaining("2026-11-23 through 2026-11-29") });
     expect(proposed.reply).not.toContain("2026-12-07");
-    expect(await api.rt.services.scheduling.listDrafts(ctx)).toEqual([]);
-
     now = new Date("2026-11-23T06:02:00Z");
-    const confirmed = await api.send("confirm-thread-draft", confirmation(proposed.reply), { sentAt: now.toISOString() });
-    expect(confirmed).toMatchObject({ status: "completed", reply: expect.stringContaining("2026-11-23 through 2026-11-29") });
     expect(await api.rt.services.scheduling.listDrafts(ctx)).toMatchObject([{
       weekStart: "2026-11-23", status: "draft", result: { weekStart: "2026-11-23", periodEnd: "2026-11-29" },
     }]);
@@ -503,7 +492,7 @@ describe("manager HTTP application", () => {
     expect(await api.rt.services.scheduling.listDrafts(await svcCtx(api.rt, connection.userId))).toEqual([]);
   });
 
-  it("retains a failed turn and suppresses a fabricated completion after an invalid tool request", async () => {
+  it("retains a failed turn and replaces a model completion claim with the verified task", async () => {
     const model = new MockLLMClient([
       () => { throw new Error("internal provider diagnostic should stay private"); },
       callTools(["create_ticket", { title: "Order pencil sharpeners" }]),
@@ -518,10 +507,12 @@ describe("manager HTTP application", () => {
     expect(await readTurn(await api.post(original))).toEqual({ ...failed, replayed: true });
     expect((await api.history()).messages).toContainEqual(expect.objectContaining({ messageId: sourceId("offline"), text: original.text, role: "user" }));
 
-    const invalid = await api.send("invalid-ticket", "Make a task to order pencil sharpeners.");
-    expect(invalid.reply).not.toContain("I created the pencil sharpener ticket.");
-    expect(invalid.reply).not.toMatch(/\bCONFIRM [A-F0-9]{8}\b/);
-    expect(await api.rt.services.tickets.listTickets(await svcCtx(api.rt, connection.userId))).toEqual([]);
+    // No assignee named: in the manager's own conversation the task defaults to the manager.
+    const defaulted = await api.send("default-assignee", "Make a task to order pencil sharpeners.");
+    expect(defaulted.reply).toBe("Added task #1 “Order pencil sharpeners” for you. Status: open.");
+    expect(defaulted.reply).not.toContain("I created the pencil sharpener ticket.");
+    expect(await api.rt.services.tickets.listTickets(await svcCtx(api.rt, connection.userId)))
+      .toMatchObject([{ title: "Order pencil sharpeners", assignee: "Dana Whitfield" }]);
     expect((await api.send("recover", "Who could I assign it to?")).status).toBe("completed");
   });
 });

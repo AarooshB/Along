@@ -85,7 +85,7 @@ describe("manager tools under varied requests", () => {
     expect(await api.send("Are we open Fri evening?")).toMatch(/Fri.*15:00.*20:00/i);
   });
 
-  it("offers reopening as a confirmed change when the manager corrects an earlier action", async () => {
+  it("applies a task status change right away and reopens it when the manager corrects it", async () => {
     const api = await manager([
       callTools(["update_ticket", { ticketId: 1, status: "done" }]),
       say("I closed it."),
@@ -94,12 +94,11 @@ describe("manager tools under varied requests", () => {
     ]);
     const { ticket } = await api.seedTicket();
     const close = await api.send(`Mark task #${ticket.id} done.`);
-    expect(close).toMatch(confirmation);
-    await api.send(close.match(confirmation)![0]);
-    const reopen = await api.send(`Actually, reopen task #${ticket.id}.`);
-    expect(reopen).toMatch(confirmation);
+    expect(close).not.toMatch(confirmation);
+    expect(close).toMatch(/Updated task #1.*done/);
     expect(await api.tickets()).toMatchObject([{ status: "done" }]);
-    expect(await api.send(reopen.match(confirmation)![0])).toMatch(/Updated task #1.*open/);
+    const reopen = await api.send(`Actually, reopen task #${ticket.id}.`);
+    expect(reopen).toMatch(/Updated task #1.*open/);
     expect(await api.tickets()).toMatchObject([{ status: "open" }]);
   });
 
@@ -134,9 +133,8 @@ describe("manager tools under varied requests", () => {
     ]);
     await api.send("Create a task to replace the projector lamp.");
     const reply = await api.send("Sam Lee.");
-    expect(reply).toMatch(confirmation);
-    expect(await api.tickets()).toEqual([]);
-    await api.send(reply.match(confirmation)![0]);
+    expect(reply).not.toMatch(confirmation);
+    expect(reply).toMatch(/Added task #1 “Replace projector lamp” for Sam Lee/);
     expect(await api.tickets()).toMatchObject([{ title: "Replace projector lamp", assignee: "Sam Lee", status: "open" }]);
   });
 
@@ -145,12 +143,9 @@ describe("manager tools under varied requests", () => {
       callTools(["create_ticket", { title: "Reorder graph paper", assignee: "me", dueDate: "2026-11-19" }]),
       say("I’ll remind you tomorrow."),
     ]);
-    const proposal = await api.send("Put a reminder on my task list to reorder graph paper tomorrow.");
-    expect(proposal).toMatch(confirmation);
-    expect(proposal).toContain("Dana Whitfield");
-    expect(await api.tickets()).toEqual([]);
-    const result = await api.send(proposal.match(confirmation)![0]);
-    expect(result).toMatch(/Created task.*Reorder graph paper.*Dana Whitfield.*2026-11-19/);
+    const result = await api.send("Put a reminder on my task list to reorder graph paper tomorrow.");
+    expect(result).not.toMatch(confirmation);
+    expect(result).toMatch(/Added task.*Reorder graph paper.* for you, due 2026-11-19/);
     expect(result).not.toMatch(/remind you/i);
     expect(await api.tickets()).toMatchObject([{
       title: "Reorder graph paper", assignee: "Dana Whitfield", dueDate: "2026-11-19", status: "open",

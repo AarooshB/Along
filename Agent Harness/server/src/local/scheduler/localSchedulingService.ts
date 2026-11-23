@@ -46,7 +46,10 @@ export class LocalSchedulingService implements SchedulingService {
     const parsed = scheduleRequestSchema.safeParse(rawRequest);
     if (!parsed.success) throw new ServiceError("invalid_input", parsed.error.issues.map((i) => i.message).join(" · "));
     const request = parsed.data;
-    const canSave = request.saveDraft !== false && request.employees === undefined && request.shifts === undefined;
+    // A custom roster or shift list is a preview unless the caller explicitly asks to save it
+    // (the manager conversation saves drafts for a team described in a text message).
+    const canSave = request.saveDraft === true ||
+      (request.saveDraft !== false && request.employees === undefined && request.shifts === undefined);
     const key = canSave ? draftKey(ctx, request) : undefined;
     const previous = this.drafts.replay(ctx.companyId, key);
     if (previous) return previous;
@@ -129,7 +132,8 @@ export class LocalSchedulingService implements SchedulingService {
         unavailability: absences.get(e.id), availabilityLimits: limits.get(e.id),
       })),
       shifts: adjustedShifts.map(({ id, requiredRoles, ...shift }) => ({ ...shift, shiftId: id, requirements: requiredRoles })),
-      constraints: roster?.schedulingConstraints,
+      // Company staffing limits describe the stored roster, not a one-off custom team.
+      constraints: request.employees ? undefined : roster?.schedulingConstraints,
     };
     return { problem, shifts: adjustedShifts, notes };
   }

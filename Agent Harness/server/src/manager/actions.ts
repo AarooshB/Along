@@ -11,6 +11,7 @@ import { groundedIntakePeriod } from "../tools/scheduleFromMessagesTool";
 import { prepareManagerSchedule } from "../tools/managerScheduleIntent";
 import { resolveAssignee } from "../tools/ticketTools";
 import { addDays, dateInTimezone, nextMonday } from "../util/dates";
+import { staffingOn } from "./reads";
 import type { Proposal } from "./store";
 
 const REQUEST_START = String.raw`(?:^|[.!?]\s*)(?:(?:please|actually|also|hey)[,\s]+)*(?:(?:(?:can|could|would|will) you|(?:i|we) (?:want|need) you to|let['’]s)\s+(?:please\s+)?)?`;
@@ -20,7 +21,18 @@ const READ_THEN_CHANGE = new RegExp(REQUEST_START + String.raw`(?:find|list|chec
 const DECLINED = /^(?:no(?: thanks)?|never mind|scratch that|skip it|forget it|don['’]t do it)[.!\s]*$/i;
 const COMPLETION = /\b(?:i(?:['’]ve| have)?\s+(?:just\s+)?(?:added|applied|booked|cancelled|canceled|changed|closed|completed|created|deleted|filed|generated|logged|marked|moved|published|recorded|remembered|reopened|rescheduled|saved|scheduled|sent|set|updated)|(?:has|have|was|were|is) (?:been )?(?:successfully )?(?:booked|cancelled|canceled|closed|completed|created|marked (?:as )?(?:done|open|in progress)|moved|published|reopened|rescheduled|saved|scheduled|updated))\b|^(?:done|confirmed|booked|cancelled|canceled|rescheduled|saved)\b(?=\s*[.:,!–—]|\s*$)/i;
 const MEMORY_ACKNOWLEDGEMENT = /\bi(?:['’]ll| will) remember (?:that|this (?:preference|detail))\b/i;
-const PROPOSABLE_TOOLS = new Set(["create_ticket", "update_ticket", "update_company_profile", "generate_schedule", "schedule_from_messages"]);
+// Tasks are the manager's own to-do list: a grounded request is applied right away.
+// Profile edits and staffing drafts change shared records, so they still wait for CONFIRM.
+const TASK_TOOLS = new Set(["create_ticket", "update_ticket"]);
+// Staffing drafts are only drafts (redo any time), so they are saved right away too.
+const SCHEDULE_TOOLS = new Set(["generate_schedule", "schedule_from_messages"]);
+const PROPOSABLE_TOOLS = new Set(["update_company_profile", ...SCHEDULE_TOOLS]);
+const SELF = /^(?:me|myself|i|manager|the manager)$/i;
+// Task requests are read leniently: a verb anywhere in the message, or a follow-up
+// ("8:00", "yes please", "proceed") to a request in the manager's last few messages.
+const TASK_VERB = /\b(?:add|assign|build|change|close|complete|create|delete|do|draft|file|finish|generate|log|make|mark|move|plan|push|put|redo|remind|remove|rename|reopen|schedule|set|update|proceed|go ahead|need|want)\b/i;
+const HYPOTHETICAL = /^(?:what (?:happens|if|would)|should (?:i|we)|would (?:it|that)|is it (?:possible|ok))\b/i;
+const TASK_FOLLOW_UP_TURNS = 3;
 
 function requestsChange(text: string): boolean {
   return DIRECT_CHANGE.test(text) || READ_THEN_CHANGE.test(text);
@@ -39,18 +51,57 @@ export function managerActions(rt: Runtime, profile: CompanyProfile, text: strin
   let proposal: Proposal | undefined;
   let multiple = false;
 
+  const authorizeTask = async (
+    input: unknown, ctx: Parameters<ToolAuthorization>[2], conversation: NonNullable<Parameters<ToolAuthorization>[2]["conversation"]>,
+  ) => {
+    const recent = conversation.priorUserMessages.slice(-TASK_FOLLOW_UP_TURNS);
+    assertRequested(conversation);
+    // Ground the values in the manager's own recent words (never the assistant's).
+    const grounded = { ...ctx, conversation: { userMessage: [...recent, text].join("\n"), priorUserMessages: [] } };
+    const ticket = input as { assignee?: string; ticketId?: number; title?: string; dueDate?: string | null };
+    let args: unknown = input;
+    if (ticket.title) assertTitleGrounded(ticket.title, grounded);
+    const current = ticket.ticketId === undefined ? null : await rt.services.tickets.getTicket(serviceCtx(ctx), ticket.ticketId);
+    if (ticket.ticketId !== undefined && !current) throw new ToolInputError(`Ticket #${ticket.ticketId} does not exist for this company.`);
+    if (ticket.dueDate !== current?.dueDate) assertDueDateGrounded(ticket.dueDate, grounded);
+    if (ticket.assignee && SELF.test(ticket.assignee)) {
+      // The manager's own conversation: "me", or no named person, is the manager's task list.
+      const roster = await rt.services.employees.listEmployees(serviceCtx(ctx));
+      const manager = roster.find((employee) => employee.id === ctx.actor.employeeId);
+      if (!manager) throw new ToolInputError("Who should this task be assigned to?");
+      args = { ...ticket, assignee: manager.name };
+    }
+    // Applied now. The tool itself re-checks grounding, the due date and the assignee.
+    return { input: args, conversation: grounded.conversation };
+  };
+
+  const asks = (message: string) => TASK_VERB.test(message) && !HYPOTHETICAL.test(message.trim()) && !DECLINED.test(message.trim());
+  const assertRequested = (conversation: { priorUserMessages: string[] }) => {
+    const recent = conversation.priorUserMessages.slice(-TASK_FOLLOW_UP_TURNS);
+    const declined = DECLINED.test(text.trim()) || HYPOTHETICAL.test(text.trim());
+    if (declined || (!asks(text) && !recent.some(asks))) {
+      throw new ToolInputError("The manager hasn’t asked for this change. Ask whether they want it before calling the tool.");
+    }
+  };
+
+  let selfId: string | undefined;
   const authorize: ToolAuthorization = async (tool, input, ctx) => {
+    selfId = ctx.actor.employeeId;
     if (!tool.mutating) return;
-    if (!PROPOSABLE_TOOLS.has(tool.name)) throw new ToolPermissionError("This action is unavailable in the manager conversation.");
+    if (!PROPOSABLE_TOOLS.has(tool.name) && !TASK_TOOLS.has(tool.name)) {
+      throw new ToolPermissionError("This action is unavailable in the manager conversation.");
+    }
     const conversation = ctx.conversation!;
+    if (TASK_TOOLS.has(tool.name)) return authorizeTask(input, ctx, conversation);
+    const scheduling = SCHEDULE_TOOLS.has(tool.name);
+    if (scheduling) assertRequested(conversation);
     const previousRequest = conversation.priorUserMessages.at(-1) ?? "";
     const answeringClarification = /\?\s*$/.test(conversation.lastAssistantMessage ?? "") &&
       !/\?\s*$/.test(text) && !DECLINED.test(text) && requestsChange(previousRequest);
-    if (!requestsChange(text) && !answeringClarification) {
+    if (!scheduling && !requestsChange(text) && !answeringClarification) {
       throw new ToolPermissionError("Only propose a change if the manager requested that change.");
     }
 
-    const scheduling = tool.name === "generate_schedule" || tool.name === "schedule_from_messages";
     // A clarification can borrow facts from the immediately preceding manager request.
     // Assistant wording and unrelated older turns are not evidence for new business values.
     const groundedConversation = scheduling ? conversation : {
@@ -76,28 +127,9 @@ export function managerActions(rt: Runtime, profile: CompanyProfile, text: strin
       }
     } else if (tool.name === "update_company_profile") {
       assertPatchGrounded(input as CompanyProfilePatch, grounded);
-    } else if (tool.name === "create_ticket" || tool.name === "update_ticket") {
-      const ticket = input as { assignee?: string; ticketId?: number; title?: string; dueDate?: string | null };
-      if (ticket.title) assertTitleGrounded(ticket.title, grounded);
-      const current = ticket.ticketId === undefined ? null : await rt.services.tickets.getTicket(serviceCtx(ctx), ticket.ticketId);
-      if (ticket.ticketId !== undefined && !current) throw new ToolInputError(`Ticket #${ticket.ticketId} does not exist for this company.`);
-      ticketTitle = current?.title;
-      if (ticket.dueDate !== current?.dueDate) {
-        assertDueDateGrounded(ticket.dueDate, grounded);
-      }
-      if (ticket.assignee) {
-        if (/^(?:me|myself)$/i.test(ticket.assignee)) {
-          const roster = await rt.services.employees.listEmployees(serviceCtx(ctx));
-          const manager = roster.find((employee) => employee.id === ctx.actor.employeeId);
-          if (!manager || !/\b(?:my task list|for me|to me|myself)\b/i.test(groundedConversation.userMessage)) {
-            throw new ToolInputError("Who should this task be assigned to?");
-          }
-          args = { ...ticket, assignee: manager.name };
-        } else {
-          await resolveAssignee(rt.services.employees, serviceCtx(ctx), ticket.assignee);
-        }
-      }
     }
+    // Drafts are saved now with the checked arguments; only profile edits wait for CONFIRM.
+    if (scheduling) return { input: args, verified: true };
 
     if (proposal && (proposal.tool !== tool.name || JSON.stringify(proposal.args) !== JSON.stringify(args))) {
       multiple = true;
@@ -109,9 +141,25 @@ export function managerActions(rt: Runtime, profile: CompanyProfile, text: strin
     throw new ToolPermissionError("This change needs the manager's separate confirmation. It has not been applied.");
   };
 
+  // The manager runs the business alone for now: a new task with nobody named is theirs.
+  authorize.prepareArgs = (toolName, args) => {
+    if (toolName !== "create_ticket" || !args || typeof args !== "object" || Array.isArray(args)) return args;
+    const assignee = (args as { assignee?: unknown }).assignee;
+    return typeof assignee === "string" && assignee.trim() ? args : { ...args, assignee: "me" };
+  };
+
   const selectReply = (reply: string, results: ToolResultSummary[]): ReplyGuardResult => {
-    if (multiple) return { reply: "Please ask for one change at a time so I can show you exactly what to confirm.", reason: "multiple proposed changes" };
-    if (proposal) return { reply: proposalText(proposal), reason: "rendered the exact pending change" };
+    const tasks = results.filter((result) => result.ok && TASK_TOOLS.has(result.tool))
+      .map((result) => taskReply(result.tool, result.output, selfId));
+    const saved = [...new Set(tasks)];
+    if (multiple) {
+      return { reply: [...saved, "Please ask for one other change at a time so I can show you exactly what to confirm."].join("\n"), reason: "multiple proposed changes" };
+    }
+    if (proposal) return { reply: [...saved, proposalText(proposal)].join("\n"), reason: "rendered the exact pending change" };
+    if (saved.length) {
+      const failed = results.filter((result) => !result.ok && TASK_TOOLS.has(result.tool)).map((result) => cleanToolError(result.error ?? ""));
+      return { reply: [...saved, ...failed.filter(Boolean)].join("\n"), reason: "rendered the saved task changes" };
+    }
     const date = /\b(tomorrow|today)\b/i.exec(text)?.[1]?.toLowerCase();
     const draft = results.filter((result) => result.ok && result.tool === "get_schedule").at(-1)?.output as ScheduleDraft | undefined;
     if (date && draft) {
@@ -170,25 +218,6 @@ function proposalText(proposal: Proposal): string {
   return `${preview}\nReply CONFIRM ${proposal.token} within 15 minutes to apply this change.`;
 }
 
-function staffingOn(draft: ScheduleDraft, date: string): string {
-  const { result } = draft;
-  const firstDay = result.weekStart ?? draft.weekStart;
-  if (!firstDay) return `Staffing draft #${draft.id} has no verified date range.`;
-  if (date < firstDay || date > (result.periodEnd ?? addDays(firstDay, 6))) {
-    return `Staffing draft #${draft.id} does not cover ${date}.`;
-  }
-  const shifts = result.assignments.filter((shift) => shift.date === date);
-  const gaps = result.unfilledShifts.filter((shift) => shift.date === date);
-  if (!shifts.length && !gaps.length) return `Staffing draft #${draft.id} has no shifts on ${date}.`;
-  const details = shifts.map((shift) => `${shift.label ?? "Shift"}, ${shift.start}–${shift.end}: ${shift.employeeNames.join(", ")}`);
-  return [
-    `Staffing draft #${draft.id} for ${date}:`,
-    ...details.slice(0, 10),
-    ...(details.length > 10 ? [`${details.length - 10} more shifts are in the draft.`] : []),
-    ...(gaps.length ? [`${gaps.length} shift(s) have open positions.`] : []),
-  ].join("\n");
-}
-
 const labels: Record<string, string> = {
   assignee: "Assignee",
   description: "Description",
@@ -212,18 +241,21 @@ export function confirmedReply(result: ToolExecutionResult, originalText: string
   }
   const schedule = checkSchedulingReply("", [{ ...result, callId: "confirmed" }], originalText);
   if (schedule.reason) return schedule.reply;
-  if (result.tool === "create_ticket" || result.tool === "update_ticket") {
-    const { ticket, deduplicated } = result.output as { ticket: Ticket; deduplicated?: boolean };
-    if (deduplicated) return `Task #${ticket.id} “${ticket.title}” already exists.`;
-    const action = result.tool === "create_ticket" ? "Created" : "Updated";
-    const deadline = ticket.dueDate ? `, due ${ticket.dueDate}${ticket.dueTime ? ` at ${ticket.dueTime}` : ""}` : "";
-    return `${action} task #${ticket.id} “${ticket.title}” for ${ticket.assignee}${deadline}. Status: ${ticket.status.replace("_", " ")}.`;
-  }
+  if (result.tool === "create_ticket" || result.tool === "update_ticket") return taskReply(result.tool, result.output);
   if (result.tool === "update_company_profile") {
     const { updatedFields } = result.output as { updatedFields: string[] };
     return `Updated the company profile. Saved ${updatedFields.map((key) => (labels[key] ?? key).toLowerCase()).join(", ")}.`;
   }
   return "I couldn’t verify an outcome for that request.";
+}
+
+function taskReply(tool: string, output: unknown, selfId?: string): string {
+  const { ticket, deduplicated } = output as { ticket: Ticket; deduplicated?: boolean };
+  if (deduplicated) return `Task #${ticket.id} “${ticket.title}” already exists.`;
+  const action = tool === "create_ticket" ? "Added" : "Updated";
+  const deadline = ticket.dueDate ? `, due ${ticket.dueDate}${ticket.dueTime ? ` at ${ticket.dueTime}` : ""}` : "";
+  const who = selfId && ticket.assigneeEmployeeId === selfId ? "you" : ticket.assignee;
+  return `${action} task #${ticket.id} “${ticket.title}” for ${who}${deadline}. Status: ${ticket.status.replace("_", " ")}.`;
 }
 
 function cleanToolError(error: string): string {

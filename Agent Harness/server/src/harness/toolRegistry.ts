@@ -41,8 +41,23 @@ export interface ToolDefinition<TInput = any, TOutput = any> {
   examples?: { label: string; input: unknown }[];
 }
 
-/** Application authorization after role and schema checks, before any tool side effects. */
-export type ToolAuthorization = (tool: ToolDefinition, input: unknown, ctx: ToolContext) => void | Promise<void>;
+/**
+ * Application authorization after role and schema checks, before any tool side effects.
+ * Throw to refuse. Return `{ input }` to run the tool with resolved arguments instead
+ * (for example a self-assignment "me" replaced with the actor's name), and optionally
+ * the narrower conversation the arguments were grounded in.
+ */
+export interface AuthorizedCall {
+  input: unknown;
+  conversation?: ToolContext["conversation"];
+  /** The application has already verified these exact arguments (same as a confirmed proposal). */
+  verified?: boolean;
+}
+export type ToolAuthorization = ((tool: ToolDefinition, input: unknown, ctx: ToolContext) =>
+  void | AuthorizedCall | Promise<void | AuthorizedCall>) & {
+  /** Optional: fill application defaults into model arguments before schema validation. */
+  prepareArgs?: (toolName: string, args: unknown, ctx: ToolContext) => unknown;
+};
 
 /** Base class for errors a tool throws on purpose. The registry maps `code` to a structured tool error. */
 export class ToolError extends Error {
@@ -203,7 +218,8 @@ export class ToolRegistry {
       );
     }
 
-    const { args, ignored } = stripTrustedArgs(normalizeArgs(rawArgs));
+    const normalized = normalizeArgs(rawArgs);
+    const { args, ignored } = stripTrustedArgs(authorize?.prepareArgs ? authorize.prepareArgs(name, normalized, ctx) : normalized);
     const schema = ctx.source === "agent" && tool.agentInputSchema ? tool.agentInputSchema : tool.inputSchema;
     const parsed = schema.safeParse(args);
     if (!parsed.success) {
@@ -223,9 +239,12 @@ export class ToolRegistry {
     }
 
     try {
-      if (authorize) await authorize(tool, parsed.data, ctx);
-      const rawOutput = await tool.execute(parsed.data, {
+      const authorized = authorize ? await authorize(tool, parsed.data, ctx) : undefined;
+      const input = authorized ? authorized.input : parsed.data;
+      const rawOutput = await tool.execute(input, {
         ...ctx,
+        ...(authorized?.conversation ? { conversation: authorized.conversation } : {}),
+        ...(authorized?.verified ? { confirmedProposal: true, proposalTime: ctx.now } : {}),
         traceHttp: (event) => {
           httpTrace.push(event);
           ctx.traceHttp?.(event);
@@ -236,7 +255,7 @@ export class ToolRegistry {
       return {
         ok: true,
         tool: name,
-        input: parsed.data,
+        input,
         output,
         modelContent,
         ...(httpTrace.length ? { httpTrace } : {}),

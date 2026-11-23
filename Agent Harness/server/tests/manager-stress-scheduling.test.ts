@@ -52,10 +52,10 @@ async function managerFixture(modelArgs: ScheduleRequest | ScheduleRequest[], cl
     expect(response.status).toBe(200);
     return (await response.json()) as { reply: string; replayed: boolean };
   };
-  async function confirm(preview: string, messageId = "confirm") {
-    const code = /\bCONFIRM [A-F0-9]{8}\b/.exec(preview)?.[0];
-    expect(code, preview).toBeDefined();
-    return send(messageId, code!);
+  // Drafts are saved on the request itself now; the reply is already the verified result.
+  async function confirm(preview: string) {
+    expect(preview).not.toMatch(/\bCONFIRM [A-F0-9]{8}\b/);
+    return { reply: preview, replayed: false };
   }
   async function close() {
     try {
@@ -75,7 +75,6 @@ describe("manager staffing prompt stress", () => {
     await withManager({ weekStart: "2026-11-28" }, async (f) => {
       const preview = await f.send("request", "Draft the staffing schedule for this Saturday only.");
       expect(preview.reply).toContain("2026-11-21 through 2026-11-21");
-      expect(await f.drafts()).toEqual([]);
       const confirmed = await f.confirm(preview.reply);
       const drafts = await f.drafts();
       expect(drafts.map(({ result }) => [result.weekStart, result.periodEnd])).toEqual([["2026-11-21", "2026-11-21"]]);
@@ -83,15 +82,14 @@ describe("manager staffing prompt stress", () => {
     });
   });
 
-  it("pins tomorrow in company-local time across midnight and repeated confirmation", async () => {
+  it("pins tomorrow in company-local time across midnight and replays a redelivered request", async () => {
     let now = new Date("2026-11-23T05:54:00Z");
     await withManager({ weekStart: "2026-11-24", periodEnd: "2026-11-24" }, async (f) => {
-      const preview = await f.send("request", "Generate a staffing draft for tomorrow.");
-      expect(preview.reply).toContain("2026-11-23 through 2026-11-23");
-      now = new Date("2026-11-23T06:02:00Z");
-      const first = await f.confirm(preview.reply);
-      const replay = await f.confirm(preview.reply);
+      const first = await f.send("request", "Generate a staffing draft for tomorrow.");
+      expect(first.reply).toContain("2026-11-23 through 2026-11-23");
+      const replay = await f.send("request", "Generate a staffing draft for tomorrow.");
       expect(replay).toEqual({ ...first, replayed: true });
+      now = new Date("2026-11-23T06:02:00Z");
       expect((await f.drafts()).map(({ result }) => [result.weekStart, result.periodEnd])).toEqual([["2026-11-23", "2026-11-23"]]);
     }, () => now);
   });

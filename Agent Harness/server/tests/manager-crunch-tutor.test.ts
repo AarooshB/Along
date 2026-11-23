@@ -1,0 +1,281 @@
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, expect, it } from "vitest";
+import { callTools, MockLLMClient, say } from "../src/llm/mockLlmClient";
+import { createManagerApp, type ManagerConnection } from "../src/manager/app";
+import { scheduleQuery, taskQuery } from "../src/manager/reads";
+import { parseTeam, planTeamSchedule } from "../src/manager/teamSchedule";
+import { buildWeekShifts } from "../src/local/seeds";
+import { COMPANIES, FIXED_NOW, findViolations, NEXT_MONDAY, seedOf, svcCtx, testRuntime, USERS } from "./helpers";
+
+// Crunch Tutor, the default Photon manager company. FIXED_NOW is Wednesday 2026-11-18, 10:00 in Los Angeles.
+const connection = {
+  apiKey: "crunch-tutor-manager-test-key",
+  companyId: COMPANIES.crunch,
+  userId: USERS.crunchManager,
+  phone: "+13105550401",
+  dataMode: "fixture",
+} satisfies ManagerConnection;
+const confirmation = /\bCONFIRM [A-F0-9]{8}\b/;
+const cleanup: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  await Promise.all(cleanup.splice(0).map((close) => close()));
+});
+
+async function manager(script: ConstructorParameters<typeof MockLLMClient>[0], clock = () => FIXED_NOW) {
+  const llm = new MockLLMClient(script);
+  const rt = testRuntime(llm, {
+    config: { scheduleIntake: { useModel: false }, memory: { enabled: true, consolidateEveryMinutes: 10 } },
+    clock,
+    companySeeds: [seedOf(connection.companyId)],
+    managerOnly: true,
+    memoryAutoConsolidate: false,
+  });
+  const server = (await createManagerApp(rt, connection)).listen(0, "127.0.0.1");
+  cleanup.push(async () => {
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve());
+      server.closeAllConnections();
+    });
+    rt.db.close();
+  });
+  await once(server, "listening");
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/manager/messages`;
+  const ctx = await svcCtx(rt, connection.userId);
+  let sequence = 0;
+  return {
+    rt, llm, ctx,
+    send: async (text: string) => {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { authorization: `Bearer ${connection.apiKey}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          sender: connection.phone, conversationId: "crunch-thread", messageId: `m${++sequence}`,
+          text, sentAt: clock().toISOString(),
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      expect(response.status).toBe(200);
+      const body = await response.json() as { reply: string; status: string };
+      expect(body.status).toBe("completed");
+      return body.reply;
+    },
+    tickets: () => rt.services.tickets.listTickets(ctx),
+  };
+}
+
+describe("manager read routing", () => {
+  it.each([
+    ["What tasks do I have?", { mine: true, done: false }],
+    ["what's on my to-do list", { mine: true, done: false }],
+    ["Show me my tasks", { mine: true, done: false }],
+    ["any open tasks?", { mine: false, done: false }],
+    ["What tasks does Maya have?", { mine: false, assignee: "maya", done: false }],
+    ["Which tasks are done?", { mine: false, done: true }],
+  ])("reads %j as a task-list question", (text, expected) => {
+    expect(taskQuery(text)).toEqual(expected);
+  });
+
+  it.each([
+    "Add a task to call the Johnson parents",
+    "Mark task #3 done",
+    "What did I ask Nora to do?",
+    "Remind me to send invoices Friday",
+  ])("leaves %j to the agent", (text) => {
+    expect(taskQuery(text)).toBeUndefined();
+  });
+
+  it.each([
+    ["What's the schedule?", { mine: false }],
+    ["who's working tomorrow", { mine: false, day: "tomorrow" }],
+    ["Show me Friday's schedule", { mine: false, day: "friday" }],
+    ["When am I working this week?", { mine: true }],
+    ["Is Maya working Saturday?", { mine: false, day: "saturday" }],
+  ])("reads %j as a schedule question", (text, expected) => {
+    expect(scheduleQuery(text)).toEqual(expected);
+  });
+
+  it.each([
+    "Make next week's schedule",
+    "Draft the schedule with Maya off Friday",
+    "Maya can't work Friday, can you fix the schedule?",
+    "Check the schedule for conflicts",
+    "Make the schedule from the staff texts",
+  ])("leaves %j to the agent", (text) => {
+    expect(scheduleQuery(text)).toBeUndefined();
+  });
+});
+
+const LIVE_TEAM_MESSAGE = "starting now for a week.i got 3 employees a b and c\n\na is unavailable on tuesday\n\nb on thursday \nc on friday \n\ni can make up all unavailable shifts thanks lmk";
+
+describe("team described in a text", () => {
+  it.each([
+    [LIVE_TEAM_MESSAGE, ["A", "B", "C"]],
+    ["I have 2 tutors: Maya and Jordan", ["Maya", "Jordan"]],
+    ["my team is Maya Patel, Jordan Kim and Sam", ["Maya Patel", "Jordan Kim", "Sam"]],
+    ["we've got four people named Ann, Bo, Cy and Di", ["Ann", "Bo", "Cy", "Di"]],
+  ])("parses the team in %j", (text, team) => {
+    expect(parseTeam(text)).toEqual(team);
+  });
+
+  it.each(["I have a question about the schedule", "I got 3 invoices to send", "What's the schedule?"])(
+    "finds no team in %j", (text) => {
+      expect(parseTeam(text)).toBeUndefined();
+    });
+
+  it("reads days off, elliptical follow-ons, manager cover and \"starting now\"", () => {
+    const profile = seedOf(connection.companyId).profile;
+    const plan = planTeamSchedule(LIVE_TEAM_MESSAGE, ["A", "B", "C"], profile, FIXED_NOW);
+    expect(Object.fromEntries(plan.off)).toEqual({ A: ["tuesday"], B: ["thursday"], C: ["friday"] });
+    expect(plan.only.size).toBe(0);
+    expect(plan).toMatchObject({ managerCovers: true, weekStart: "2026-11-18", periodEnd: "2026-11-24" });
+  });
+});
+
+describe("Crunch Tutor manager over iMessage", () => {
+  it("loads the Crunch Tutor profile into the prompt and answers pricing from it", async () => {
+    const api = await manager([
+      callTools(["get_company_profile", { topic: "pricing" }]),
+      say("Individual tutoring is $50/hour."),
+    ]);
+    const reply = await api.send("How much is test prep?");
+    expect(reply).toMatch(/\$65\/hour/);
+    expect(api.llm.requests[0].messages[0].content).toContain("Crunch Tutor");
+  });
+
+  it("adds tasks right away, defaults to the manager, and lists them back without the model", async () => {
+    const api = await manager([
+      callTools(["create_ticket", { title: "Follow up on unpaid invoices", assignee: "me", dueDate: "2026-11-20" }]),
+      say("Done!"),
+      callTools(["create_ticket", { title: "Find a substitute tutor for Saturday", assignee: "Jamie Fox" }]),
+      say("Added."),
+    ]);
+    const first = await api.send("Add a task to follow up on unpaid invoices by Friday");
+    expect(first).not.toMatch(confirmation);
+    expect(first).toBe("Added task #1 “Follow up on unpaid invoices” for you, due 2026-11-20. Status: open.");
+    const second = await api.send("Add a task for Jamie Fox to find a substitute tutor for Saturday");
+    expect(second).toBe("Added task #2 “Find a substitute tutor for Saturday” for Jamie Fox. Status: open.");
+    expect(await api.tickets()).toHaveLength(2);
+    const modelTurns = api.llm.callCount;
+
+    expect(await api.send("What tasks do I have?")).toBe(
+      "You have 1 open task:\n#1 Follow up on unpaid invoices (due 2026-11-20)");
+    const all = await api.send("What tasks are open?");
+    expect(all).toBe([
+      "There are 2 open tasks:",
+      "#1 Follow up on unpaid invoices – you (due 2026-11-20)",
+      "#2 Find a substitute tutor for Saturday – Jamie Fox",
+    ].join("\n"));
+    expect(await api.send("What tasks does Jamie have?")).toBe(
+      "Jamie has 1 open task:\n#2 Find a substitute tutor for Saturday – Jamie Fox");
+    expect(api.llm.callCount).toBe(modelTurns);
+  });
+
+  // Live failure 2026-11-23: the model's call was right, but "in two days" failed the due-date
+  // guard and every follow-up ("8:00", "yes please", "make the task") was refused.
+  it("creates a task due \"in two days\" on the first try", async () => {
+    const api = await manager([
+      callTools(["create_ticket", { title: "Pay students", assignee: "me", dueDate: "2026-11-20" }]),
+      say("Done."),
+    ]);
+    expect(await api.send("can you create a task for me due in two day to pay students.")).toBe(
+      "Added task #1 “Pay students” for you, due 2026-11-20. Status: open.");
+  });
+
+  it.each(["8:00", "yes please", "no not right now make the task", "yes i would like you to proceed"])(
+    "accepts the follow-up %j to a task request after the assistant asked a question", async (followUp) => {
+      const api = await manager([
+        say("Sure. What time should it be due?"),
+        callTools(["create_ticket", { title: "Pay students", assignee: "me", dueDate: "2026-11-20", dueTime: "08:00" }]),
+        say("Created."),
+      ]);
+      await api.send("can you create a task for me due in two days to pay students");
+      expect(await api.send(followUp)).toBe("Added task #1 “Pay students” for you, due 2026-11-20 at 08:00. Status: open.");
+      expect(await api.tickets()).toHaveLength(1);
+    });
+
+  it("still refuses after the manager declines", async () => {
+    const api = await manager([
+      say("What time should it be due?"),
+      callTools(["create_ticket", { title: "Pay students", assignee: "me" }]),
+      say("Created."),
+    ]);
+    await api.send("create a task to pay students");
+    expect(await api.send("never mind")).not.toMatch(/Added task/);
+    expect(await api.tickets()).toEqual([]);
+  });
+
+  // Live failure 2026-11-23: a stale CONFIRM code, and a team of A, B and C that wasn't on the roster.
+  it("schedules a team described in one text right away, with the manager covering days off", async () => {
+    const api = await manager([]);
+    const reply = await api.send(LIVE_TEAM_MESSAGE);
+    expect(reply).not.toMatch(confirmation);
+    expect(reply.split("\n")).toEqual([
+      "Here’s the schedule for Wed 11-18 to Tue 11-24 (draft #1):",
+      "Wed 11-18 15:00–21:00: A, B and C",
+      "Thu 11-19 15:00–21:00: A and C + you (covering B)",
+      "Fri 11-20 15:00–21:00: A and B + you (covering C)",
+      "Sat 11-21 09:00–17:00: A, B and C",
+      "Sun 11-22 09:00–17:00: A, B and C",
+      "Mon 11-23 15:00–21:00: A, B and C",
+      "Tue 11-24 15:00–21:00: B and C + you (covering A)",
+      "Text “what’s the schedule” anytime to see it again.",
+    ]);
+    expect(api.llm.callCount).toBe(0);
+    const [draft] = await api.rt.services.scheduling.listDrafts(api.ctx);
+    expect(draft).toMatchObject({ id: 1, weekStart: "2026-11-18", result: { validation: { valid: true } } });
+    expect(await api.rt.services.scheduling.validateDraft(api.ctx, 1)).toMatchObject({ validation: { valid: true } });
+    expect(await api.send("who's working thursday?")).toBe(
+      "Staffing draft #1 for 2026-11-19:\nShift, 15:00–21:00: A, C\n1 shift(s) have open positions.");
+
+    // The team is remembered for the next request.
+    const next = await api.send("make next week's schedule, b is off monday");
+    expect(next).toContain("Here’s the schedule for Mon 11-23 to Sun 11-29 (draft #2):");
+    expect(next).toContain("Mon 11-23 15:00–21:00: A and C (B off, 1 open spot)");
+    expect(next).toContain("Want to cover the open spots yourself?");
+  }, 20_000);
+
+  it("remembers a team mentioned without a schedule request", async () => {
+    const api = await manager([]);
+    expect(await api.send("i got 2 employees maya and jordan")).toBe(
+      "Got it, your team is Maya, Jordan. Text “make this week’s schedule” and tell me who’s off which day.");
+  });
+
+  it("refuses a task whose title the manager never said", async () => {
+    const api = await manager([
+      callTools(["create_ticket", { title: "Order new whiteboards", assignee: "me" }]),
+      say("I added it."),
+    ]);
+    const reply = await api.send("Add a task to call the Johnson parents");
+    expect(reply).not.toMatch(/Added task/);
+    expect(await api.tickets()).toEqual([]);
+  });
+
+  it("says there's no schedule yet, drafts one with the solver right away, then reads it back", async () => {
+    const api = await manager([
+      callTools(["generate_schedule", { weekStart: NEXT_MONDAY }]),
+      say("Schedule saved."),
+    ]);
+    expect(await api.send("What's the schedule?")).toMatch(/no saved schedule yet/i);
+
+    const made = await api.send("Make next week's schedule");
+    expect(made).not.toMatch(confirmation);
+    expect(made).toMatch(/Draft #1 covers 2026-11-23 through 2026-11-29/);
+    const [draft] = await api.rt.services.scheduling.listDrafts(api.ctx);
+    expect(draft).toMatchObject({ weekStart: NEXT_MONDAY, result: { status: "feasible", draftStatus: "complete" } });
+    const seed = seedOf(connection.companyId);
+    expect(findViolations(seed.employees, buildWeekShifts(seed.shiftTemplates, NEXT_MONDAY), draft.result)).toEqual([]);
+
+    const week = await api.send("What's the schedule?");
+    expect(week.split("\n")[0]).toBe(`Staffing draft #${draft.id}, ${NEXT_MONDAY} to 2026-11-29:`);
+    expect(week).toContain("Mon 11-23 15:00–21:00 Weekday sessions:");
+    expect(week).toContain("Sun 11-29 09:00–17:00 Weekend sessions:");
+
+    const saturday = draft.result.assignments.find((shift) => shift.date === "2026-11-28")!;
+    const onSaturday = await api.send("Who's working Saturday?");
+    expect(onSaturday).toBe(`Staffing draft #${draft.id} for 2026-11-28:\nWeekend sessions, 09:00–17:00: ${saturday.employeeNames.join(", ")}`);
+    expect(await api.send("When am I working?")).toMatch(/You have no shifts/);
+    expect(await api.send("What's the schedule tomorrow?")).toMatch(/covers 2026-11-23 to 2026-11-29, not 2026-11-19/);
+  }, 20_000);
+});

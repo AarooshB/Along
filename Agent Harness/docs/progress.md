@@ -8,4 +8,6 @@ The initial TypeScript search supported same-day shifts and used one hours cap p
 - [Verification commands](testing-strategy.md)
 - [Live model results and limitations](scheduling-evaluation.md)
 
+Texts now arrive over iMessage. The [channel](imessage-channel.md) files and closes tasks from DMs and the group chat, and builds schedules from staff texts. [Long-term memory](memory.md) keeps every conversation, consolidates it into dated facts with corrections and expiry, and gives the model recent context and search. It applies per-message privacy.
+
 The solver evaluates the supplied planning period and machine-readable policies. Additional integration is needed for carried-in shifts, labor rules that are still prose, formal production authentication, and any publishing workflow.

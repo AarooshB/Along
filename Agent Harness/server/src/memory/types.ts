@@ -1,0 +1,103 @@
+/**
+ * Long-term memory, modelled on Instinct's design (docs/memory.md):
+ *
+ *   1. transcript  – every text in every conversation, kept verbatim (channel_messages)
+ *   2. records     – dated facts grouped into records with id, type, aliases and [[links]]
+ *   3. digests     – one summary per conversation per day; older messages are compacted into them
+ *   4. profile     – an index of the records, injected into every turn
+ *
+ * A background consolidation job ("dreaming") is the only writer of records and digests.
+ * The agent reads memory (profile in the prompt, search_memory tool) and never writes it.
+ *
+ * Every fact carries the audience of the conversation it came from, so a staff member's
+ * DM is never shown to their coworkers:
+ *   company           – said in a group chat everyone in the company is in
+ *   managers          – said by a manager in a DM
+ *   person:<employee> – said in that employee's DM (visible to them and to managers)
+ */
+export type Audience = "company" | "managers" | `person:${string}`;
+
+export const MEMORY_TYPES = ["person", "preference", "fact", "decision", "workstream"] as const;
+export type MemoryType = (typeof MEMORY_TYPES)[number];
+
+export const FACT_KINDS = ["availability", "preference", "personal", "decision", "operations", "correction"] as const;
+export type FactKind = (typeof FACT_KINDS)[number];
+
+export interface MemoryFact {
+  id: string;
+  kind: FactKind;
+  /** Grounded: either the speaker's own words or a rule-parsed description of them. */
+  text: string;
+  /** Lowercase match keys (weekdays, dates, topic words). A newer fact with an overlapping key supersedes. */
+  keys: string[];
+  /** Local date the fact was stated (YYYY-MM-DD). Newer beats older. */
+  statedOn: string;
+  audience: Audience;
+  status: "current" | "superseded" | "expired";
+  /** The fact stops being true after this date (e.g. "out this weekend"); it is then expired. */
+  validUntil?: string;
+  /** Id of the fact that corrected this one. Corrections are kept, not overwritten. */
+  supersededBy?: string;
+  source: { conversationId: string; messageId: string; speaker: string; quote: string };
+}
+
+export interface MemoryRecord {
+  id: string;
+  companyId: string;
+  type: MemoryType;
+  title: string;
+  /** Keyword recall: search matches aliases first (Instinct uses keyword search, not vectors). */
+  aliases: string[];
+  /** Roster employee the record is about, if any. */
+  subjectEmployeeId?: string;
+  /** [[id]] links to related records. */
+  links: string[];
+  facts: MemoryFact[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ChatType = "dm" | "group";
+
+export interface TranscriptInput {
+  channel: string;
+  conversationId: string;
+  chatType: ChatType;
+  messageId: string;
+  senderKind: "person" | "assistant";
+  senderUserId?: string;
+  senderRole?: "manager" | "employee";
+  employeeId?: string;
+  senderName: string;
+  text: string;
+  sentAt: string;
+  audience: Audience;
+}
+
+export interface TranscriptMessage extends TranscriptInput {
+  seq: number;
+  companyId: string;
+}
+
+export interface Digest {
+  companyId: string;
+  conversationId: string;
+  date: string;
+  audience: Audience;
+  summary: string;
+  messageCount: number;
+  updatedAt: string;
+}
+
+export interface ConsolidationReport {
+  companyId: string;
+  conversations: number;
+  messages: number;
+  recordsTouched: string[];
+  factsAdded: number;
+  factsSuperseded: number;
+  factsExpired: number;
+  factsRejected: number;
+  digestsWritten: number;
+  modelErrors: string[];
+}

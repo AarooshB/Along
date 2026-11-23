@@ -32,6 +32,8 @@ SCHEDULING_API_URL=http://127.0.0.1:8001 npm run dev
 
 Open [the playground](http://localhost:5173). The standalone solver's [health endpoint](http://127.0.0.1:8001/health) and [OpenAPI UI](http://127.0.0.1:8001/docs) are available when it is running. The direct tool runner and Schedule Planner also work when Ollama is offline.
 
+To start the solver, API and web together on ports 8001, 3002 and 5174, run `npm run dev:imessage`.
+
 Set shell variables or copy [.env.example](.env.example) to `.env` for the harness. The solver reads `SCHEDULING_API_KEY` from its process environment if configured. The harness uses `SCHEDULING_API_URL` and `SCHEDULING_API_TIMEOUT_MS` for the solver connection. The playground uses testing identities and binds to loopback by default.
 
 ## Use the playground
@@ -39,7 +41,7 @@ Set shell variables or copy [.env.example](.env.example) to `.env` for the harne
 1. Select a company and a manager identity. The three demo companies have separate rosters and staffing policies.
 2. In **Playground**, ask Qwen to generate next week's schedule. You can add constraints such as “Theo can't work Tuesday, and Sam can only work mornings” for Harbor Lane Café.
 3. To build a schedule from staff texts, paste a group thread into chat, for example `Maya: I can't do Saturday` lines, or use **Schedule Planner → From text messages**.
-4. Open **Playground → iMessage** to text the assistant as a staff member or manager, by DM or in the staff group chat. Availability texts are collected per company. A manager can then text “make next week's schedule from the staff texts”. Problem reports become tickets. See [iMessage channel](docs/imessage-channel.md) to connect a real iPhone through Photon.
+4. Open the **iMessage** tab to text the assistant as a staff member or manager, by DM or in the staff group chat. Availability texts are collected per company. A manager can then text “make next week's schedule from the staff texts”. Problem reports in a DM or the group become tasks, and “fixed it” closes them. Conversations are saved, and the assistant remembers what people said across days, with corrections and privacy between DMs. See [iMessage channel](docs/imessage-channel.md) to connect a real iPhone through Photon, and [long-term memory](docs/memory.md).
 5. Open **Schedule Planner** to see the draft calendar, assigned staff, gaps, employee hours, and solver timing. Expand the execution trace to see the validated tool arguments and solver exchange.
 6. Set dates or expand **Availability and coverage** to change a staff member's availability or a shift's headcount for the next draft. Use **Validate draft** to check a saved draft against its original inputs.
 7. Use **Run with JSON** to run the scheduling tool directly or [call FastAPI](docs/scheduling-api.md) with the complete problem. For a shortage, set a known shift's headcount above the available roster, then generate an incomplete draft.
@@ -66,5 +68,6 @@ The Python tests cover the solver and FastAPI. Vitest starts a temporary solver,
 - [Testing strategy](docs/testing-strategy.md)
 - [Schedules from text messages](docs/schedule-intake.md)
 - [iMessage channel](docs/imessage-channel.md)
+- [Long-term memory](docs/memory.md)
 - [Live Qwen evaluation](docs/scheduling-evaluation.md)
 - [Progress and remaining limits](docs/progress.md)

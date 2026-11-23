@@ -25,8 +25,10 @@ import { createIntakeService, type IntakeService } from "./scheduling/intake/ser
 import { registerDefaultTools, type Services } from "./tools";
 import { checkSchedulingReply } from "./tools/scheduleTool";
 import { focusScheduleTools } from "./tools/scheduleFromMessagesTool";
+import { focusTicketTools } from "./tools/ticketTools";
 import { ImessageGateway } from "./channels/imessageGateway";
 import { SqliteStaffTextStore, type StaffTextStore } from "./channels/staffTexts";
+import { LongTermMemory } from "./memory";
 
 export interface ChatRequest {
   /** Authenticated user id (Photon: resolved from the sender's phone number; playground: a testing identity). */
@@ -55,6 +57,10 @@ export interface Runtime {
   imessage: ImessageGateway;
   /** Staff availability texts collected from the text channel (company-scoped). */
   staffTexts: StaffTextStore;
+  /** Long-term memory (transcripts, consolidated facts, digests), or undefined when MEMORY=off. */
+  memory?: LongTermMemory;
+  /** Start the periodic consolidation timer (server only; tests call memory.consolidate()). */
+  startMemoryJobs(): () => void;
   /** Present when the mock adapters are in use (playground-only features). */
   local?: { directory: LocalDirectory; profiles: SqliteCompanyProfileService };
   /** The single entry point for any interaction channel (HTTP playground, Photon, tests). */
@@ -72,6 +78,8 @@ export interface RuntimeOverrides {
   clock?: () => Date;
   services?: Partial<Services>;
   onTrace?: (sessionId: string, e: TraceEvent) => void;
+  /** Consolidate memory automatically after each text (default: on, except under vitest). */
+  memoryAutoConsolidate?: boolean;
 }
 
 export function createLocalServices(
@@ -138,11 +146,23 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
   });
   applyContactOverrides(local.directory, config.imessage.contacts);
   const staffTexts = new SqliteStaffTextStore(db, clock);
+  const memory = config.memory.enabled
+    ? new LongTermMemory({
+        db,
+        employees: services.employees,
+        companyProfile: services.companyProfile,
+        defaultTimezone: config.defaultTimezone,
+        clock,
+        autoConsolidate: overrides.memoryAutoConsolidate ?? !process.env.VITEST,
+        log: config.traceLog ? (line) => console.log(`[memory] ${line}`) : undefined,
+      })
+    : undefined;
   const registry = registerDefaultTools(new ToolRegistry(), services, {
     profileMode: config.profileContextMode,
     defaultTimezone: config.defaultTimezone,
     intake,
     staffTexts,
+    memory: memory?.recall,
   });
 
   const harness = new AgentHarness({
@@ -152,7 +172,8 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     maxIterations: config.maxIterations,
     llmRetries: config.llmRetries,
     checkToolReply: checkSchedulingReply,
-    focusTools: focusScheduleTools,
+    // Scheduling routing first (pasted threads, staff texts), then task texts (report / resolve).
+    focusTools: (input) => focusScheduleTools(input) ?? focusTicketTools(input),
     projectUserMessage: projectScheduleThread,
     // Budget serialized bytes conservatively and leave room for completion tokens.
     promptBudgetBytes: config.ollama.numCtx * 1.5,
@@ -162,6 +183,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
       defaultTimezone: config.defaultTimezone,
       profileMode: config.profileContextMode,
       employees: services.employees,
+      memory,
     }),
     onTrace: overrides.onTrace ?? (config.traceLog ? logTrace : undefined),
   });
@@ -173,6 +195,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     companyProfile: services.companyProfile,
     harness,
     staffTexts,
+    memory,
     clock,
     wakeWord: config.imessage.wakeWord,
     defaultTimezone: config.defaultTimezone,
@@ -195,6 +218,18 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     harness,
     imessage,
     staffTexts,
+    memory,
+    startMemoryJobs() {
+      if (!memory) return () => {};
+      const companies = () => (db.prepare(`SELECT DISTINCT company_id FROM channel_messages`).all() as { company_id: string }[]).map((r) => r.company_id);
+      const tick = () => {
+        for (const id of companies()) memory.consolidate(id).catch((err) => console.error(`[memory] ${id}: ${String(err)}`));
+      };
+      tick();
+      const timer = setInterval(tick, Math.max(1, config.memory.consolidateEveryMinutes) * 60_000);
+      timer.unref?.();
+      return () => clearInterval(timer);
+    },
     clock,
     local: { directory: local.directory, profiles: local.profiles },
     resolveActor,
@@ -204,7 +239,21 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     }),
     async chat(req) {
       const actor = await resolveActor(req.userId);
-      return harness.handleMessage({ sessionId: req.sessionId, actor, text: req.message, messageId: req.messageId });
+      const result = await harness.handleMessage({ sessionId: req.sessionId, actor, text: req.message, messageId: req.messageId });
+      // Playground chats are remembered too (as a DM with the assistant), so facts said there carry over.
+      if (memory && !result.replayed) {
+        memory.recordExchange({
+          actor,
+          channel: "playground",
+          conversationId: `playground:${req.sessionId}`,
+          chatType: "dm",
+          messageId: req.messageId ?? result.turnId,
+          text: req.message,
+          sentAt: clock().toISOString(),
+          reply: result.failed ? null : result.reply,
+        });
+      }
+      return result;
     },
     async resetChat(userId, sessionId) {
       const actor = await resolveActor(userId);

@@ -1,0 +1,98 @@
+/** Long-term memory: one object the composition root wires into channels, context and tools. */
+import type { Actor, CompanyProfileService, EmployeeDirectory } from "../contracts";
+import type { DB } from "../local/db";
+import { MemoryConsolidator } from "./consolidate";
+import { MemoryRecall, type RecallLimits, DEFAULT_RECALL_LIMITS } from "./recall";
+import { MemoryStore } from "./store";
+import { TranscriptStore } from "./transcript";
+import type { ChatType } from "./types";
+import { audienceOf } from "./visibility";
+
+export const ASSISTANT_NAME = "Along";
+
+export class LongTermMemory {
+  readonly transcript: TranscriptStore;
+  readonly store: MemoryStore;
+  readonly recall: MemoryRecall;
+  readonly consolidator: MemoryConsolidator;
+
+  constructor(deps: {
+    db: DB;
+    employees: EmployeeDirectory;
+    companyProfile: CompanyProfileService;
+    defaultTimezone: string;
+    clock: () => Date;
+    limits?: RecallLimits;
+    /** Consolidate shortly after each text (default). Tests turn it off and call consolidate(). */
+    autoConsolidate?: boolean;
+    log?: (line: string) => void;
+  }) {
+    this.transcript = new TranscriptStore(deps.db);
+    this.store = new MemoryStore(deps.db);
+    this.recall = new MemoryRecall(this.transcript, this.store, deps.limits ?? DEFAULT_RECALL_LIMITS);
+    this.consolidator = new MemoryConsolidator({ ...deps, transcript: this.transcript, store: this.store });
+    this.auto = deps.autoConsolidate ?? true;
+    this.clock = deps.clock;
+  }
+
+  private readonly auto: boolean;
+  private readonly clock: () => Date;
+
+  /**
+   * Save one text and, if the assistant answered, its reply. Identity fields come from the trusted
+   * actor only. Duplicate deliveries (same messageId) are stored once.
+   */
+  recordExchange(input: {
+    actor: Actor;
+    channel: string;
+    conversationId: string;
+    chatType: ChatType;
+    messageId: string;
+    text: string;
+    sentAt: string;
+    reply?: string | null;
+  }): void {
+    const { actor } = input;
+    const audience = audienceOf(input.chatType, actor);
+    const base = { channel: input.channel, conversationId: input.conversationId, chatType: input.chatType, audience };
+    this.transcript.record(actor.companyId, {
+      ...base,
+      messageId: input.messageId,
+      senderKind: "person",
+      senderUserId: actor.userId,
+      senderRole: actor.role === "manager" ? "manager" : "employee",
+      ...(actor.employeeId ? { employeeId: actor.employeeId } : {}),
+      senderName: actor.displayName.replace(/\s*\(.*\)\s*$/, ""),
+      text: input.text,
+      sentAt: input.sentAt,
+    });
+    if (input.reply) {
+      this.transcript.record(actor.companyId, {
+        ...base,
+        messageId: `reply:${input.messageId}`,
+        senderKind: "assistant",
+        senderName: ASSISTANT_NAME,
+        text: input.reply,
+        sentAt: new Date(Math.max(this.clock().getTime(), Date.parse(input.sentAt))).toISOString(),
+      });
+    }
+    if (this.auto) this.consolidator.schedule(actor.companyId);
+  }
+
+  consolidate(companyId: string) {
+    return this.consolidator.run(companyId);
+  }
+
+  /** Recompute all records and digests from the saved transcript (after changing the rules). */
+  async rebuild(companyId: string) {
+    await this.consolidator.flush(companyId);
+    this.store.reset(companyId);
+    return this.consolidator.run(companyId);
+  }
+
+  chatTypeOf(companyId: string, conversationId: string): ChatType | undefined {
+    return this.transcript.list(companyId, conversationId, { limit: 1 })[0]?.chatType;
+  }
+}
+
+export type { MemoryRecall } from "./recall";

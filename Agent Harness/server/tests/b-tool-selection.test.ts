@@ -16,10 +16,10 @@ describe("B tools offered to the model depend on the identity's role", () => {
     await rt.chat({ userId: USERS.cafeManager, sessionId: "m", message: "hi" });
     await rt.chat({ userId: USERS.cafeEmployee, sessionId: "e", message: "hi" });
     expect(llm.requests[0].tools?.map((t) => t.name).sort()).toEqual(
-      ["create_ticket", "generate_schedule", "get_company_profile", "get_schedule", "list_tickets", "schedule_from_messages", "schedule_from_staff_texts", "update_company_profile", "update_ticket", "validate_schedule"],
+      ["create_ticket", "generate_schedule", "get_company_profile", "get_schedule", "list_tickets", "schedule_from_messages", "schedule_from_staff_texts", "search_memory", "update_company_profile", "update_ticket", "validate_schedule"],
     );
     expect(llm.requests[1].tools?.map((t) => t.name).sort()).toEqual(
-      ["create_ticket", "get_company_profile", "get_schedule", "list_tickets", "update_ticket"],
+      ["create_ticket", "get_company_profile", "get_schedule", "list_tickets", "search_memory", "update_ticket"],
     );
   });
 });

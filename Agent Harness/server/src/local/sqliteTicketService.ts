@@ -95,8 +95,10 @@ export class SqliteTicketService implements TicketService {
       if (ctx.actor.role !== "manager") {
         const editsDetails = [input.assignee, input.assigneeEmployeeId, input.dueDate, input.dueTime]
           .some((value) => value !== undefined);
-        if (editsDetails || !ctx.actor.employeeId || ctx.actor.employeeId !== current.assignee_employee_id) {
-          throw new ServiceError("permission_denied", "Employees can change only the status of tickets assigned to them.");
+        const assigned = !!ctx.actor.employeeId && ctx.actor.employeeId === current.assignee_employee_id;
+        const reported = current.created_by === ctx.actor.userId;
+        if (editsDetails || (!assigned && !reported)) {
+          throw new ServiceError("permission_denied", "Employees can change only the status of tickets assigned to them or that they reported.");
         }
       }
 

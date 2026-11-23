@@ -8,5 +8,7 @@ Read [architecture](docs/architecture.md) and [tool contracts](docs/tool-contrac
 - Keep hard constraints in the CP-SAT model and the independent validator. Treat full, incomplete, timeout and error outcomes explicitly.
 - Use SQLite `schedule_drafts` through the Action adapter for draft persistence. Keep the Python service stateless.
 - Preserve testing identities, ticket behavior, and the existing dashboard entry points when extending the planner.
+- Long-term memory ([memory](docs/memory.md)): the consolidation job is its only writer and the agent only reads it. Keep extraction deterministic and grounded, and filter every read by audience with `canSee()`. After changing extraction rules, rebuild with `POST /api/memory/consolidate?rebuild=1`.
+- Route iMessage texts in code (`ImessageGateway`, `focusTicketTools`, `focusScheduleTools`), not with prompt wording. Add a test in `server/tests/i-imessage-channel.test.ts` or `j-memory.test.ts` for every live failure.
 
 Set up the native Python virtual environment and Node dependencies using the [README](README.md). Run `npm run test:solver`, `npm test`, `npm run typecheck`, and `npm run build:web`. Run `npm run benchmark:scheduling -- <label>` with Ollama and the standalone service up after changing scheduling prompts or tool schemas.

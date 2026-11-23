@@ -11,8 +11,14 @@
  *        │     → DM: deterministic acknowledgement of what was understood (no LLM)
  *        │     → group: silent unless the bot is addressed ("Along, ...")
  *        │
+ *        ├─ group text that reports a problem or says a task is done ("the dishwasher is leaking",
+ *        │     "fixed the dishwasher") → the agent, even unaddressed, so tasks stay up to date
+ *        │
  *        └─ anything else (tickets, questions, manager requests) → the normal agent loop,
  *              same tools, permissions and guards as the playground chat.
+ *
+ * Every text from a known sender and every reply is saved to the transcript (long-term memory),
+ * so the next turn — and the next day — sees the conversation (see docs/memory.md).
  *
  * Managers texting in a DM always reach the agent: their messages are instructions
  * ("make next week's schedule from the staff texts", "Sam can't work Saturday"), not availability.
@@ -24,6 +30,9 @@ import type { AgentTurnResult } from "../harness/types";
 import { classifyStaffText, describeForSender, type StaffTextReading } from "./classifyStaffText";
 import { maskPhone, normalizePhone } from "./phone";
 import type { StaffTextStore } from "./staffTexts";
+import type { LongTermMemory } from "../memory";
+import { isCorrection } from "../memory/extract";
+import { STAFF_TEXT_LOOKBACK_DAYS } from "../tools/scheduleFromStaffTextsTool";
 
 export const imessageInboundSchema = z.strictObject({
   /** Provider conversation (Photon space) id. One agent session per conversation and sender. */
@@ -66,6 +75,8 @@ export interface ImessageGatewayOptions {
   companyProfile: CompanyProfileService;
   harness: AgentHarness;
   staffTexts: StaffTextStore;
+  /** Long-term memory: transcript of every conversation + consolidated facts. Optional. */
+  memory?: LongTermMemory;
   clock: () => Date;
   /** Word that addresses the assistant in a group chat ("Along, who's on Friday?"). */
   wakeWord?: string;
@@ -80,6 +91,10 @@ export const UNKNOWN_SENDER_REPLY =
 const TASK_HINT =
   /\b(broken|broke|leak\w*|fix|repair|ticket|task|remind\w*|clean\w*|restock|order|out of|ran out|spill\w*|not working|stopped working)\b/i;
 
+/** In a group chat, these go to the assistant even when it isn't addressed: a problem report or a finished task. */
+const GROUP_TASK_HINT =
+  /\b(broken|broke|leak(?:s|ing|y)?|jammed|not working|stopped working|ran out of|run out of|we(?:'re| are) out of|spill(?:ed)?|fixed|repaired|restocked|took care of|(?:is|are) done|all done|finished (?:the|cleaning|restocking|fixing)|task|ticket|remind (?:me|us|everyone))\b/i;
+
 export class ImessageGateway {
   private readonly wake: RegExp;
 
@@ -90,6 +105,27 @@ export class ImessageGateway {
 
   async handle(raw: ImessageInbound): Promise<ImessageOutcome> {
     const msg = imessageInboundSchema.parse(raw);
+    const outcome = await this.route(msg);
+    if (outcome.sender.known && this.opts.memory) {
+      try {
+        this.opts.memory.recordExchange({
+          actor: outcome.sender.actor,
+          channel: "imessage",
+          conversationId: msg.conversationId,
+          chatType: msg.chatType,
+          messageId: msg.messageId,
+          text: msg.text,
+          sentAt: msg.sentAt ? new Date(msg.sentAt).toISOString() : this.opts.clock().toISOString(),
+          reply: outcome.reply,
+        });
+      } catch (err) {
+        this.log(`memory: could not save the exchange: ${String(err)}`);
+      }
+    }
+    return outcome;
+  }
+
+  private async route(msg: z.infer<typeof imessageInboundSchema>): Promise<ImessageOutcome> {
     const handle = normalizePhone(msg.sender) ?? msg.sender;
     const sentAt = msg.sentAt ? new Date(msg.sentAt).toISOString() : this.opts.clock().toISOString();
     const actor = this.opts.identities.resolvePhone ? await this.opts.identities.resolvePhone(handle) : null;
@@ -104,7 +140,8 @@ export class ImessageGateway {
     }
     const sender = { known: true as const, handle, actor };
 
-    const addressed = msg.chatType === "dm" || this.wake.test(msg.text);
+    const wakeWord = this.wake.test(msg.text);
+    const addressed = msg.chatType === "dm" || wakeWord || GROUP_TASK_HINT.test(msg.text);
     const text = msg.chatType === "group" ? msg.text.replace(this.wake, "").trim() || msg.text : msg.text;
     const managerDm = actor.role === "manager" && msg.chatType === "dm";
 
@@ -123,6 +160,8 @@ export class ImessageGateway {
     if (reading && staffText?.recorded) {
       const ack = acknowledgement(actor, reading);
       if (!TASK_HINT.test(text)) {
+        // In a group, an availability text that isn't addressed to the assistant is saved quietly.
+        if (msg.chatType === "group" && !wakeWord) return { reply: null, route: "group_observed", sender, staffText };
         return { reply: ack, route: "staff_text_ack", sender, staffText };
       }
       // "I can't do Saturday, and the dishwasher is leaking": acknowledge the availability and
@@ -156,7 +195,10 @@ export class ImessageGateway {
     const profile = await this.opts.companyProfile.getCompanyProfile(ctx).catch(() => null);
     const timezone = profile?.timezone ?? this.opts.defaultTimezone ?? "UTC";
     const reading = await classifyStaffText({ text, sentAt, actor, speaker, roster, timezone, now: this.opts.clock() });
-    if (!reading.schedulingRelated) return undefined;
+    // "Actually I can work Saturday after all" states nothing new, but it cancels an earlier text:
+    // save it with the others so the schedule intake sees the late correction.
+    const correction = !reading.schedulingRelated && isCorrection(text) && this.hasRecentStaffText(actor.companyId, speaker.id, sentAt);
+    if (!reading.schedulingRelated && !correction) return undefined;
 
     const { duplicate } = this.opts.staffTexts.record(actor.companyId, {
       channel: "imessage",
@@ -169,7 +211,7 @@ export class ImessageGateway {
       chatType: msg.chatType,
     });
     return {
-      reading,
+      reading: correction ? { ...reading, correction: true } : reading,
       staffText: {
         recorded: true,
         duplicate,
@@ -183,6 +225,11 @@ export class ImessageGateway {
     };
   }
 
+  private hasRecentStaffText(companyId: string, employeeId: string, sentAt: string): boolean {
+    const from = new Date(Date.parse(sentAt) - STAFF_TEXT_LOOKBACK_DAYS * 86_400_000).toISOString();
+    return this.opts.staffTexts.list(companyId, { from, to: sentAt }).some((t) => t.employeeId === employeeId);
+  }
+
   private log(line: string) {
     this.opts.log?.(line);
   }
@@ -192,8 +239,11 @@ export class ImessageGateway {
  * Deterministic reply to a staff availability text. It states only what the rules read and
  * makes no promise about the schedule: the manager's run decides.
  */
-export function acknowledgement(actor: Actor, reading: StaffTextReading): string {
+export function acknowledgement(actor: Actor, reading: StaffTextReading & { correction?: boolean }): string {
   const first = actor.displayName.replace(/\s*\(.*\)\s*$/, "").split(/\s+/)[0] || "there";
+  if (reading.correction && !reading.constraints.length) {
+    return `Got it, ${first}. I've noted the change to what you said earlier; your manager will see it when the next schedule is made.`;
+  }
   const describe = (status: string) =>
     reading.constraints.filter((c) => c.status === status).map((c) => describeForSender(c, actor.employeeId));
   const applied = describe("apply");

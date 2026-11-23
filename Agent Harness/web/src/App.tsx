@@ -105,6 +105,11 @@ export function App() {
     refreshData(userId);
   }, [userId, refreshData]);
 
+  // Texts (iMessage studio or a real phone) change tickets and drafts on the server: reload on every view switch.
+  useEffect(() => {
+    refreshData(activeUser.current);
+  }, [view, refreshData]);
+
   function switchCompany(companyId: string) {
     const ids = identities.filter((i) => i.companyId === companyId);
     const sameRole = ids.find((i) => i.role === actor?.role) ?? ids[0];

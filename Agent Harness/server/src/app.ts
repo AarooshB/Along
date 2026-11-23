@@ -19,6 +19,7 @@ import { looksLikeThread } from "./scheduling/intake/transcript";
 import { analyzeBodySchema, generateBodySchema } from "./scheduling/intake/service";
 import { timingSafeEqual } from "node:crypto";
 import { imessageInboundSchema } from "./channels/imessageGateway";
+import { canSee } from "./memory/visibility";
 
 const chatBody = z.object({
   userId: z.string().min(1).max(100),
@@ -271,6 +272,55 @@ export function createApp(rt: Runtime) {
       return;
     }
     res.json(rt.staffTexts.list(actor.companyId, { limit: 100 }));
+  });
+
+  // ── Long-term memory (read-only views; see docs/memory.md) ──
+  const viewerOf = (actor: { companyId: string; role: string; employeeId?: string }) =>
+    ({ companyId: actor.companyId, role: actor.role, employeeId: actor.employeeId });
+
+  /** Saved text conversations the identity may see (managers: all of the company's). */
+  app.get("/api/conversations", async (req, res) => {
+    const actor = await actorOf(req);
+    if (!rt.memory) return void res.json([]);
+    const prefix = typeof req.query.prefix === "string" ? req.query.prefix : "";
+    res.json(rt.memory.transcript.conversations(actor.companyId)
+      .filter((c) => c.conversationId.startsWith(prefix) && canSee(viewerOf(actor), c.audience)));
+  });
+
+  /** One conversation's saved messages, oldest first (newest `limit`). */
+  app.get("/api/conversations/:id/messages", async (req, res) => {
+    const actor = await actorOf(req);
+    if (!rt.memory) return void res.json([]);
+    const limit = Math.min(Number(req.query.limit) || 200, 1000);
+    res.json(rt.memory.transcript.list(actor.companyId, String(req.params.id), { limit })
+      .filter((m) => canSee(viewerOf(actor), m.audience)));
+  });
+
+  /** Remembered facts and digests the identity may see. */
+  app.get("/api/memory", async (req, res) => {
+    const actor = await actorOf(req);
+    if (!rt.memory) return void res.json({ enabled: false, records: [], digests: [] });
+    const viewer = viewerOf(actor);
+    const records = rt.memory.store.listRecords(actor.companyId)
+      .map((r) => ({ ...r, facts: r.facts.filter((f) => canSee(viewer, f.audience)) }))
+      .filter((r) => r.facts.length);
+    const digests = rt.memory.store.listDigests(actor.companyId, { limit: 30 }).filter((d) => canSee(viewer, d.audience));
+    res.json({ enabled: true, records, digests });
+  });
+
+  app.get("/api/memory/search", async (req, res) => {
+    const actor = await actorOf(req);
+    if (!rt.memory) return void res.json({ terms: [], records: [], messages: [] });
+    res.json(rt.memory.recall.search(viewerOf(actor), String(req.query.q ?? "")));
+  });
+
+  /** Run the consolidation job now (managers). It also runs after each text and on a timer. */
+  app.post("/api/memory/consolidate", async (req, res) => {
+    const actor = await actorOf(req);
+    if (actor.role !== "manager") return void res.status(403).json({ error: "Only managers can run memory consolidation." });
+    if (!rt.memory) return void res.status(404).json({ error: "Long-term memory is off (MEMORY=off)." });
+    const rebuild = req.query.rebuild === "1" || req.body?.rebuild === true;
+    res.json(await (rebuild ? rt.memory.rebuild(actor.companyId) : rt.memory.consolidate(actor.companyId)));
   });
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {

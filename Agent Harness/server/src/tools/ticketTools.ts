@@ -77,7 +77,7 @@ export function createTicketTools(deps: TicketToolDeps) {
     name: "update_ticket",
     description:
       "Change an existing ticket of the current company: status (open, in_progress, done), assignee, dueDate or dueTime. " +
-      "Needs the ticket number (call list_tickets first if you don't know it). Employees may only change the status of tickets assigned to them.",
+      "Needs the ticket number (call list_tickets first if you don't know it). Employees may only change the status of tickets assigned to them or that they reported.",
     inputSchema: updateTicketSchema,
     mutating: true,
     resultKind: "ticket",
@@ -94,9 +94,13 @@ export function createTicketTools(deps: TicketToolDeps) {
         if (input.assignee !== undefined || input.dueDate !== undefined || input.dueTime !== undefined) {
           throw new ToolPermissionError("Employees can only change the status of a ticket, not its assignee or due date.");
         }
-        if (!ctx.actor.employeeId || current.assigneeEmployeeId !== ctx.actor.employeeId) {
+        // A staff member may close what is assigned to them, and what they reported themselves
+        // ("the dishwasher is fixed" in the group chat closes the ticket they opened).
+        const assignedToThem = !!ctx.actor.employeeId && current.assigneeEmployeeId === ctx.actor.employeeId;
+        const reportedByThem = current.createdBy === ctx.actor.userId;
+        if (!assignedToThem && !reportedByThem) {
           throw new ToolPermissionError(
-            `Ticket #${current.id} is assigned to ${current.assignee}; employees can only update their own tickets.`,
+            `Ticket #${current.id} is assigned to ${current.assignee}; employees can only update tickets assigned to them or that they reported.`,
           );
         }
       }
@@ -163,4 +167,26 @@ export async function resolveAssignee(directory: EmployeeDirectory, sctx: Servic
           `Staff: ${roster.map((e) => `${e.name} (${e.role ?? "staff"})`).join(", ")}. Ask the user who should do it.`,
       );
   }
+}
+
+/** A problem report ("the espresso machine is broken again"). */
+export const PROBLEM_REPORT =
+  /\b(broken|broke|leak(?:s|ing|y)?|jammed|not working|stopped working|won'?t (?:start|turn on|work)|ran out of|run out of|out of stock|we(?:'re| are) out of|spill(?:ed)?)\b/i;
+/** A task finished ("fixed the espresso machine", "restocked the lids"). */
+export const TASK_RESOLVED = /\b(fixed|repaired|restocked|replaced|working again|took care of|all done|finished (?:the|cleaning|restocking|fixing))\b/i;
+
+/**
+ * Deterministic routing for task texts (a code guard, not prompt wording): a problem report only
+ * gets the tools to file it, a "fixed it" only the tools to close it. Without this a small model
+ * may answer a NEW report from memory ("that was already fixed") instead of filing it.
+ */
+export function focusTicketTools({ text, allowedTools }: { text: string; allowedTools: string[] }): string[] | undefined {
+  if (/\?\s*$/.test(text.trim())) return undefined;
+  const keep = (tools: string[]) => {
+    const kept = allowedTools.filter((t) => tools.includes(t));
+    return kept.length ? kept : undefined;
+  };
+  if (TASK_RESOLVED.test(text)) return keep(["list_tickets", "update_ticket"]);
+  if (PROBLEM_REPORT.test(text)) return keep(["create_ticket", "list_tickets"]);
+  return undefined;
 }

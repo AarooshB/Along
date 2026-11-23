@@ -10,6 +10,9 @@ export type { ExtractedConstraint, IntakeMessageInput, IntakeMode, IntakeResult 
 import type { ImessageInbound, ImessageOutcome } from "../../server/src/channels/imessageGateway";
 import type { StaffText } from "../../server/src/channels/staffTexts";
 export type { ImessageInbound, ImessageOutcome, StaffText };
+import type { ConsolidationReport, Digest, MemoryRecord, TranscriptMessage } from "../../server/src/memory/types";
+import type { ConversationSummary } from "../../server/src/memory/transcript";
+export type { ConsolidationReport, ConversationSummary, Digest, MemoryRecord, TranscriptMessage };
 
 /** POST /api/schedules/intake: turn a manager message or a group text thread into scheduling constraints. */
 export interface ScheduleIntakeBody {
@@ -128,6 +131,14 @@ export const api = {
   imessageContacts: (companyId: string) =>
     request<{ phone: string; actor: Actor }[]>(`/api/playground/imessage/contacts?companyId=${encodeURIComponent(companyId)}`).then(ok),
   staffTexts: (userId: string) => request<StaffText[]>("/api/staff-texts", { userId }).then(ok),
+  conversations: (userId: string, prefix = "") =>
+    request<ConversationSummary[]>(`/api/conversations?prefix=${encodeURIComponent(prefix)}`, { userId }).then(ok),
+  conversationMessages: (userId: string, conversationId: string) =>
+    request<TranscriptMessage[]>(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, { userId }).then(ok),
+  memory: (userId: string) =>
+    request<{ enabled: boolean; records: MemoryRecord[]; digests: Digest[] }>("/api/memory", { userId }).then(ok),
+  consolidateMemory: (userId: string) =>
+    request<ConsolidationReport>("/api/memory/consolidate", { method: "POST", userId }).then(ok),
   resetChat: (userId: string, sessionId: string) =>
     request("/api/chat/reset", { method: "POST", body: JSON.stringify({ userId, sessionId }) }),
   callTool: (userId: string, name: string, args: unknown, idempotencyKey?: string) =>

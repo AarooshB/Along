@@ -5,6 +5,7 @@ import { OllamaClient } from "./llm/ollamaClient";
 
 const runtime = createRuntime(config);
 const app = createApp(runtime);
+runtime.startMemoryJobs();
 
 app.listen(config.port, config.host, async () => {
   console.log(`Agent harness API listening on http://localhost:${config.port}`);

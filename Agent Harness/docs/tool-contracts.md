@@ -9,7 +9,9 @@ The registry checks role and validates inputs with Zod before calling the servic
 | `get_schedule` | Manager, employee | Optional numeric `scheduleId`. Reads the specified or latest draft in the current company. |
 | `validate_schedule` | Manager | Optional numeric `scheduleId`. Validates that draft's assignments against its saved input snapshot. |
 | `create_ticket`, `list_tickets` | Manager, employee | Uses company-scoped tickets and roster. |
-| `update_ticket` | Manager, employee | Employees can change status for their own tickets. |
+| `update_ticket` | Manager, employee | Employees can change the status of tickets assigned to them or that they reported. |
+| `schedule_from_staff_texts` | Manager | Optional period. Builds the draft from the staff texts collected by iMessage, using the same intake and solver path as `schedule_from_messages`. |
+| `search_memory` | Manager, employee | `{query}` keywords. Returns the remembered facts (dated, with status) and past messages the actor may see. It is read-only; see [long-term memory](memory.md). |
 | `get_company_profile` | Manager, employee | Returns stored profile or selected topics. |
 | `update_company_profile` | Manager | Updates stated business facts in the current company profile. |
 

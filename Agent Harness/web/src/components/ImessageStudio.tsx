@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type Actor, type ImessageOutcome, type StaffText } from "../api";
+import { api, type Actor, type ImessageOutcome, type MemoryRecord, type ScheduleDraft, type StaffText, type Ticket } from "../api";
 
 interface Contact {
   phone: string;
@@ -44,16 +44,35 @@ const STAFF_SAMPLES = [
   "the dishwasher is leaking again",
   "when am I working Friday?",
 ];
-const GROUP_SAMPLES = ["I can't do Saturday", "I can cover Theo's Sunday", "Along, who's working Friday?"];
+const GROUP_SAMPLES = [
+  "I can't do Saturday",
+  "the espresso machine is broken again",
+  "fixed the espresso machine",
+  "Along, who's working Friday?",
+];
 const MANAGER_SAMPLES = [
   "make next week's schedule from the staff texts",
   "show me all open tasks",
+  "what did Priya say about Saturday?",
   "what's our time off policy?",
 ];
 
 const firstName = (a: Actor) => a.displayName.replace(/\s*\(.*\)\s*$/, "").split(" ")[0];
 const fullName = (a: Actor) => a.displayName.replace(/\s*\(.*\)\s*$/, "");
 const clock = (d: Date) => d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+
+const runKey = (companyId: string | undefined) => `imessage-studio-run:${companyId ?? ""}`;
+function loadRun(companyId: string | undefined): string {
+  try {
+    const saved = localStorage.getItem(runKey(companyId));
+    if (saved) return saved;
+    const fresh = crypto.randomUUID().slice(0, 8);
+    localStorage.setItem(runKey(companyId), fresh);
+    return fresh;
+  } catch {
+    return "default";
+  }
+}
 
 /**
  * iMessage studio: two phones side by side, each showing ONE person's point of view.
@@ -77,17 +96,54 @@ export function ImessageStudio({
   const [threads, setThreads] = useState<Record<string, Message[]>>({});
   const [activity, setActivity] = useState<Activity[]>([]);
   const [inbox, setInbox] = useState<StaffText[]>([]);
+  const [tasks, setTasks] = useState<Ticket[]>([]);
+  const [draft, setDraft] = useState<ScheduleDraft | null>(null);
+  const [memory, setMemory] = useState<MemoryRecord[]>([]);
   const [pending, setPending] = useState<Record<string, boolean>>({});
+  const pendingRef = useRef<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
-  // Fresh assistant conversations per page load and per "Clear", so old turns don't carry over.
-  const [run, setRun] = useState(() => crypto.randomUUID().slice(0, 8));
+  // Conversations are saved on the server, so they survive reloads and restarts. "Clear" starts
+  // new ones (new conversation ids); the old ones stay in the transcript and in memory.
+  const [run, setRun] = useState(() => loadRun(companyId));
+  useEffect(() => setRun(loadRun(companyId)), [companyId]);
 
   const manager = identities.find((i) => i.companyId === companyId && i.role === "manager");
+  const prefix = `sim-${run}-`;
 
-  const refreshInbox = useCallback(() => {
-    if (manager) api.staffTexts(manager.userId).then(setInbox).catch(() => setInbox([]));
-    else setInbox([]);
+  const refreshSide = useCallback(() => {
+    if (!manager) {
+      setInbox([]); setTasks([]); setDraft(null); setMemory([]);
+      return;
+    }
+    const uid = manager.userId;
+    api.staffTexts(uid).then(setInbox).catch(() => setInbox([]));
+    api.tickets(uid).then(setTasks).catch(() => {});
+    api.schedules(uid).then((d) => setDraft(d[0] ?? null)).catch(() => {});
+    api.memory(uid).then((m) => setMemory(m.records)).catch(() => {});
   }, [manager]);
+
+  /** Rebuild every thread from the saved transcript (the manager may read all of the company's). */
+  const syncThreads = useCallback(async () => {
+    if (!manager || !contacts.length) return;
+    const convs = await api.conversations(manager.userId, prefix);
+    const loaded = await Promise.all(convs.map(async (c) => [c.conversationId.slice(prefix.length), await api.conversationMessages(manager.userId, c.conversationId)] as const));
+    const phoneOf = (userId?: string) => contacts.find((c) => c.actor.userId === userId)?.phone;
+    const server: Record<string, Message[]> = {};
+    for (const [key, msgs] of loaded) {
+      server[key] = msgs.map((m) => ({
+        id: `s${m.seq}`,
+        from: m.senderKind === "assistant" ? ASSISTANT : phoneOf(m.senderUserId) ?? m.senderName,
+        text: m.text,
+        at: new Date(m.sentAt),
+      }));
+    }
+    // A thread that is waiting for a reply keeps its local copy until the reply is saved.
+    setThreads((prev) => {
+      const next = { ...server };
+      for (const [key, busy] of Object.entries(pendingRef.current)) if (busy && prev[key]) next[key] = prev[key];
+      return next;
+    });
+  }, [manager, contacts, prefix]);
 
   useEffect(() => {
     if (!companyId) return;
@@ -95,10 +151,24 @@ export function ImessageStudio({
     setActivity([]);
     setError(null);
     api.imessageContacts(companyId).then(setContacts).catch((err) => setError(String(err)));
-    refreshInbox();
-  }, [companyId, refreshInbox]);
+    refreshSide();
+  }, [companyId, refreshSide]);
+
+  // Poll, so texts from real phones (Photon) and other tabs show up, and the panels stay current.
+  useEffect(() => {
+    void syncThreads().catch(() => {});
+    const timer = setInterval(() => {
+      void syncThreads().catch(() => {});
+      refreshSide();
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [syncThreads, refreshSide]);
 
   const threadKey = (chat: ChatType, phone: string) => (chat === "group" ? `group-${companyId}` : `dm-${phone}`);
+  const setBusy = (key: string, busy: boolean) => {
+    pendingRef.current = { ...pendingRef.current, [key]: busy };
+    setPending(pendingRef.current);
+  };
 
   async function send(phone: string, chat: ChatType, text: string) {
     const body = text.trim();
@@ -107,11 +177,11 @@ export function ImessageStudio({
     const key = threadKey(chat, phone);
     const append = (m: Message) => setThreads((t) => ({ ...t, [key]: [...(t[key] ?? []), m] }));
     append({ id: crypto.randomUUID(), from: phone, text: body, at: new Date() });
-    setPending((p) => ({ ...p, [key]: true }));
+    setBusy(key, true);
     const started = performance.now();
     try {
       const outcome = await api.imessage({
-        conversationId: `sim-${run}-${key}`,
+        conversationId: `${prefix}${key}`,
         messageId: `sim-${crypto.randomUUID()}`,
         sender: phone,
         text: body,
@@ -124,15 +194,26 @@ export function ImessageStudio({
         ms: Math.round(performance.now() - started),
       }, ...a]);
       onOutcome(body, outcome);
-      refreshInbox();
     } catch (err) {
       setActivity((a) => [{
         id: crypto.randomUUID(), at: new Date(), who: fullName(contact.actor), text: body, chat, error: String(err),
         ms: Math.round(performance.now() - started),
       }, ...a]);
     } finally {
-      setPending((p) => ({ ...p, [key]: false }));
+      setBusy(key, false);
+      void syncThreads().catch(() => {});
+      refreshSide();
+      // The memory job runs a moment after each text; pick up what it learned.
+      setTimeout(refreshSide, 2500);
     }
+  }
+
+  function clearConversations() {
+    const fresh = crypto.randomUUID().slice(0, 8);
+    try { localStorage.setItem(runKey(companyId), fresh); } catch { /* private mode */ }
+    setThreads({});
+    setActivity([]);
+    setRun(fresh);
   }
 
   const staffDefault = contacts.find((c) => c.actor.role === "employee")?.phone ?? contacts[0]?.phone ?? "";
@@ -145,10 +226,11 @@ export function ImessageStudio({
           <h2>iMessage</h2>
           <p className="muted">
             Each phone is one person at {companyName || "this company"}. Text the assistant as them, by direct message or in
-            the staff group chat. The texts go through the same endpoint a real iPhone uses through Photon.
+            the staff group chat. The texts go through the same endpoint a real iPhone uses through Photon. Conversations
+            are saved, so they're still here after a reload, and the assistant remembers what people said.
           </p>
         </div>
-        <button className="ghost" onClick={() => { setThreads({}); setActivity([]); setRun(crypto.randomUUID().slice(0, 8)); }}>Clear conversations</button>
+        <button className="ghost" onClick={clearConversations} title="Start new conversations. Saved ones stay in memory.">New conversations</button>
       </div>
       {error && <div className="error-box">{error}</div>}
 
@@ -188,6 +270,67 @@ export function ImessageStudio({
               <ol className="activity">
                 {activity.map((a) => <ActivityRow key={a.id} a={a} />)}
               </ol>
+            )}
+          </section>
+
+          <section className="result-section">
+            <div className="section-head">
+              <strong>Tasks</strong>
+              <span className="count">{tasks.filter((t) => t.status !== "done").length} open</span>
+            </div>
+            {tasks.length === 0 ? (
+              <p className="empty small">No tasks yet. Text “the dishwasher is leaking” from any phone, or in the group.</p>
+            ) : (
+              <ul className="inbox">
+                {[...tasks].sort((a, b) => Number(a.status === "done") - Number(b.status === "done") || b.id - a.id).slice(0, 8).map((t) => (
+                  <li key={t.id} className={t.status === "done" ? "done" : ""}>
+                    <strong>#{t.id} {t.title}</strong>{" "}
+                    <span className={`badge ${t.status === "done" ? "good" : "neutral"}`}>{t.status.replace("_", " ")}</span>
+                    <div className="muted small">{t.assignee}{t.dueDate ? ` · due ${t.dueDate}` : ""}</div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="result-section">
+            <div className="section-head">
+              <strong>Latest schedule draft</strong>
+              {draft && <span className="count">#{draft.id}</span>}
+            </div>
+            {draft ? (
+              <p className="small">
+                Week of {draft.weekStart ?? draft.result.weekStart ?? "?"} · {draft.result.assignments.length} shifts assigned ·{" "}
+                {draft.result.draftStatus ?? draft.result.status} · made {new Date(draft.createdAt).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}{" "}
+                <button className="link" onClick={openPlanner}>Open in Schedule Planner</button>
+              </p>
+            ) : (
+              <p className="empty small">No draft yet. On the manager's phone: “make next week's schedule from the staff texts”.</p>
+            )}
+          </section>
+
+          <section className="result-section">
+            <div className="section-head">
+              <strong>What the assistant remembers</strong>
+              <span className="count">{memory.reduce((n, r) => n + r.facts.filter((f) => f.status === "current").length, 0)}</span>
+            </div>
+            {memory.length === 0 ? (
+              <p className="empty small">Nothing yet. Facts from texts (availability, preferences, decisions, broken equipment) show up here a moment after they're sent.</p>
+            ) : (
+              <ul className="inbox memory">
+                {memory.slice(0, 8).map((r) => (
+                  <li key={r.id}>
+                    <strong>{r.title}</strong>
+                    <ul>
+                      {[...r.facts].reverse().slice(0, 4).map((f) => (
+                        <li key={f.id} className={f.status}>
+                          {f.text} <span className="muted small">· {f.statedOn}{f.status !== "current" ? ` · ${f.status}` : ""}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </li>
+                ))}
+              </ul>
             )}
           </section>
 

@@ -124,7 +124,60 @@ function migrate(db: DB): void {
       UNIQUE (company_id, channel, message_id)
     );
     CREATE INDEX IF NOT EXISTS staff_texts_company ON staff_texts (company_id, sent_at);
+
+    -- Long-term memory (see docs/memory.md). Layer 1: the raw transcript of every text
+    -- conversation (iMessage DMs, group chats, playground chat), assistant replies included.
+    CREATE TABLE IF NOT EXISTS channel_messages (
+      seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+      company_id      TEXT NOT NULL,
+      channel         TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      chat_type       TEXT NOT NULL CHECK (chat_type IN ('dm', 'group')),
+      message_id      TEXT NOT NULL,
+      sender_kind     TEXT NOT NULL CHECK (sender_kind IN ('person', 'assistant')),
+      sender_user_id  TEXT,
+      sender_role     TEXT,
+      employee_id     TEXT,
+      sender_name     TEXT NOT NULL,
+      text            TEXT NOT NULL,
+      sent_at         TEXT NOT NULL,
+      audience        TEXT NOT NULL,
+      UNIQUE (company_id, channel, conversation_id, message_id)
+    );
+    CREATE INDEX IF NOT EXISTS channel_messages_conv ON channel_messages (company_id, conversation_id, seq);
+
+    -- Layer 2: consolidated memory records (dated facts with aliases and links).
+    CREATE TABLE IF NOT EXISTS memory_records (
+      company_id  TEXT NOT NULL,
+      id          TEXT NOT NULL,
+      record_json TEXT NOT NULL,
+      updated_at  TEXT NOT NULL,
+      PRIMARY KEY (company_id, id)
+    );
+
+    -- Layer 3: one digest per conversation per day (compaction of older messages).
+    CREATE TABLE IF NOT EXISTS memory_digests (
+      company_id      TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      date            TEXT NOT NULL,
+      audience        TEXT NOT NULL,
+      summary         TEXT NOT NULL,
+      message_count   INTEGER NOT NULL,
+      updated_at      TEXT NOT NULL,
+      PRIMARY KEY (company_id, conversation_id, date)
+    );
+
+    -- How far the background consolidation has read each conversation.
+    CREATE TABLE IF NOT EXISTS memory_cursors (
+      company_id      TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      last_seq        INTEGER NOT NULL,
+      PRIMARY KEY (company_id, conversation_id)
+    );
   `);
+
+  // Databases created by an early build of long-term memory lack the sender role.
+  if (!columns(db, "channel_messages").has("sender_role")) db.exec("ALTER TABLE channel_messages ADD COLUMN sender_role TEXT");
 
   const draftColumns = columns(db, "schedule_drafts");
   if (!draftColumns.has("idempotency_key")) db.exec("ALTER TABLE schedule_drafts ADD COLUMN idempotency_key TEXT");

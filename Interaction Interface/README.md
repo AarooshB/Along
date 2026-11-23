@@ -69,7 +69,7 @@ Text the same Photon number with `My demo word is maple.` After the AI replies, 
 2. In this `.env`, set `MODE=harness`, `HARNESS_URL=http://127.0.0.1:3001` and `HARNESS_API_KEY` to the same key. List every tester's number in `ALLOWED_PHONE_NUMBERS`.
 3. Run `npm start`. Text `I can't work Saturday` from a staff number. Then text `make next week's schedule from the staff texts` from the manager's number.
 
-In a group chat, the assistant answers only when a text starts with `Along`. It still stores availability texts silently. If the harness is unreachable, a DM gets a short retry message and a group chat gets no reply.
+In a group chat, the assistant answers when a text starts with `Along`, reports a problem, or says a task is done. It saves every group text, so it keeps the conversation's context. It stores availability texts silently. The harness [remembers conversations](../Agent%20Harness/docs/memory.md) across days and restarts. If the harness is unreachable, a DM gets a short retry message and a group chat gets no reply.
 
 ## Troubleshoot
 

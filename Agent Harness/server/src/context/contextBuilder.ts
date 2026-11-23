@@ -6,6 +6,8 @@
  *   3. stored company profile    -> facts the model may state        (CompanyProfileService, read every turn)
  *   4. allowed / denied tools    -> what the model may do            (ToolRegistry permissions)
  *   5. date context              -> today/tomorrow in the company tz (small models can't do date math)
+ *   6. long-term memory          -> remembered facts the actor may see, and for a text conversation
+ *                                   its daily digests + recent messages (memory/recall.ts)
  *
  * Profile modes:
  *   - "full" (default): the whole rendered profile is in the prompt, so answers
@@ -16,6 +18,7 @@
 import type { CompanyProfile, CompanyProfileService, EmployeeDirectory } from "../contracts";
 import { MANAGER_ROLE } from "../channels/classifyStaffText";
 import type { ContextBuilder } from "../harness/agent";
+import type { LongTermMemory } from "../memory";
 import { addDays, dateInTimezone, nextMonday, timeInTimezone, WEEKDAYS, weekdayOf } from "../util/dates";
 import { hoursOnDay, missingProfileFields, renderProfileForModel } from "./profileText";
 
@@ -27,6 +30,8 @@ export interface ContextBuilderOptions {
   profileMode?: ProfileContextMode;
   /** Used to name the manager role in text-message sessions (ticket default assignee). */
   employees?: EmployeeDirectory;
+  /** Long-term memory, rendered into the prompt every turn (read-only). */
+  memory?: LongTermMemory;
 }
 
 export function createContextBuilder(opts: ContextBuilderOptions): ContextBuilder {
@@ -86,6 +91,20 @@ export function createContextBuilder(opts: ContextBuilderOptions): ContextBuilde
       );
     }
 
+    const conversationId = sessionId.startsWith("imessage:") ? sessionId.slice("imessage:".length) : undefined;
+    const chatType = conversationId ? opts.memory?.chatTypeOf(actor.companyId, conversationId) : undefined;
+    let memoryChars = 0;
+    if (opts.memory) {
+      const block = opts.memory.recall.render(
+        { companyId: actor.companyId, role: actor.role, employeeId: actor.employeeId },
+        { conversationId, now, timezone },
+      );
+      if (block) {
+        sections.push(block, ``);
+        memoryChars = block.length;
+      }
+    }
+
     const can = (t: string) => allowedTools.includes(t);
     const rules: string[] = [
       `Company facts (hours, policies, procedures, locations) may come ONLY from the company profile${mode === "tool" ? " returned by get_company_profile" : " above"} or from tool results. If the answer is not there, say that this information has not been provided yet. Never guess, never use "typical" policies, never fill gaps from general knowledge. If the user asks about a specific policy (e.g. refunds) that is not listed by that name, say "We don't have a <name> policy on file yet"; never present a different policy (e.g. cancellation or billing) as that policy. For a specific policy question, call get_company_profile with "topic" to check.`,
@@ -124,6 +143,14 @@ export function createContextBuilder(opts: ContextBuilderOptions): ContextBuilde
       rules.push(
         `You are replying by text message (iMessage). Keep it to a few short sentences, no markdown, no tables.`,
       );
+    if (chatType === "group")
+      rules.push(
+        `This is the staff GROUP chat: your reply goes to everyone. The new message is from ${actor.displayName}. Use the recent messages above for context ("that", "it", "the one Sam mentioned"). When someone reports a problem, create a ticket. When someone says something is fixed, restocked or done, call list_tickets, find the matching open ticket and set it to done with update_ticket. Do not repeat things already said in the chat.`,
+      );
+    if (can("search_memory"))
+      rules.push(
+        `Memory: "Team memory" and "Recent messages" above are what people said before, with dates; newer statements replace older ones. Team memory is newer than your own earlier replies in this chat: if it shows a correction, answer from the correction even if you said otherwise before. If asked about something said earlier that is not shown, call search_memory. Never invent what someone said.`,
+      );
     if (sessionId.startsWith("imessage:") && actor.role === "employee" && can("create_ticket")) {
       const managerRole = await managerRoleOf(opts.employees, actor);
       if (managerRole)
@@ -144,6 +171,7 @@ export function createContextBuilder(opts: ContextBuilderOptions): ContextBuilde
         missingProfileFields: profile ? missingProfileFields(profile) : [],
         timezone,
         today,
+        ...(opts.memory ? { memoryChars, ...(chatType ? { chatType } : {}) } : {}),
       },
     };
   };

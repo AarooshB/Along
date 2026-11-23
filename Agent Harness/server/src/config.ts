@@ -41,6 +41,15 @@ export const config = {
     apiKey: env.CHANNEL_API_KEY || undefined,
     wakeWord: env.IMESSAGE_WAKE_WORD?.trim() || "along",
   },
+  /**
+   * Long-term memory (docs/memory.md): transcript of every text conversation, consolidated facts
+   * and daily digests. MEMORY=off disables it. The consolidation job runs after each text and
+   * every MEMORY_CONSOLIDATE_MINUTES (expiry of dated facts).
+   */
+  memory: {
+    enabled: (env.MEMORY ?? "on").toLowerCase() !== "off",
+    consolidateEveryMinutes: num(env.MEMORY_CONSOLIDATE_MINUTES, 10),
+  },
   dbPath: resolve(env.DB_PATH ?? "server/data/harness.db"),
   /** Seed files for the fictional demo companies (copied into SQLite on first run). */
   companiesDir: resolve(env.COMPANIES_DIR ?? "server/data/companies"),

@@ -13,6 +13,8 @@ import { createScheduleFromStaffTextsTool } from "./scheduleFromStaffTextsTool";
 import type { StaffTextStore } from "../channels/staffTexts";
 import { createScheduleTools } from "./scheduleTool";
 import { createTicketTools } from "./ticketTools";
+import { createSearchMemoryTool } from "./searchMemoryTool";
+import type { MemoryRecall } from "../memory/recall";
 
 /** Everything the harness depends on. Each entry is an interface from ../contracts. */
 export interface Services {
@@ -32,7 +34,8 @@ export interface Services {
  *   get_company_profile        yes      yes
  *   list_tickets               yes      yes
  *   create_ticket              yes      yes
- *   update_ticket              yes      own tickets, status only
+ *   update_ticket              yes      status only: tickets assigned to them or they reported
+ *   search_memory              yes      yes  (only what they may see; registered with long-term memory)
  *   generate_schedule          yes      no
  *   get_schedule               yes      yes
  *   validate_schedule          yes      no
@@ -43,7 +46,7 @@ export interface Services {
 export function registerDefaultTools(
   registry: ToolRegistry,
   services: Services,
-  opts: { profileMode?: "full" | "tool"; defaultTimezone?: string; intake?: IntakeService; staffTexts?: StaffTextStore } = {},
+  opts: { profileMode?: "full" | "tool"; defaultTimezone?: string; intake?: IntakeService; staffTexts?: StaffTextStore; memory?: MemoryRecall } = {},
 ): ToolRegistry {
   const timezoneOf = async (companyId: string) => {
     try {
@@ -70,5 +73,6 @@ export function registerDefaultTools(
   }
   for (const tool of createTicketTools({ tickets: services.tickets, employees: services.employees, timezoneOf }))
     registry.register(tool);
+  if (opts.memory) registry.register(createSearchMemoryTool(opts.memory));
   return registry;
 }

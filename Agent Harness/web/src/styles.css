@@ -515,3 +515,7 @@ mark.evidence.rejected { background: var(--bad-soft); box-shadow: inset 0 -2px 0
 .status.rejected { background: var(--bad-soft); color: var(--bad); }
 .inbox li { font-size: 13px; }
 .studio-hint { margin: 10px 0 0; }
+
+.inbox li.done strong { text-decoration: line-through; opacity: 0.6; }
+.inbox.memory ul { list-style: none; margin: 4px 0 0; padding: 0 0 0 10px; border-left: 2px solid var(--border, #ddd); display: flex; flex-direction: column; gap: 3px; }
+.inbox.memory li.superseded, .inbox.memory li.expired { text-decoration: line-through; opacity: 0.55; }

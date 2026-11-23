@@ -6,6 +6,7 @@ import { createApp } from "../src/app";
 import type { ScheduleResult, ServiceContext, ServiceHttpExchange } from "../src/contracts";
 import { LLMError, type LLMClient, type LLMRequest, type LLMResponse } from "../src/harness/types";
 import { callTools, say } from "../src/llm/mockLlmClient";
+import { runIntake } from "../src/scheduling/intake";
 import { createModelExtractor, parseModelCandidates } from "../src/scheduling/intake/modelExtractor";
 import type { IntakeContext, IntakeMessage, IntakeResult } from "../src/scheduling/intake/types";
 import type { ScheduleFromMessagesOutput } from "../src/tools/scheduleFromMessagesTool";
@@ -19,6 +20,14 @@ const CAFE_THREAD = [
   "Priya: I can't work Saturday",
   "Theo: maybe I can't do Sunday, not sure yet",
   "Sam: I can cover Theo's Sunday if needed",
+].join("\n");
+
+const LONG_CAFE_THREAD = [
+  "Make the schedule for the week of November 23 from these staff messages.",
+  "Priya: I can't work Saturday",
+  ...Array.from({ length: 220 }, (_, i) => `Jordan: Thanks for sharing the photos from the fundraiser. The team really enjoyed seeing the decorations and everyone's costumes. Photo ${i} came out great!`),
+  "Priya: I can work Saturday after all",
+  "Theo: I can't work Tuesday",
 ].join("\n");
 
 /**
@@ -258,6 +267,58 @@ describe("intake generate re-validation", () => {
 });
 
 describe("intake HTTP API", () => {
+  it("preserves late corrections in long staff threads through chat and the planner", async () => {
+    const llm = new RoutedLLM([() => callTools(["schedule_from_messages", { weekStart: NEXT_MONDAY }]), () => say("Done")]);
+    const rt = testRuntime(llm);
+    const server = createApp(rt).listen(0, "127.0.0.1");
+    try {
+      await once(server, "listening");
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const post = (path: string, body: unknown) => fetch(`${base}${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-user-id": USERS.cafeManager },
+        body: JSON.stringify(body),
+      });
+      const message = { userId: USERS.cafeManager, sessionId: "long-intake", message: LONG_CAFE_THREAD };
+      const session = { companyId: COMPANIES.cafe, userId: USERS.cafeManager, sessionId: message.sessionId };
+      rt.harness.sessions.append(session, [
+        { role: "user", content: "Old conversation" },
+        { role: "assistant", content: "Older context. ".repeat(2_000) },
+        { role: "user", content: "Let's work on the café schedule." },
+        { role: "assistant", content: "Ready for the staff messages." },
+      ]);
+      const chat = await post("/api/chat", message);
+      expect(chat.status).toBe(200);
+      const turn = await chat.json() as { toolResults: { output: ScheduleFromMessagesOutput }[]; reply: string };
+      const { intake, schedule } = turn.toolResults[0].output;
+      const expected = [{ employee: "Theo Martins", date: "2026-11-24" }];
+      expect(intake.request.unavailability).toEqual(expected);
+      expect(schedule.validation?.valid).toBe(true);
+      expect(turn.reply).toContain("Theo Martins unavailable 2026-11-24");
+
+      const chatMessages = llm.agentRequests[0].messages;
+      const prompt = chatMessages.at(-1)?.content;
+      expect(prompt).toContain("week of November 23");
+      expect(prompt).not.toContain("fundraiser");
+      expect(chatMessages.slice(1, -1).map((m) => m.content)).toEqual([
+        "Let's work on the café schedule.", "Ready for the staff messages.",
+      ]);
+      expect(rt.harness.sessions.get(session).find((m) => m.role === "user" && m.content === LONG_CAFE_THREAD)).toBeDefined();
+
+      const review = await post("/api/schedules/intake", { text: LONG_CAFE_THREAD, useModel: false, ...period });
+      expect(review.status).toBe(200);
+      const reviewed = await review.json() as IntakeResult;
+      expect(reviewed.messages.at(-1)?.text).toBe("I can't work Tuesday");
+      const generated = await post("/api/schedules/intake/generate", { intake: reviewed });
+      expect(generated.status).toBe(200);
+      expect(await generated.json()).toMatchObject({ request: { unavailability: expected }, dropped: [] });
+      expect((await post("/api/chat", { ...message, message: "x".repeat(4001) })).status).toBe(400);
+    } finally {
+      server.close();
+      rt.db.close();
+    }
+  });
+
   it("serves analyze/generate to managers, 403 for employees and 400 for bad bodies", async () => {
     const rt = testRuntime(new RoutedLLM([]));
     const server = createApp(rt).listen(0, "127.0.0.1");
@@ -355,6 +416,36 @@ describe("model extractor", () => {
     } finally {
       rt.db.close();
     }
+  });
+
+  it("finds evidence late in a message, keeps successful batches and respects later withdrawals", async () => {
+    const evidence = "My kid has a recital Thursday evening";
+    const long = `${"The photos turned out great. ".repeat(50)}\n${evidence}`;
+    const reply = (index: number) => say(JSON.stringify([{
+      messageIndex: index, kind: "unavailable", employeeRef: "self",
+      evidence, weekday: "thursday", start: "17:00",
+    }]));
+    let sawLena = false;
+    const llm = new RoutedLLM([], (req) => {
+      const prompt = req.messages.at(-1)?.content ?? "";
+      if (!prompt.includes(evidence)) return say("[]");
+      if (prompt.includes("[0] Lena Novak:")) {
+        sawLena = true;
+        return reply(0);
+      }
+      if (prompt.includes("[1] Theo Martins:")) return reply(1);
+      throw new LLMError("Ollama unreachable", true);
+    });
+    const result = await runIntake({ mode: "group_thread", messages: [
+      { speaker: "Lena Novak", text: long },
+      { speaker: "Theo Martins", text: long },
+      { speaker: "Priya Patel", text: long },
+      { speaker: "Theo Martins", text: "I can work Thursday after all." },
+    ] }, ctx, createModelExtractor(llm, { maxMessages: 1 }));
+    expect(sawLena).toBe(true);
+    expect(result.model.error).toBe("Ollama unreachable");
+    expect(result.request.unavailability).toEqual([{ employee: "Lena Novak", date: "2026-11-26", start: "17:00" }]);
+    expect(result.constraints).toMatchObject([{ messageIndex: 0, evidence, origin: "model", status: "apply" }]);
   });
 });
 

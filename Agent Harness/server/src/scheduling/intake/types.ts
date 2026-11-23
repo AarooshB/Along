@@ -133,4 +133,4 @@ export interface IntakeContext {
 }
 
 /** Optional model step. Receives only the messages the rules could not fully explain. */
-export type ModelExtractor = (messages: IntakeMessage[], ctx: IntakeContext) => Promise<RawCandidate[]>;
+export type ModelExtractor = (messages: IntakeMessage[], ctx: IntakeContext, onBatchError?: (error: string) => void) => Promise<RawCandidate[]>;

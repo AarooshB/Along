@@ -29,7 +29,7 @@ Most scheduling input arrives as text. Schedule intake turns text into solver co
    - date ranges and holidays
 
    Addressed names ("hey Dana, I'm out the 27th") and chatter ("we're out of milk Saturday", "Saturday was so busy") are not constraints. Questions are never rule constraints.
-3. **Model, optional** (`modelExtractor.ts`). Qwen is called only for messages that look scheduling-related and that the rules couldn't fully explain, at temperature 0, and must return JSON candidates with a verbatim quote. Disable it with `SCHEDULE_INTAKE_MODEL=false` or `useModel: false`.
+3. **Model, optional** (`modelExtractor.ts`). Qwen reads scheduling-related messages the rules couldn't fully explain. It reads bounded batches with overlapping excerpts for long individual messages, and each candidate must quote an excerpt verbatim. If a batch fails, the review flags it and keeps valid results from earlier batches. Disable it with `SCHEDULE_INTAKE_MODEL=false` or `useModel: false`.
 4. **Validate** (`validate.ts`). This applies the same trust rules to rule and model candidates. Each candidate becomes `apply`, `needs_confirmation` or `rejected`, with a reason.
 
    | Check | Result when it fails |
@@ -53,6 +53,8 @@ Most scheduling input arrives as text. Schedule intake turns text into solver co
 | Chat | Manager-only tool `schedule_from_messages`. The tool reads the pasted text from the turn itself, so the model passes only an optional `weekStart`/`periodEnd`. When a manager's message looks like a multi-person thread, the harness withholds `generate_schedule` for that turn (`focusScheduleTools`), and `generate_schedule` refuses a thread if it is called anyway. Without this routing, live qwen3.5:4b sent 12 of 12 pasted threads to `generate_schedule`. A normal manager request still uses `generate_schedule`. |
 | HTTP | `POST /api/schedules/intake` `{mode?, text? \| messages?, weekStart?, periodEnd?, useModel?}` → `IntakeResult`.<br>`POST /api/schedules/intake/generate` `{intake, confirmedConstraintIds?}` → `{request, schedule, dropped}`. Generate rebuilds the request on the server and drops any constraint whose employee is not on this company's roster, whose quote is not in its message, that is a swap, or that is rejected. Both routes are manager only. |
 | Dashboard | Schedule Planner → **From text messages**: group-thread or manager-message mode, sample threads per company, quotes highlighted, constraints grouped by status, tick boxes for confirmations, then the solver result. |
+
+The planner accepts up to 500 messages and 64,000 characters per analysis. Chat also accepts speaker-labeled threads up to this size. For long pasted threads, put period instructions before the first staff message. The chat model gets those instructions and a reference to the thread. The intake tool reads the original transcript in order, including late corrections and withdrawals. When the conversation grows, the chat model receives the newest complete turns that fit its prompt budget. The stored transcript and detailed results remain available for review.
 
 ## Known limits
 

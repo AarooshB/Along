@@ -49,6 +49,10 @@ export interface AgentHarnessOptions {
    * undefined to offer every allowed tool. Never widens permissions.
    */
   focusTools?: (input: { actor: HarnessActor; text: string; allowedTools: string[] }) => string[] | undefined;
+  /** Project bulky user input for chat only. Tools and stored history retain the original. */
+  projectUserMessage?: (text: string) => string;
+  /** Approximate serialized prompt budget. The system prompt and current turn are always kept. */
+  promptBudgetBytes?: number;
   clock?: () => Date;
   /** Called for every trace event as it happens (e.g. console logging). */
   onTrace?: (sessionId: string, event: TraceEvent) => void;
@@ -82,6 +86,8 @@ export class AgentHarness {
   private readonly replyGuard: boolean;
   private readonly checkToolReply: AgentHarnessOptions["checkToolReply"];
   private readonly focusTools: AgentHarnessOptions["focusTools"];
+  private readonly projectUserMessage: AgentHarnessOptions["projectUserMessage"];
+  private readonly promptBudgetBytes: number;
   private readonly buildContext: AgentHarnessOptions["buildContext"];
   private readonly clock: () => Date;
   private readonly onTrace?: AgentHarnessOptions["onTrace"];
@@ -95,6 +101,8 @@ export class AgentHarness {
     this.replyGuard = opts.replyGuard ?? true;
     this.checkToolReply = opts.checkToolReply;
     this.focusTools = opts.focusTools;
+    this.projectUserMessage = opts.projectUserMessage;
+    this.promptBudgetBytes = opts.promptBudgetBytes ?? Infinity;
     this.buildContext = opts.buildContext;
     this.clock = opts.clock ?? (() => new Date());
     this.onTrace = opts.onTrace;
@@ -174,11 +182,19 @@ export class AgentHarness {
         priorUserMessages: history.filter((m) => m.role === "user").map((m) => m.content),
       };
       const tools = this.registry.toLLMTools(actor).filter((t) => !focus || focus.includes(t.name));
-      const buildMessages = (): ChatMessage[] => [
-        { role: "system", content: ctx.systemPrompt },
-        ...history,
-        ...turnMessages,
-      ];
+      const project = (message: ChatMessage): ChatMessage =>
+        message.role === "user" && this.projectUserMessage
+          ? { ...message, content: this.projectUserMessage(message.content) }
+          : message;
+      const modelHistory = history.map(project);
+      const modelUser = project(turnMessages[0]);
+      const system: ChatMessage = { role: "system", content: ctx.systemPrompt };
+      const buildMessages = (final = false): ChatMessage[] => {
+        const current = [modelUser, ...turnMessages.slice(1)];
+        if (final) current.push({ role: "system", content: FINAL_ANSWER_NUDGE });
+        const historyBudget = this.promptBudgetBytes - payloadBytes([system, ...current]) - payloadBytes(final ? [] : tools);
+        return [system, ...recentTurns(modelHistory, historyBudget), ...current];
+      };
 
       for (let round = 1; round <= this.maxIterations; round++) {
         iterations++;
@@ -274,7 +290,7 @@ export class AgentHarness {
       if (reply === undefined) {
         record({ type: "max_iterations_reached", iterations: this.maxIterations });
         iterations++;
-        const messages: ChatMessage[] = [...buildMessages(), { role: "system", content: FINAL_ANSWER_NUDGE }];
+        const messages = buildMessages(true);
         record({ type: "llm_request", iteration: iterations, messageCount: messages.length, tools: [] });
         const started = performance.now();
         const response = await this.chatWithRetry({ messages, tools: [] }, iterations, record);
@@ -344,4 +360,19 @@ export class AgentHarness {
       }
     }
   }
+}
+
+function payloadBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value));
+}
+
+/** Use a contiguous suffix of complete turns so old tool responses are never orphaned. */
+function recentTurns(history: ChatMessage[], bytes: number): ChatMessage[] {
+  let start = history.length;
+  for (let i = history.length - 1; i >= 0; i--) {
+    bytes -= payloadBytes(history[i]) + 1;
+    if (bytes < 0) break;
+    if (history[i].role === "user") start = i;
+  }
+  return history.slice(start);
 }

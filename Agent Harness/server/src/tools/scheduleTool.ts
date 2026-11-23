@@ -89,8 +89,10 @@ export function summarizeSchedule(r: ScheduleResult): string {
     requiredHours: r.requiredHours,
     unfilledShiftCount: r.unfilledShifts.length,
     unfilledShifts: r.unfilledShifts.slice(0, 12).map(shortage),
-    hoursByEmployee: r.hoursByEmployee.map((h) => `${h.name}: ${Number(h.hours.toFixed(2))}h`),
-    notes: r.notes,
+    employeeCount: r.hoursByEmployee.length,
+    hoursByEmployee: r.hoursByEmployee.slice(0, 24).map((h) => `${h.name}: ${Number(h.hours.toFixed(2))}h`),
+    noteCount: r.notes?.length ?? 0,
+    notes: r.notes?.slice(0, 8),
   });
 }
 
@@ -126,7 +128,7 @@ export function checkSchedulingReply(reply: string, results: ToolResultSummary[]
   if (fromMessages) {
     // Rendered only from verified data: constraints that were applied, open questions, and the solver outcome.
     const out = last.output as {
-      intake: { constraints: ExtractedConstraint[]; questions: IntakeQuestion[] };
+      intake: { constraints: ExtractedConstraint[]; questions: IntakeQuestion[]; model?: { error?: string } };
       schedule: unknown;
       dropped?: { id: string }[];
     };
@@ -134,12 +136,15 @@ export function checkSchedulingReply(reply: string, results: ToolResultSummary[]
     const applied = out.intake.constraints.filter((c) => c.status === "apply" && !dropped.has(c.id));
     const rejected = out.intake.constraints.filter((c) => c.status === "rejected").length;
     lines.push(applied.length
-      ? `Applied from the messages:\n${applied.map((c) => `- ${describeConstraint(c)}`).join("\n")}`
+      ? `Applied from the messages:\n${applied.slice(0, 12).map((c) => `- ${describeConstraint(c)}`).join("\n")}`
       : "No constraints from the messages could be applied automatically.");
+    if (applied.length > 12) lines.push(`Applied ${applied.length - 12} more constraints. Review the full list in the schedule intake result.`);
     if (out.intake.questions.length) {
       lines.push(`Needs your confirmation:\n${out.intake.questions.slice(0, 8).map((q) => `- ${q.text}`).join("\n")}`);
+      if (out.intake.questions.length > 8) lines.push(`${out.intake.questions.length - 8} more questions need your review.`);
     }
     if (rejected) lines.push(`${rejected} statement(s) were not used.`);
+    if (out.intake.model?.error) lines.push("The model could not review the whole thread. Check the draft against the staff messages.");
     r = scheduleResultSchema.parse(out.schedule);
   } else {
     r = last.tool === "get_schedule" ? scheduleDraftSchema.parse(last.output).result : scheduleResultSchema.parse(last.output);

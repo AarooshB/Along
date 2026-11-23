@@ -1,6 +1,6 @@
 import type { IncomingMessage, Log, SendResult } from "./messaging.ts";
 import type { AiProvider, ChatTurn } from "./ollama.ts";
-import type { HarnessRelay } from "./harness.ts";
+import { ManagerTurnPendingError, type HarnessRelay } from "./harness.ts";
 import type { ConversationStore } from "./store.ts";
 
 type ReplyMode =
@@ -68,8 +68,12 @@ export class InteractionEngine {
       let reply: string | null;
       try {
         reply = await this.replyMode.harness.relay(message, signal);
-      } catch {
+      } catch (error) {
         if (signal.aborted) return;
+        if (managerMode && error instanceof ManagerTurnPendingError) {
+          this.log("The manager conversation is still busy. The message can be redelivered.");
+          return;
+        }
         this.log("The Agent Harness did not answer. Check that it is running at HARNESS_URL.");
         // An outage cannot establish that a provider space belongs to the manager conversation.
         if (managerMode && !this.store.hasAcceptedReply(message)) return;
@@ -94,7 +98,7 @@ export class InteractionEngine {
         text = MODEL_FAILURE_REPLY;
       }
     }
-    if (signal.aborted || !this.store.beginSend(message)) return;
+    if (signal.aborted || (managerMode && incoming.canSend?.() === false) || !this.store.beginSend(message)) return;
     let result: SendResult;
     try {
       result = await incoming.send(text);

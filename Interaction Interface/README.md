@@ -74,6 +74,8 @@ The first authenticated direct thread binds to the configured manager and compan
 
 The Harness keeps conversation history, company facts and action results. This listener stores transport receipts in `.data/agenttest1/<project-id>.sqlite`. If a send might have reached the phone, it is kept as uncertain. If a business operation was interrupted, check the current ticket or draft before making a new request. Messages handles the chat display and delivery indicators.
 
+If the Harness reports that a turn is busy, the listener retries the original receipt within its existing deadline. If the connection closes before a send starts, a redelivery of the same Spectrum event can deliver the saved reply on the replacement connection. The receipt distinguishes a send that never started from an uncertain provider acknowledgment.
+
 ### Staff-oriented Harness relay
 
 `MODE=harness` relays every text, including group-chat texts, to the [Agent Harness](../Agent%20Harness/docs/imessage-channel.md) instead of answering with Ollama directly. The harness identifies the sender by phone number. It files tickets, stores availability texts for the manager, and builds schedules with the solver.

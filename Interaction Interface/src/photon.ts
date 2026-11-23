@@ -197,8 +197,12 @@ export class PhotonMessagingProvider implements MessagingProvider {
   }
 
   private async listen(connection: PhotonConnection, signal: AbortSignal): Promise<void> {
+    let connected = true;
     let closing: Promise<void> | undefined;
-    const close = () => (closing ??= connection.stop());
+    const close = () => {
+      connected = false;
+      return closing ??= connection.stop();
+    };
     const onAbort = () => { void close().catch(() => {}); };
     signal.addEventListener("abort", onAbort, { once: true });
     try {
@@ -207,7 +211,7 @@ export class PhotonMessagingProvider implements MessagingProvider {
         if (signal.aborted) break;
         const message = normalizePhotonMessage(event, this.allowedPhoneNumbers, { allowGroups: this.allowGroups });
         if (message) {
-          this.handler?.({ message, send: (text) => sendReply(event[0], message, text) });
+          this.handler?.({ message, canSend: () => connected, send: (text) => sendReply(event[0], message, text) });
         }
       }
     } finally {

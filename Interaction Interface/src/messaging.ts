@@ -17,6 +17,8 @@ export type SendResult =
 
 export interface IncomingMessage {
   readonly message: NormalizedMessage;
+  /** False when the connection is known closed before any send attempt. */
+  canSend?(): boolean;
   send(text: string): Promise<SendResult>;
 }
 

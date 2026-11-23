@@ -9,11 +9,15 @@ export interface HarnessRelay {
 // The harness may run the local model several times (tools, then the reply) for one text.
 const HARNESS_TIMEOUT_MS = 150_000;
 const MANAGER_RETRY_DELAY_MS = 250;
+const MANAGER_MAX_BUSY_DELAY_MS = 2_000;
 const RETRYABLE_STATUSES = new Set([408, 429, 502, 503, 504]);
 
 type RelayMode = "harness" | "agenttest1";
 
 class RetryableRelayError extends Error {}
+
+/** The manager is processing a turn and the receipt must remain eligible for redelivery. */
+export class ManagerTurnPendingError extends Error {}
 
 export class HttpHarnessRelay implements HarnessRelay {
   private readonly endpoint: string;
@@ -48,14 +52,34 @@ export class HttpHarnessRelay implements HarnessRelay {
       ...(this.mode === "harness" ? { chatType: message.chatType ?? "dm" } : {}),
     });
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]);
+    if (this.mode !== "agenttest1") return this.relayOnce(body, deadline);
+
+    let observedBusy = false;
+    let retriedFailure = false;
+    let retryDelay = MANAGER_RETRY_DELAY_MS;
     try {
-      return await this.relayOnce(body, deadline);
+      for (;;) {
+        deadline.throwIfAborted();
+        try {
+          return await this.relayOnce(body, deadline);
+        } catch (error) {
+          if (error instanceof ManagerTurnPendingError) {
+            observedBusy = true;
+          } else if (!retriedFailure && (error instanceof RetryableRelayError || error instanceof TypeError)) {
+            retriedFailure = true;
+          } else {
+            throw error;
+          }
+        }
+
+        // Poll a busy turn within the original deadline. Every retry uses the exact same receipt.
+        await wait(retryDelay, undefined, { signal: deadline });
+        if (observedBusy) retryDelay = Math.min(retryDelay * 2, MANAGER_MAX_BUSY_DELAY_MS);
+      }
     } catch (error) {
-      // Reuse the original provider receipt and the same deadline after a transient failure.
-      if (this.mode !== "agenttest1" || deadline.aborted ||
-        !(error instanceof RetryableRelayError || error instanceof TypeError)) throw error;
-      await wait(MANAGER_RETRY_DELAY_MS, undefined, { signal: deadline });
-      return this.relayOnce(body, deadline);
+      // A transport failure after a busy response must not claim the original turn's send receipt.
+      if (observedBusy) throw new ManagerTurnPendingError("The manager turn has no final response yet.");
+      throw error;
     }
   }
 
@@ -73,7 +97,7 @@ export class HttpHarnessRelay implements HarnessRelay {
     if (!response.ok) {
       if (this.mode === "agenttest1" && response.status === 409) {
         const conflict = await response.json().catch(() => null) as { code?: unknown } | null;
-        if (conflict?.code === "busy") throw new RetryableRelayError("The manager conversation is busy.");
+        if (conflict?.code === "busy") throw new ManagerTurnPendingError("The manager conversation is busy.");
         return null;
       }
       await response.body?.cancel();

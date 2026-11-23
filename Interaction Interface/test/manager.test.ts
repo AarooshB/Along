@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { readConfig } from "../src/config.ts";
 import { InteractionEngine } from "../src/engine.ts";
@@ -208,6 +209,97 @@ test("only one listener can claim a manager reply for an existing receipt", asyn
   right.receive(message);
   await Promise.all([left.drain(), right.drain()]);
   assert.deepEqual(sent, ["Same saved reply."]);
+});
+
+test("a competing listener waits for the completed result of a busy turn", { timeout: 5_000 }, async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "along-manager-busy-"));
+  const path = join(directory, "receipts.sqlite");
+  const first = new ConversationStore(path);
+  const second = new ConversationStore(path);
+  t.after(() => {
+    first.close();
+    second.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const release = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const sent: string[] = [];
+  const outcome = () => Response.json({
+    reply: "The original turn completed.", status: "completed", executionId: "run-1", replayed: true,
+  });
+  const engine = new InteractionEngine(first, { mode: "agenttest1", harness: new HttpHarnessRelay(
+    "http://127.0.0.1:3001", API_KEY, async (_url, init) => {
+      if (JSON.parse(String(init?.body)).messageId === "initial") {
+        return Response.json({ reply: "Setup reply.", status: "completed", executionId: "setup", replayed: false });
+      }
+      started.resolve();
+      await release.promise;
+      return outcome();
+    }, 3000, "agenttest1",
+  ) }, () => {});
+  engine.receive(inbound("initial", "Hello.", []));
+  await engine.drain();
+
+  let completed = false;
+  let busyReplies = 0;
+  const duplicate = new InteractionEngine(second, { mode: "agenttest1", harness: new HttpHarnessRelay(
+    "http://127.0.0.1:3001", API_KEY, async () => {
+      if (completed) return outcome();
+      if (++busyReplies === 2) {
+        void delay(20).then(() => {
+          completed = true;
+          release.resolve();
+        });
+      }
+      return Response.json({ code: "busy" }, { status: 409 });
+    }, 3000, "agenttest1",
+  ) }, () => {});
+  const message = inbound("duplicate", "What is open?", sent);
+  engine.receive(message);
+  await started.promise;
+  duplicate.receive(message);
+  await Promise.all([engine.drain(), duplicate.drain()]);
+  assert.equal(busyReplies, 2);
+  assert.deepEqual(sent, ["The original turn completed."]);
+});
+
+test("a busy turn that outlasts the relay deadline can still be delivered after restart", { timeout: 5_000 }, async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "along-manager-busy-restart-"));
+  const path = join(directory, "receipts.sqlite");
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const sent: string[] = [];
+  const message = inbound("still-running", "List tickets.", sent);
+  const results = (reply: string) => Response.json({
+    reply, status: "completed", executionId: "run-1", replayed: true,
+  });
+  const before = new ConversationStore(path);
+  try {
+    const engine = new InteractionEngine(before, { mode: "agenttest1", harness: new HttpHarnessRelay(
+      "http://127.0.0.1:3001", API_KEY, async (_url, init) => JSON.parse(String(init?.body)).messageId === "initial"
+        ? results("Setup reply.")
+        : Response.json({ code: "busy" }, { status: 409 }),
+      80, "agenttest1",
+    ) }, () => {});
+    engine.receive(inbound("initial", "Hello.", []));
+    engine.receive(message);
+    await engine.drain();
+    assert.deepEqual(sent, []);
+  } finally {
+    before.close();
+  }
+
+  const after = new ConversationStore(path);
+  try {
+    const engine = new InteractionEngine(after, { mode: "agenttest1", harness: new HttpHarnessRelay(
+      "http://127.0.0.1:3001", API_KEY, async () => results("Recovered stored reply."), 3000, "agenttest1",
+    ) }, () => {});
+    engine.receive(message);
+    engine.receive(message);
+    await engine.drain();
+    assert.deepEqual(sent, ["Recovered stored reply."]);
+  } finally {
+    after.close();
+  }
 });
 
 test("receipt migration preserves deduplication for a pre-existing listener database", (t) => {

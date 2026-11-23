@@ -8,17 +8,29 @@ import { assertPatchGrounded, type ProfileLookupResult } from "../tools/companyP
 import { assertDueDateGrounded, assertTitleGrounded, serviceCtx } from "../tools/common";
 import { checkSchedulingReply } from "../tools/scheduleTool";
 import { groundedIntakePeriod } from "../tools/scheduleFromMessagesTool";
-import { schedulingIntent } from "../tools/schedulingIntent";
+import { prepareManagerSchedule } from "../tools/managerScheduleIntent";
 import { resolveAssignee } from "../tools/ticketTools";
 import { addDays, dateInTimezone, nextMonday } from "../util/dates";
 import type { Proposal } from "./store";
 
-const CHANGE_REQUEST = /(?:^|[.!]\s*|\b(?:and|then)\s+|\b(?:can|could|would) you\s+|\b(?:want|need) you to\s+)(?:please\s+)?(?:add|apply|assign|change|close|create|draft|edit|file|generate|log|make|mark|open\s+(?:a|an|another|new)\b|record|reassign|regenerate|remove|replace|save|set|update)\b/i;
-const COMPLETION = /\b(?:i(?:['’]ve| have)?\s+(?:just\s+)?(?:added|applied|booked|cancelled|canceled|changed|closed|completed|created|deleted|filed|generated|logged|marked|moved|published|recorded|remembered|rescheduled|saved|scheduled|sent|set|updated)|(?:has|have|was|were|is) (?:been )?(?:successfully )?(?:booked|cancelled|canceled|closed|created|moved|published|rescheduled|saved|scheduled|updated)|(?:done|booked|cancelled|canceled|confirmed|rescheduled|saved)[.!])\b|^(?:done|confirmed|booked|cancelled|canceled|rescheduled|saved)[.!\s]*$/i;
+const REQUEST_START = String.raw`(?:^|[.!?]\s*)(?:(?:please|actually|also|hey)[,\s]+)*(?:(?:(?:can|could|would|will) you|(?:i|we) (?:want|need) you to|let['’]s)\s+(?:please\s+)?)?`;
+const CHANGE_VERB = String.raw`(?:add|apply|assign|change|close|create|draft|edit|file|generate|log|make|mark|open\s+(?:a|an|another|new)|put\s+(?:a|an|another)\s+(?:reminder|task|ticket)|record|reassign|regenerate|remove|rename|reopen|replace|save|set|update)\b`;
+const DIRECT_CHANGE = new RegExp(REQUEST_START + CHANGE_VERB, "i");
+const READ_THEN_CHANGE = new RegExp(REQUEST_START + String.raw`(?:find|list|check|look up|read|show|tell me)\b[^.!?]*\b(?:and(?: then)?|then)\s+(?:please\s+)?` + CHANGE_VERB, "i");
+const DECLINED = /^(?:no(?: thanks)?|never mind|scratch that|skip it|forget it|don['’]t do it)[.!\s]*$/i;
+const COMPLETION = /\b(?:i(?:['’]ve| have)?\s+(?:just\s+)?(?:added|applied|booked|cancelled|canceled|changed|closed|completed|created|deleted|filed|generated|logged|marked|moved|published|recorded|remembered|reopened|rescheduled|saved|scheduled|sent|set|updated)|(?:has|have|was|were|is) (?:been )?(?:successfully )?(?:booked|cancelled|canceled|closed|completed|created|marked (?:as )?(?:done|open|in progress)|moved|published|reopened|rescheduled|saved|scheduled|updated))\b|^(?:done|confirmed|booked|cancelled|canceled|rescheduled|saved)\b(?=\s*[.:,!–—]|\s*$)/i;
+const MEMORY_ACKNOWLEDGEMENT = /\bi(?:['’]ll| will) remember (?:that|this (?:preference|detail))\b/i;
 const PROPOSABLE_TOOLS = new Set(["create_ticket", "update_ticket", "update_company_profile", "generate_schedule", "schedule_from_messages"]);
+
+function requestsChange(text: string): boolean {
+  return DIRECT_CHANGE.test(text) || READ_THEN_CHANGE.test(text);
+}
 
 export function isAppointmentRequest(text: string): boolean {
   if (/\b(?:polic(?:y|ies)|preferences?|prefer|priorit(?:y|ies|ize)|recall|remember)\b/i.test(text)) return false;
+  if (/^(?:what|how much|is there|are there|do we charge)\b/i.test(text) &&
+      /\b(?:fee|fees|charge|charges|cost|pricing|rate|rates|refunds?)\b/i.test(text) &&
+      !/\b(?:and(?: then)?|then)\s+(?:book|cancel|change|move|reschedule)\b/i.test(text)) return false;
   return /\b(?:appointments?|bookings?|calendar|tutoring sessions?)\b/i.test(text) &&
     /\b(?:book|cancel|check|change|find|have|list|look\s*up|move|reschedule|schedule[ds]?|see|show|today|tomorrow|when|what|who)\b/i.test(text);
 }
@@ -31,15 +43,24 @@ export function managerActions(rt: Runtime, profile: CompanyProfile, text: strin
     if (!tool.mutating) return;
     if (!PROPOSABLE_TOOLS.has(tool.name)) throw new ToolPermissionError("This action is unavailable in the manager conversation.");
     const conversation = ctx.conversation!;
+    const previousRequest = conversation.priorUserMessages.at(-1) ?? "";
     const answeringClarification = /\?\s*$/.test(conversation.lastAssistantMessage ?? "") &&
-      !/\?\s*$/.test(text) && CHANGE_REQUEST.test(conversation.priorUserMessages.at(-1) ?? "");
-    if (!CHANGE_REQUEST.test(text) && !answeringClarification) {
+      !/\?\s*$/.test(text) && !DECLINED.test(text) && requestsChange(previousRequest);
+    if (!requestsChange(text) && !answeringClarification) {
       throw new ToolPermissionError("Only propose a change if the manager requested that change.");
     }
 
+    const scheduling = tool.name === "generate_schedule" || tool.name === "schedule_from_messages";
+    // A clarification can borrow facts from the immediately preceding manager request.
+    // Assistant wording and unrelated older turns are not evidence for new business values.
+    const groundedConversation = scheduling ? conversation : {
+      userMessage: answeringClarification ? `${previousRequest}\n${text}` : text,
+      priorUserMessages: [],
+    };
+    const grounded = { ...ctx, conversation: groundedConversation };
     let args = input;
     let ticketTitle: string | undefined;
-    if (tool.name === "generate_schedule" || tool.name === "schedule_from_messages") {
+    if (scheduling) {
       const intent = tool.name === "schedule_from_messages"
         ? groundedIntakePeriod(input as ScheduleRequest, conversation.userMessage)
         : input as ScheduleRequest;
@@ -47,30 +68,44 @@ export function managerActions(rt: Runtime, profile: CompanyProfile, text: strin
       const periodEnd = intent.periodEnd ?? addDays(weekStart, 6);
       args = { ...intent, weekStart, periodEnd };
       if (tool.name === "generate_schedule") {
-        const request = schedulingIntent(args as ScheduleRequest, ctx);
+        const request = await prepareManagerSchedule(rt.intake, profile.timezone, input as ScheduleRequest, ctx);
         for (const entry of [...(request.unavailability ?? []), ...(request.availabilityLimits ?? [])]) {
           await resolveAssignee(rt.services.employees, serviceCtx(ctx), entry.employee);
         }
         args = request;
       }
     } else if (tool.name === "update_company_profile") {
-      assertPatchGrounded(input as CompanyProfilePatch, ctx);
+      assertPatchGrounded(input as CompanyProfilePatch, grounded);
     } else if (tool.name === "create_ticket" || tool.name === "update_ticket") {
       const ticket = input as { assignee?: string; ticketId?: number; title?: string; dueDate?: string | null };
-      if (ticket.title) assertTitleGrounded(ticket.title, ctx);
+      if (ticket.title) assertTitleGrounded(ticket.title, grounded);
       const current = ticket.ticketId === undefined ? null : await rt.services.tickets.getTicket(serviceCtx(ctx), ticket.ticketId);
       if (ticket.ticketId !== undefined && !current) throw new ToolInputError(`Ticket #${ticket.ticketId} does not exist for this company.`);
       ticketTitle = current?.title;
       if (ticket.dueDate !== current?.dueDate) {
-        assertDueDateGrounded(ticket.dueDate, ctx);
+        assertDueDateGrounded(ticket.dueDate, grounded);
       }
-      if (ticket.assignee) await resolveAssignee(rt.services.employees, serviceCtx(ctx), ticket.assignee);
+      if (ticket.assignee) {
+        if (/^(?:me|myself)$/i.test(ticket.assignee)) {
+          const roster = await rt.services.employees.listEmployees(serviceCtx(ctx));
+          const manager = roster.find((employee) => employee.id === ctx.actor.employeeId);
+          if (!manager || !/\b(?:my task list|for me|to me|myself)\b/i.test(groundedConversation.userMessage)) {
+            throw new ToolInputError("Who should this task be assigned to?");
+          }
+          args = { ...ticket, assignee: manager.name };
+        } else {
+          await resolveAssignee(rt.services.employees, serviceCtx(ctx), ticket.assignee);
+        }
+      }
     }
 
     if (proposal && (proposal.tool !== tool.name || JSON.stringify(proposal.args) !== JSON.stringify(args))) {
       multiple = true;
     }
-    proposal ??= { token: randomBytes(4).toString("hex").toUpperCase(), tool: tool.name, args, now: ctx.now.toISOString(), conversation, ticketTitle };
+    proposal ??= {
+      token: randomBytes(4).toString("hex").toUpperCase(), tool: tool.name, args,
+      now: ctx.now.toISOString(), conversation: groundedConversation, ticketTitle,
+    };
     throw new ToolPermissionError("This change needs the manager's separate confirmation. It has not been applied.");
   };
 
@@ -94,6 +129,12 @@ export function managerActions(rt: Runtime, profile: CompanyProfile, text: strin
           ? topic.matches.map((m) => `${m.title}: ${m.details}`).join("\n")
           : `I don’t have information about ${topic.topic} on file.`,
         reason: "rendered a verified company lookup",
+      };
+    }
+    if (MEMORY_ACKNOWLEDGEMENT.test(reply)) {
+      return {
+        reply: "I haven’t saved a preference from this message. Tell me what you’d like me to remember.",
+        reason: "discarded an unverified memory acknowledgement",
       };
     }
     if (COMPLETION.test(reply)) {

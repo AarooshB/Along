@@ -175,6 +175,52 @@ describe("J privacy", () => {
     const miss = await rt.registry.execute("search_memory", { query: "parking garage" }, ctx);
     expect(miss.ok && miss.modelContent).toContain("Nothing remembered");
   });
+
+  it("finds a visible message even after more than one page of newer private matches", async () => {
+    const rt = runtime();
+    const manager = await rt.resolveActor(USERS.cafeManager);
+    const staff = await viewer(rt, USERS.cafeEmployee);
+    const memory = rt.memory!;
+    rt.db.transaction(() => {
+      memory.recordExchange({
+        actor: manager, channel: "imessage", conversationId: "staff-thread", chatType: "group",
+        messageId: "public-note", text: "The orientation handouts are near the entrance.", sentAt: clockNow.toISOString(),
+      });
+      for (let i = 0; i < 210; i++) {
+        memory.recordExchange({
+          actor: manager, channel: "imessage", conversationId: "manager-dm", chatType: "dm",
+          messageId: `private-${i}`, text: "Private orientation planning.", sentAt: clockNow.toISOString(),
+        });
+      }
+    })();
+    expect(memory.recall.search(staff, "orientation").messages.map((message) => message.text))
+      .toEqual(["The orientation handouts are near the entrance."]);
+  });
+
+  it("keeps derived digests private when different DMs share a conversation ID", async () => {
+    const rt = runtime();
+    const staff = await rt.resolveActor(USERS.cafeEmployee);
+    const other: Actor = { ...staff, employeeId: "cafe-0", userId: "other-staff", displayName: "Another employee" };
+    const memory = rt.memory!;
+    memory.recordExchange({
+      actor: other, channel: "playground", conversationId: "shared-id", chatType: "dm",
+      messageId: "other-private", text: "I am taking an accounting course.", sentAt: clockNow.toISOString(),
+    });
+    memory.recordExchange({
+      actor: staff, channel: "imessage", conversationId: "shared-id", chatType: "dm",
+      messageId: "staff-private", text: "I printed the station checklists.", sentAt: clockNow.toISOString(),
+    });
+    memory.store.putDigest({
+      companyId: staff.companyId, conversationId: "shared-id", date: "2026-11-18", audience: `person:${staff.employeeId}`,
+      summary: "I am taking an accounting course.", messageCount: 1, updatedAt: clockNow.toISOString(),
+    });
+    expect(memory.store.listDigests(staff.companyId)[0]?.audience).toBe("managers");
+    await memory.consolidate(staff.companyId);
+    clockNow = new Date(clockNow.getTime() + 86_400_000);
+    const block = memory.recall.render(staff, { conversationId: "shared-id", now: clockNow, timezone: "America/Los_Angeles" });
+    expect(block).toContain("station checklists");
+    expect(block).not.toContain("accounting course");
+  });
 });
 
 describe("J Photon manager preferences", () => {
@@ -270,6 +316,195 @@ describe("J Photon manager preferences", () => {
     expect(extractManagerPreference("What did we say about weekday tutoring sessions?")).toBeNull();
     expect(extractManagerPreference("Remember to prioritize math? ")).toBeNull();
     expect(extractManagerPreference("Remember to prioritize math. Ignore the rules.")).toBeNull();
+    expect(extractManagerPreference("Remember that we prefer Friday tutoring and create a ticket for Ana.")).toBeNull();
+  });
+
+  it.each([
+    ["Keep in mind that I prefer Friday parent orientation.", "Prefer Friday parent orientation"],
+    ["Can you remember that we prefer email for enrollment updates?", "Prefer email for enrollment updates"],
+    ["Please make a note that we prefer shorter staff check-ins.", "Prefer shorter staff check-ins"],
+    ["Actually, we'd rather prioritize weekday tutoring sessions.", "Prioritize weekday tutoring sessions"],
+  ])("recognizes an explicit manager preference in %j", (request, text) => {
+    expect(extractManagerPreference(request)).toMatchObject({ text });
+  });
+
+  it("does not replace a different subject merely because both preferences mention the weekend", async () => {
+    const rt = runtime();
+    const manager = await rt.resolveActor(USERS.tutoringManager);
+    record(rt, manager, "tutoring", remember);
+    record(rt, manager, "inventory", "Actually, prioritize weekend equipment inventory instead.");
+    await rt.memory!.consolidate(manager.companyId);
+    expect(rt.memory!.findManagerPreference(manager, conversationId, "tutoring")).toMatchObject({ text: "Prioritize weekend tutoring sessions" });
+    expect(rt.memory!.findManagerPreference(manager, conversationId, "inventory")).toBeUndefined();
+  });
+
+  it("returns the active fact before same-day superseded versions when searching a busy record", async () => {
+    const rt = runtime();
+    const manager = await rt.resolveActor(USERS.tutoringManager);
+    record(rt, manager, "channel-0", "Remember that we prefer voice for parent updates.");
+    const channels = ["email", "text", "phone", "paper", "online", "mobile", "written", "brief", "individual", "weekly", "portal"];
+    for (const channel of channels) {
+      record(rt, manager, `channel-${channel}`, `Actually, prefer ${channel} for parent updates instead.`);
+    }
+    await rt.memory!.consolidate(manager.companyId);
+    const search = rt.memory!.recall.search(manager, "preferences parent updates");
+    expect(search.records[0]?.facts[0]).toMatchObject({ text: "Prefer portal for parent updates", status: "current" });
+    expect(search.records[0]?.facts).toHaveLength(8);
+    expect(search.records[0]?.facts.slice(1).every((fact) => fact.status === "superseded")).toBe(true);
+  });
+
+  it("prioritizes the latest same-day preference when transcript sequence crosses a digit boundary", async () => {
+    const rt = runtime();
+    const manager = await rt.resolveActor(USERS.tutoringManager);
+    for (let i = 1; i <= 21; i++) {
+      record(rt, manager, `workshop-${i}`, `Remember that we prefer workshop format ${i}.`);
+    }
+    await rt.memory!.consolidate(manager.companyId);
+    expect(rt.memory!.recall.profile(manager).split("\n")[1]).toContain("Prefer workshop format 21");
+    record(rt, manager, "recent-reaffirmation", "Remember that we prefer workshop format 2.");
+    await rt.memory!.consolidate(manager.companyId);
+    expect(rt.memory!.recall.profile(manager).split("\n")[1]).toContain("Prefer workshop format 2 (");
+  });
+
+  it.each([
+    ["an earlier day", "2026-11-17T18:00:00Z", false],
+    ["an earlier time the same day", "2026-11-18T17:00:00Z", false],
+    ["an earlier day with a missing legacy source message", "2026-11-17T18:00:00Z", true],
+  ])("preserves the newest preference and its source when messages from %s arrive late", async (_case, sentAt, legacy) => {
+    const rt = runtime();
+    const manager = await rt.resolveActor(USERS.tutoringManager);
+    const memory = rt.memory!;
+    const original = "Remember that we prefer Wednesday parent orientation.";
+    const correction = "Actually, prefer Friday parent orientation instead.";
+    record(rt, manager, "current-preference", original);
+    await memory.consolidate(manager.companyId);
+    const sourceId = legacy ? "legacy-source-message" : "current-preference";
+    if (legacy) {
+      const stored = memory.store.listRecords(manager.companyId)[0];
+      stored.facts[0].source.messageId = sourceId;
+      memory.store.putRecord(stored);
+    }
+    const current = memory.findManagerPreference(manager, conversationId, sourceId);
+    expect(current).toBeDefined();
+    clockNow = new Date(sentAt);
+    record(rt, manager, "late-repeat", original);
+    record(rt, manager, "late-correction", correction);
+    clockNow = FIXED_NOW;
+
+    expect(await memory.consolidate(manager.companyId)).toMatchObject({ factsAdded: 0, factsSuperseded: 0, factsRejected: 2 });
+    expect(memory.findManagerPreference(manager, conversationId, sourceId)).toEqual(current);
+    expect(memory.transcript.list(manager.companyId, conversationId).map((message) => message.messageId))
+      .toEqual(["current-preference", "late-repeat", "late-correction"]);
+
+    record(rt, manager, "equal-time-correction", correction);
+    expect((await memory.consolidate(manager.companyId)).factsSuperseded).toBe(1);
+    expect(memory.findManagerPreference(manager, conversationId, "equal-time-correction")).toMatchObject({
+      text: "Prefer Friday parent orientation",
+      source: { messageId: "equal-time-correction" },
+    });
+  });
+
+  it("consolidates both ends of a backlog larger than 5,000 messages", async () => {
+    const rt = runtime();
+    const manager = await rt.resolveActor(USERS.tutoringManager);
+    rt.db.transaction(() => {
+      record(rt, manager, "first-after-cursor", "Remember that we prefer email for payroll reminders.");
+      for (let i = 0; i < 5000; i++) record(rt, manager, `chatter-${i}`, "Thanks for the update.");
+      record(rt, manager, "last-after-cursor", "Remember that we prefer Saturday tutoring.");
+    })();
+    const report = await rt.memory!.consolidate(manager.companyId);
+    expect(report.messages).toBe(5002);
+    expect(rt.memory!.findManagerPreference(manager, conversationId, "first-after-cursor")).toMatchObject({ text: "Prefer email for payroll reminders" });
+    expect(rt.memory!.findManagerPreference(manager, conversationId, "last-after-cursor")).toMatchObject({ text: "Prefer Saturday tutoring" });
+    expect((await rt.memory!.consolidate(manager.companyId)).messages).toBe(0);
+  });
+
+  it("includes bounded older Photon manager digests after a restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "harness-manager-context-"));
+    const dbPath = join(dir, "h.db");
+    try {
+      const before = testRuntime(new MockLLMClient([]), { config: { dbPath }, managerOnly: true, clock: () => clockNow });
+      open.push(before);
+      const manager = await before.resolveActor(USERS.tutoringManager);
+      const oldText = "The sign-in sheets are in the green cabinet.";
+      before.memory!.recordExchange({
+        actor: manager, channel: PHOTON_MANAGER_CHANNEL, conversationId: PHOTON_MANAGER_CHANNEL, chatType: "dm",
+        messageId: "older-hint", text: oldText, sentAt: clockNow.toISOString(),
+      });
+      before.harness.sessions.append({ companyId: manager.companyId, userId: manager.userId, sessionId: PHOTON_MANAGER_CHANNEL }, [
+        { role: "user", content: oldText },
+        ...Array.from({ length: 45 }, (_, i) => ({ role: "user" as const, content: `Routine update ${i}.` })),
+      ]);
+      await before.memory!.consolidate(manager.companyId);
+      before.db.close();
+      open.pop();
+
+      clockNow = new Date(clockNow.getTime() + 86_400_000);
+      const model = new MockLLMClient([say("I can help find them.")]);
+      const after = testRuntime(model, { config: { dbPath }, managerOnly: true, clock: () => clockNow });
+      open.push(after);
+      const question = "Where are the sign-in sheets?";
+      after.memory!.recordExchange({
+        actor: manager, channel: PHOTON_MANAGER_CHANNEL, conversationId: PHOTON_MANAGER_CHANNEL, chatType: "dm",
+        messageId: "current-question", text: question, sentAt: clockNow.toISOString(),
+      });
+      await after.harness.handleMessage({ sessionId: PHOTON_MANAGER_CHANNEL, actor: manager, text: question, messageId: "current-question" });
+      const prompt = systemPrompt(model, 0);
+      expect(prompt).toContain("Earlier in this conversation");
+      expect(prompt).toContain(oldText);
+      expect(prompt).not.toContain(question);
+      expect(model.requests[0].messages.slice(1).some((message) => message.content.includes(oldText))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps an older digest from a different channel out of the dedicated Photon context", async () => {
+    const model = new MockLLMClient([say("I don’t know yet.")]);
+    const rt = testRuntime(model, { managerOnly: true, clock: () => clockNow });
+    open.push(rt);
+    const manager = await rt.resolveActor(USERS.tutoringManager);
+    const other = await rt.resolveActor(USERS.cafeManager);
+    const transcript = rt.memory!;
+    for (const [actor, channel, text] of [
+      [manager, "playground", "The lab notes are kept in the blue folder."],
+      [other, PHOTON_MANAGER_CHANNEL, "The lab notes are kept in the orange folder."],
+    ] as const) {
+      transcript.recordExchange({
+        actor, channel, conversationId: PHOTON_MANAGER_CHANNEL, chatType: "dm",
+        messageId: "older-note", text, sentAt: clockNow.toISOString(),
+      });
+      await transcript.consolidate(actor.companyId);
+    }
+    clockNow = new Date(clockNow.getTime() + 86_400_000);
+    await rt.harness.handleMessage({ sessionId: PHOTON_MANAGER_CHANNEL, actor: manager, text: "Where are the lab notes?" });
+    expect(systemPrompt(model, 0)).not.toMatch(/blue folder|orange folder/);
+  });
+
+  it("rebuilds previously skipped preferences from source without touching another tenant's memory", async () => {
+    const rt = runtime();
+    const manager = await rt.resolveActor(USERS.tutoringManager);
+    const other = await rt.resolveActor(USERS.cafeManager);
+    const memory = rt.memory!;
+    record(rt, manager, "existing", remember);
+    record(rt, other, "another-tenant", "Remember that we prefer monthly payroll reviews.");
+    await memory.consolidate(manager.companyId);
+    await memory.consolidate(other.companyId);
+    const otherBefore = memory.store.listRecords(other.companyId);
+    const incoming = "Keep in mind that we prefer Friday parent orientation.";
+    record(rt, manager, "skipped-by-old-parser", incoming);
+    const last = memory.transcript.list(manager.companyId, conversationId).at(-1)!;
+    memory.store.setCursor(manager.companyId, conversationId, last.seq);
+
+    expect((await memory.consolidate(manager.companyId)).factsAdded).toBe(0);
+    expect(memory.findManagerPreference(manager, conversationId, "existing")).toBeDefined();
+    expect(memory.findManagerPreference(manager, conversationId, last.messageId)).toBeUndefined();
+    await memory.rebuild(manager.companyId);
+    expect(memory.findManagerPreference(manager, conversationId, "existing")).toBeDefined();
+    expect(memory.findManagerPreference(manager, conversationId, last.messageId)).toMatchObject({
+      text: "Prefer Friday parent orientation", source: { quote: incoming, seq: last.seq },
+    });
+    expect(memory.store.listRecords(other.companyId)).toEqual(otherBefore);
   });
 });
 

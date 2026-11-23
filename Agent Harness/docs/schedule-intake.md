@@ -56,6 +56,14 @@ Most scheduling input arrives as text. Schedule intake turns text into solver co
 
 The planner accepts up to 500 messages and 64,000 characters per analysis. Chat also accepts speaker-labeled threads up to this size. For long pasted threads, put period instructions before the first staff message. The chat model gets those instructions and a reference to the thread. The intake tool reads the original transcript in order, including late corrections and withdrawals. When the conversation grows, the chat model receives the newest complete turns that fit its prompt budget. The stored transcript and detailed results remain available for review.
 
+## Photon manager draft confirmations
+
+The manager conversation resolves stated days and date ranges in the company timezone before showing the confirmation. A request without a period defaults to the next Monday through Sunday. The preview can cover one day, a continuous date range, or a two-week period. For a request such as Monday and Wednesday only, the assistant asks for a continuous range or separate drafts.
+
+The existing rules-only intake checks staff names, dates, and work windows against the company's roster. If a draft includes multiple Fridays, a singular “Friday” needs an exact date and “every Friday” applies to each Friday. Unqualified hours such as “3 to 8” need a.m. or p.m. before the assistant offers a confirmation. For an immediate date clarification, the manager can reply with the day, such as “Friday.” Pasted staff messages use the time of the original proposal to resolve undated references such as “tomorrow,” even after local midnight.
+
+The saved result keeps complete and incomplete coverage distinct. The solver validates assignments, and the conversation reports unfilled positions with the draft identifier. Employee coverage outreach, leave approvals, and schedule publishing remain separate workflows.
+
 ## Known limits
 
 - One time window per clause. "Monday morning or Friday after 3" gives both days the same window.

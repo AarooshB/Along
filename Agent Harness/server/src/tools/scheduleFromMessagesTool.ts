@@ -67,6 +67,7 @@ export function createScheduleFromMessagesTool(intake: IntakeService) {
         ...period,
         useModel: ctx.confirmedProposal ? false : fromAgent ? undefined : direct.useModel,
         actorName: ctx.actor.displayName,
+        referenceTime: ctx.confirmedProposal ? ctx.proposalTime : undefined,
       });
       const generated = await intake.generate(service, {
         intake: result,

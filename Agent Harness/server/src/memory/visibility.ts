@@ -9,11 +9,15 @@ export interface Viewer {
   employeeId?: string;
 }
 
+/** A null filter grants access to every audience in the viewer's company. */
+export function visibleAudiences(viewer: Viewer): Audience[] | null {
+  if (viewer.role === "manager") return null;
+  return viewer.employeeId ? ["company", `person:${viewer.employeeId}`] : ["company"];
+}
+
 export function canSee(viewer: Viewer, audience: Audience): boolean {
-  if (viewer.role === "manager") return true;
-  if (audience === "company") return true;
-  if (audience === "managers") return false;
-  return !!viewer.employeeId && audience === `person:${viewer.employeeId}`;
+  const visible = visibleAudiences(viewer);
+  return visible === null || visible.includes(audience);
 }
 
 /** The audience of a conversation: a group is shared; a DM is private to the person (and managers). */

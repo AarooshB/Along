@@ -122,9 +122,12 @@ export function createCompanyProfileTools(service: CompanyProfileService, opts: 
  */
 export function assertPatchGrounded(patch: CompanyProfilePatch, ctx: ToolContext): void {
   const text = userAuthoredText(ctx);
+  const numbers = new Set(numericFacts(text));
   const problems: string[] = [];
   const check = (label: string, value: string | null | undefined) => {
-    if (value && groundedShare(value, text) < 0.6) problems.push(`${label} ("${value.slice(0, 80)}")`);
+    if (value && (groundedShare(value, text) < 0.6 || numericFacts(value).some((number) => !numbers.has(number)))) {
+      problems.push(`${label} ("${value.slice(0, 80)}")`);
+    }
   };
   check("businessName", patch.businessName);
   check("businessType", patch.businessType);
@@ -146,4 +149,10 @@ export function assertPatchGrounded(patch: CompanyProfilePatch, ctx: ToolContext
         `Save only what the user explicitly said. If you drafted a suggestion, show it to the user and ask them to confirm it first.`,
     );
   }
+}
+
+/** A grounded sentence cannot change a number or turn it into a percentage. */
+function numericFacts(text: string): string[] {
+  return [...text.matchAll(/\b\d+(?:\.\d+)?(?:\s*(?:%|percent\b))?/gi)]
+    .map(([fact]) => fact.toLowerCase().replace(/\s+/g, "").replace(/percent$/, "%"));
 }

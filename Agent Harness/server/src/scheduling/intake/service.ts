@@ -29,6 +29,8 @@ export interface AnalyzeInput {
   useModel?: boolean;
   /** Trusted display name of the caller (from the resolved actor, never from a request body). */
   actorName?: string;
+  /** Trusted reference clock for a previously approved input, set only by the caller. */
+  referenceTime?: Date;
 }
 
 /** An analysis as received back from a client: `request` is ignored and rebuilt server-side. */
@@ -154,7 +156,7 @@ export function createIntakeService(opts: IntakeServiceOptions): IntakeService {
       if (!profile || profile.companyId !== ctx.companyId) {
         throw new ServiceError("not_found", "The company needs a scheduling timezone on file.");
       }
-      const now = opts.clock();
+      const now = input.referenceTime ?? opts.clock();
       const weekStart = input.weekStart ?? nextMonday(dateInTimezone(now, profile.timezone));
       const periodEnd = input.periodEnd ?? addDays(weekStart, 6);
       if (periodEnd < weekStart || periodEnd > addDays(weekStart, 27)) {

@@ -36,6 +36,16 @@ function dateMatches(spoken: string, iso: string | undefined): boolean {
     (!year || year === iso.slice(0, 4));
 }
 
+export function checkRequestedScheduleRange(said: string, input: ScheduleRequest): void {
+  const range = Array.from(said.matchAll(explicitRange)).find(({ index }) => {
+    const clause = said.slice(0, index).split(/[.!?,;]|\b(?:and|but|while)\b/i).at(-1) ?? "";
+    return !scheduledAbsence.test(clause);
+  });
+  if (range && (!dateMatches(range[1], input.weekStart) || !dateMatches(range[2], input.periodEnd))) {
+    throw new ToolInputError(`Set weekStart to ${range[1]} and periodEnd to ${range[2]}, both in YYYY-MM-DD.`);
+  }
+}
+
 /** Catch obvious mismatches before a validly shaped but unintended draft can be saved. */
 export function schedulingIntent(input: ScheduleRequest, ctx: ToolContext): ScheduleRequest {
   if (ctx.source !== "agent" || !ctx.conversation) return input;
@@ -75,13 +85,7 @@ export function schedulingIntent(input: ScheduleRequest, ctx: ToolContext): Sche
       throw new ToolInputError(`${change.employee}'s time ${invented} was not specified. Omit an unspecified time boundary or ask for it.`);
     }
   }
-  const range = Array.from(said.matchAll(explicitRange)).find(({ index }) => {
-    const clause = said.slice(0, index).split(/[.!?,;]|\b(?:and|but|while)\b/i).at(-1) ?? "";
-    return !scheduledAbsence.test(clause);
-  });
-  if (range && (!dateMatches(range[1], input.weekStart) || !dateMatches(range[2], input.periodEnd))) {
-    throw new ToolInputError(`Set weekStart to ${range[1]} and periodEnd to ${range[2]}, both in YYYY-MM-DD.`);
-  }
+  checkRequestedScheduleRange(said, input);
   return {
     ...input,
     unavailability: absences.length ? absences : undefined,

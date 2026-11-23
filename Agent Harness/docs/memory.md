@@ -4,6 +4,10 @@
 
 The manager API records direct messages in the existing transcript. The consolidation job recognizes explicit requests such as “Remember that we want to prioritize weekend tutoring sessions” and a correction such as “Actually, prioritize weekday tutoring sessions instead.” It stores the active preference with the original message ID, quote, manager identity and conversation. A correction needs an identifiable preference on the same subject. A reaffirmation retains one active record. The manager only receives an acknowledgment after consolidation verifies the saved fact.
 
+“Keep in mind that I prefer parent orientation on Fridays” and similar direct requests also work. A recalled active preference ranks ahead of its superseded versions. A shared weekday alone cannot make a correction replace an unrelated preference. Delayed messages stay in the transcript while a newer active preference retains its source. The manager prompt keeps the short conversation history and can draw on bounded daily digests from the same company and manager channel after a restart. Search checks audience visibility before applying result limits.
+
+Existing records and transcripts are compatible with these rules. A message skipped under the earlier parser remains searchable as a message. Recovering it as a structured preference requires a deliberate company-scoped rebuild of derived memory. The manager pilot has no public rebuild route.
+
 Company policies and hours live in the profile. Tickets and staffing drafts live in their action stores. The model receives bounded session history and read-only memory recall. A preference informs conversation and remains distinct from the roster and solver constraints.
 
 The assistant remembers what people text it, across conversations, days and restarts. A staff member can say "I can't work Saturday" on Monday and "actually I can" on Wednesday. The manager who asks on Thursday then gets the corrected answer. The group chat keeps its context, so "that" and "the one Sam mentioned" make sense to the assistant.

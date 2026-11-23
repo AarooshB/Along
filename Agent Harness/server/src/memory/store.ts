@@ -34,26 +34,41 @@ export class MemoryStore {
         `INSERT INTO memory_digests (company_id, conversation_id, date, audience, summary, message_count, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (company_id, conversation_id, date) DO UPDATE SET
-           summary = excluded.summary, message_count = excluded.message_count, updated_at = excluded.updated_at`,
+           audience = excluded.audience, summary = excluded.summary,
+           message_count = excluded.message_count, updated_at = excluded.updated_at`,
       )
       .run(d.companyId, d.conversationId, d.date, d.audience, d.summary, d.messageCount, d.updatedAt);
   }
 
   /** Digests of a conversation (or of all conversations), newest day first. */
-  listDigests(companyId: string, opts: { conversationId?: string; before?: string; limit?: number } = {}): Digest[] {
+  listDigests(companyId: string, opts: { conversationId?: string; channel?: string; before?: string; limit?: number } = {}): Digest[] {
+    // Older digests are keyed by conversation ID. If an ID crosses channels, its
+    // summary cannot safely be attributed to one channel.
+    const channel = opts.channel === undefined ? "" : `
+      AND EXISTS (
+        SELECT 1 FROM channel_messages m
+        WHERE m.company_id = d.company_id AND m.conversation_id = d.conversation_id
+        GROUP BY m.conversation_id HAVING MIN(m.channel) = ? AND MAX(m.channel) = ?
+      )`;
+    const channelArgs = opts.channel === undefined ? [] : [opts.channel, opts.channel];
     const rows = this.db
       .prepare(
-        `SELECT * FROM memory_digests WHERE company_id = ? AND (? IS NULL OR conversation_id = ?) AND date < ?
-         ORDER BY date DESC, conversation_id LIMIT ?`,
+        `SELECT d.*,
+                CASE WHEN EXISTS (
+                  SELECT 1 FROM channel_messages m
+                  WHERE m.company_id = d.company_id AND m.conversation_id = d.conversation_id AND m.audience <> d.audience
+                ) THEN 'managers' ELSE d.audience END AS effective_audience
+         FROM memory_digests d WHERE d.company_id = ? AND (? IS NULL OR d.conversation_id = ?) AND d.date < ?${channel}
+         ORDER BY d.date DESC, d.conversation_id LIMIT ?`,
       )
-      .all(companyId, opts.conversationId ?? null, opts.conversationId ?? null, opts.before ?? "9999", opts.limit ?? 50) as {
-        company_id: string; conversation_id: string; date: string; audience: Audience; summary: string; message_count: number; updated_at: string;
+      .all(companyId, opts.conversationId ?? null, opts.conversationId ?? null, opts.before ?? "9999", ...channelArgs, opts.limit ?? 50) as {
+        company_id: string; conversation_id: string; date: string; effective_audience: Audience; summary: string; message_count: number; updated_at: string;
       }[];
     return rows.map((r) => ({
       companyId: r.company_id,
       conversationId: r.conversation_id,
       date: r.date,
-      audience: r.audience,
+      audience: r.effective_audience,
       summary: r.summary,
       messageCount: r.message_count,
       updatedAt: r.updated_at,

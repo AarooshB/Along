@@ -427,6 +427,20 @@ export interface TimeWindow {
   end?: string;
 }
 
+/** Leave an unqualified 12-hour window for the manager to clarify before drafting. */
+export function hasAmbiguousWindow(text: string, period: IntakeContext["period"]): boolean {
+  const timeText = maskSpans(text, extractDays(text, period).dateSpans);
+  const unqualified = (token: string) => {
+    const time = readTime(token);
+    return time && !time.suffix && !time.word && time.minutes >= 60 && time.minutes < 13 * 60 &&
+      !/^\d{2}:\d{2}$/.test(token.trim());
+  };
+  const range = BETWEEN_RE.exec(timeText) ?? RANGE_RE.exec(timeText);
+  if (range) return Boolean(unqualified(range[1]) && unqualified(range[2]));
+  const boundary = LEAVE_AT_RE.exec(timeText) ?? START_RE.exec(timeText) ?? END_RE.exec(timeText);
+  return Boolean(boundary && unqualified(boundary[1]));
+}
+
 /** Read a time window from a clause whose explicit dates are already masked. */
 export function extractWindow(text: string): TimeWindow {
   const win: TimeWindow = {};
@@ -860,6 +874,10 @@ function analyzeClause(evidence: string, sentenceHedge: boolean, refs: string[],
 
   if (kind === "except") return analyzeExcept(evidence, sentenceHedge, refs, ctx);
   const { days, dateSpans } = extractDays(evidence, ctx.period);
+  if (!days.length && ctx.mode === "manager_request" && ctx.period.weekStart === ctx.period.periodEnd &&
+      /\b(?:that|the same) day\b/i.test(evidence)) {
+    days.push({ date: ctx.period.weekStart });
+  }
   if (kind === "positive") return { ...none, handled: true, positiveDays: days };
 
   const win = extractWindow(maskSpans(evidence, dateSpans));

@@ -162,6 +162,7 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
           turnId: id,
           idempotencyKey: `photon-manager:${id}`,
           confirmedProposal: true,
+          proposalTime: new Date(proposal.now),
         });
         return void res.json(finish(actor, input, id, result.ok ? "completed" : "failed",
           confirmedReply(result, proposal.conversation.userMessage), { toolResult: result }));

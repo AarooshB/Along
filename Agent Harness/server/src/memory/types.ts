@@ -38,7 +38,11 @@ export interface MemoryFact {
   validUntil?: string;
   /** Id of the fact that corrected this one. Corrections are kept, not overwritten. */
   supersededBy?: string;
-  source: { conversationId: string; messageId: string; speaker: string; quote: string; userId?: string };
+  source: { conversationId: string; messageId: string; speaker: string; quote: string; userId?: string; seq?: number };
+}
+
+export function factSequence(fact: MemoryFact): number {
+  return fact.source.seq ?? Number(fact.id.match(/^f(\d+)/)?.[1] ?? 0);
 }
 
 export interface MemoryRecord {

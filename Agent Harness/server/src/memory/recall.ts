@@ -11,7 +11,7 @@ import { dateInTimezone, timeInTimezone, weekdayOf } from "../util/dates";
 import { clip, keywords } from "./extract";
 import type { MemoryStore } from "./store";
 import type { TranscriptStore } from "./transcript";
-import type { MemoryFact, MemoryRecord, TranscriptMessage } from "./types";
+import { factSequence, type MemoryFact, type MemoryRecord, type TranscriptMessage } from "./types";
 import { canSee, describeAudience, type Viewer } from "./visibility";
 
 export interface RecallViewer extends Viewer {
@@ -42,26 +42,37 @@ export class MemoryRecall {
   ) {}
 
   /** Prompt section for one turn. `excludeMessageId` is the message being answered (already the user turn). */
-  render(viewer: RecallViewer, opts: { conversationId?: string; excludeMessageId?: string; now: Date; timezone: string }): string {
+  render(viewer: RecallViewer, opts: {
+    conversationId?: string;
+    digestChannel?: string;
+    excludeMessageId?: string;
+    includeRecent?: boolean;
+    now: Date;
+    timezone: string;
+  }): string {
     const parts: string[] = [];
     const profile = this.profile(viewer);
     if (profile) parts.push(profile);
     if (opts.conversationId) {
       const today = dateInTimezone(opts.now, opts.timezone);
       const digests = this.store
-        .listDigests(viewer.companyId, { conversationId: opts.conversationId, before: today, limit: this.limits.digestDays })
+        .listDigests(viewer.companyId, {
+          conversationId: opts.conversationId, channel: opts.digestChannel, before: today, limit: this.limits.digestDays,
+        })
         .filter((d) => canSee(viewer, d.audience));
       if (digests.length) {
         const text = fit(digests.reverse().map((d) => `${cap(weekdayOf(d.date))} ${d.date}: ${d.summary}`), this.limits.digestChars, "keep-newest");
         parts.push(`Earlier in this conversation (daily digests, oldest first):\n${text}`);
       }
-      const recent = this.transcript
-        .list(viewer.companyId, opts.conversationId, { limit: this.limits.recentMessages + 1 })
-        .filter((m) => m.messageId !== opts.excludeMessageId && canSee(viewer, m.audience))
-        .slice(-this.limits.recentMessages);
-      if (recent.length) {
-        const lines = recent.map((m) => `[${stampOf(m, opts.timezone)}] ${m.senderKind === "assistant" ? "You (assistant)" : m.senderName}: ${clip(m.text, 400)}`);
-        parts.push(`Recent messages in this conversation (oldest first; the new message comes after these):\n${fit(lines, this.limits.recentChars, "keep-newest")}`);
+      if (opts.includeRecent !== false) {
+        const recent = this.transcript
+          .list(viewer.companyId, opts.conversationId, { limit: this.limits.recentMessages + 1, viewer })
+          .filter((m) => m.messageId !== opts.excludeMessageId)
+          .slice(-this.limits.recentMessages);
+        if (recent.length) {
+          const lines = recent.map((m) => `[${stampOf(m, opts.timezone)}] ${m.senderKind === "assistant" ? "You (assistant)" : m.senderName}: ${clip(m.text, 400)}`);
+          parts.push(`Recent messages in this conversation (oldest first; the new message comes after these):\n${fit(lines, this.limits.recentChars, "keep-newest")}`);
+        }
       }
     }
     return parts.join("\n\n");
@@ -77,7 +88,7 @@ export class MemoryRecall {
       }
     }
     if (!rows.length) return "";
-    rows.sort((a, b) => Number(b.own) - Number(a.own) || b.fact.statedOn.localeCompare(a.fact.statedOn) || b.fact.id.localeCompare(a.fact.id));
+    rows.sort((a, b) => Number(b.own) - Number(a.own) || mostRecentFirst(a.fact, b.fact));
     const lines = rows.map(({ fact, record }) => {
       const replaced = record.facts.filter((f) => f.supersededBy === fact.id && canSee(viewer, f.audience)).map((f) => `"${f.text}"`);
       const when = fact.kind === "availability" && fact.validUntil ? `, for ${fact.validUntil}` : fact.validUntil ? `, until ${fact.validUntil}` : "";
@@ -102,7 +113,7 @@ export class MemoryRecall {
         const scored = facts.map((f) => ({ f, s: hit(f.text) + hit(f.keys.join(" ")) }));
         const score = aliasScore + hit(r.title) * 2 + scored.reduce((n, x) => n + x.s, 0);
         const shown = (aliasScore ? facts : scored.filter((x) => x.s > 0).map((x) => x.f))
-          .sort((a, b) => b.statedOn.localeCompare(a.statedOn))
+          .sort((a, b) => Number(b.status === "current") - Number(a.status === "current") || mostRecentFirst(a, b))
           .slice(0, 8);
         return { r, score, shown };
       })
@@ -124,13 +135,14 @@ export class MemoryRecall {
       }));
 
     const messages = this.transcript
-      .search(viewer.companyId, terms.map((t) => t.slice(0, Math.max(4, t.length - 1))))
-      .filter((m) => canSee(viewer, m.audience))
-      .slice(0, limit)
+      .search(viewer.companyId, viewer, terms.map((t) => t.slice(0, Math.max(4, t.length - 1))), limit)
       .map((m) => ({ at: m.sentAt, from: m.senderKind === "assistant" ? "assistant" : m.senderName, where: describeAudience(m.audience), text: clip(m.text, 240) }));
     return { terms, records, messages };
   }
 }
+
+const mostRecentFirst = (a: MemoryFact, b: MemoryFact) =>
+  b.statedOn.localeCompare(a.statedOn) || factSequence(b) - factSequence(a);
 
 function stampOf(m: TranscriptMessage, timezone: string) {
   const d = new Date(m.sentAt);

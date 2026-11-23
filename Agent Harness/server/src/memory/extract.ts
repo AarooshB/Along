@@ -37,16 +37,24 @@ export function managerPreferenceRecordId(userId: string): string {
   return MANAGER_PREFERENCE_RECORD_PREFIX + createHash("sha256").update(userId).digest("hex");
 }
 
-const REMEMBER_PREFERENCE = /^(?:please )?remember (?:(?:that )?(?:i|we) (?:want to )?|to )?(prioritize|prefer|avoid) ([^.!?;\r\n]{1,160})[.!]?$/i;
-const CORRECT_PREFERENCE = /^actually,? (?:(?:i|we) (?:want to )?)?(prioritize|prefer|avoid) ([^.!?;\r\n]{1,160}) instead[.!]?$/i;
+const REMEMBER_PREFERENCE = /^(?:(?:can|could|would) you )?(?:please )?(?:remember|keep in mind|make a note|note)[ ,:]+(?:that )?/i;
+const CORRECT_PREFERENCE = /^actually[ ,:]+/i;
+const PREFERENCE_STATEMENT = /^(?:to |(?:i|we)(?:['’]d rather| want to| would rather)? )?(prioritize|prefer|avoid) ([^.!?;\r\n]{1,160})$/i;
+const ADDITIONAL_ACTION = /\b(?:and(?: then)?|then) (?:please )?(?:assign|cancel|close|create|delete|draft|generate|reschedule|send|update)\b/i;
 
 /** An explicit preference request. The saved value omits the command to remember or correct it. */
 export function extractManagerPreference(message: string): { kind: "remember" | "correct"; text: string; keys: string[] } | null {
   const sentence = message.trim().replace(/[ \t]+/g, " ");
   const correction = CORRECT_PREFERENCE.exec(sentence);
-  const match = correction ?? REMEMBER_PREFERENCE.exec(sentence);
+  const cue = correction ?? REMEMBER_PREFERENCE.exec(sentence);
+  if (!cue) return null;
+  if (sentence.endsWith("?") && !/^(?:can|could|would) you /i.test(sentence)) return null;
+  let statement = sentence.slice(cue[0].length).replace(/[.!?]$/, "").trim();
+  if (correction) statement = statement.replace(/ instead$/i, "");
+  const match = PREFERENCE_STATEMENT.exec(statement);
   if (!match) return null;
   const subject = match[2].trim();
+  if (ADDITIONAL_ACTION.test(subject)) return null;
   const keys = keywords(subject);
   if (!keys.length) return null;
   const verb = match[1].toLowerCase();

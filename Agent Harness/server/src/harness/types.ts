@@ -93,6 +93,8 @@ export interface ToolContext {
   idempotencyKey?: string;
   /** Set by an application after a human approves the exact parsed arguments. */
   confirmedProposal?: boolean;
+  /** Original proposal time for interpreting relative dates in approved source text. */
+  proposalTime?: Date;
   traceHttp?: (event: ServiceHttpExchange) => void;
   /**
    * Present for agent calls. Lets a tool check that model-generated arguments

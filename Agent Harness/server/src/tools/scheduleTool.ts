@@ -32,7 +32,7 @@ export function createScheduleTools(service: SchedulingService) {
         if (ctx.source === "agent" && ctx.conversation && looksLikeThread(ctx.conversation.userMessage)) {
           throw new ToolInputError("The user pasted staff messages. Call schedule_from_messages instead; it reads them itself.");
         }
-        return service.generateSchedule(serviceCtx(ctx), schedulingIntent(input, ctx));
+        return service.generateSchedule(serviceCtx(ctx), ctx.confirmedProposal ? input : schedulingIntent(input, ctx));
       },
       formatForModel: summarizeSchedule,
     }),

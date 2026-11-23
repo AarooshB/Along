@@ -33,7 +33,8 @@ const SYNONYMS: Record<string, string[]> = {
 const TIME_OFF_ALIASES = new Set(["pto", "leave", "vacat", "holid"]);
 const OPEN_CLOSE_TERMS = new Set(["open", "opening", "close", "closed", "closing"]);
 const HOUR_TERMS = new Set([
-  "hour", "time", "operating", "business", "store", "office", "weekday", "weekend", ...OPEN_CLOSE_TERMS, ...WEEKDAYS,
+  "hour", "time", "operating", "business", "store", "office", "weekday", "weekend",
+  "morning", "afternoon", "evening", ...OPEN_CLOSE_TERMS, ...WEEKDAYS,
 ]);
 const RELATIVE_DAYS = [["yesterday", -1], ["today", 0], ["tomorrow", 1]] as const;
 const LOCATION_TERMS = new Set(["where", "location", "located", "address", "phone", "telephone", "number"]);
@@ -49,7 +50,8 @@ const words = (s: string) =>
 
 export function lookupTopic(p: CompanyProfile, topic: string, now?: Date): TopicLookup {
   const terms = words(topic);
-  const matches = lookupHours(p, terms, now) ?? lookupField(p, terms) ?? lookupNamedFacts(p, terms);
+  const hourTerms = terms.map((term) => WEEKDAYS.find((day) => day.slice(0, 3) === term) ?? term);
+  const matches = lookupHours(p, hourTerms, now) ?? lookupField(p, terms) ?? lookupNamedFacts(p, terms);
   return { topic, status: matches.length ? "found" : "not_provided", matches };
 }
 
@@ -69,15 +71,26 @@ function lookupField(p: CompanyProfile, terms: string[]): TopicMatch[] | undefin
 function lookupNamedFacts(p: CompanyProfile, terms: string[]): TopicMatch[] {
   if (!terms.length) return [];
   const query = terms.map(stem);
+  const hasTerm = (stored: Set<string>, term: string) => stored.has(term) ||
+    SYNONYMS[term]?.some((alias) => stored.has(alias));
   const hits = (text: string) => {
     const stored = new Set(words(text).map(stem));
-    return query.every((term) => stored.has(term) || SYNONYMS[term]?.some((alias) => stored.has(alias))) ||
+    return query.every((term) => hasTerm(stored, term)) ||
       (query.length === 1 && TIME_OFF_ALIASES.has(query[0]) && stored.has("time") && stored.has("off"));
   };
   const matches: TopicMatch[] = [];
 
   for (const pol of p.companyPolicies) {
-    if (hits(`${pol.topic} ${pol.title}`)) matches.push({ kind: "policy", title: pol.title, details: pol.details });
+    const label = `${pol.topic} ${pol.title}`;
+    const labelTerms = new Set(words(label).map(stem));
+    const policyTerms = new Set([...labelTerms, ...words(pol.details).map(stem)]);
+    // A qualifier can come from the policy details when the lookup names a subject
+    // in its label. A cancellation deadline can be described there as a time threshold.
+    const hasCancellationDeadline = labelTerms.has("cance") &&
+      /\b(?:less than|at least|within)\s+\d+\s+(?:hours?|days?|minutes?)\b/i.test(pol.details);
+    const matchedDetails = query.some((term) => hasTerm(labelTerms, term)) &&
+      query.every((term) => hasTerm(policyTerms, term) || (term === "late" && hasCancellationDeadline));
+    if (hits(label) || matchedDetails) matches.push({ kind: "policy", title: pol.title, details: pol.details });
   }
   for (const i of p.relevantBusinessInformation) {
     if (hits(i.topic)) matches.push({ kind: "info", title: i.topic.replace(/_/g, " "), details: i.details });

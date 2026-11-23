@@ -14,14 +14,16 @@
  */
 import type { Actor, CompanyProfileService, EmployeeDirectory, ServiceContext } from "../contracts";
 import { classifyStaffText, MANAGER_ROLE } from "../channels/classifyStaffText";
-import { dateInTimezone, timeInTimezone } from "../util/dates";
+import { dateInTimezone, timeInTimezone, WEEKDAYS } from "../util/dates";
 import {
   clip, extractFacts, extractManagerPreference, MANAGER_PREFERENCE_RECORD_PREFIX, managerPreferenceRecordId,
   PHOTON_MANAGER_CHANNEL, type FactCandidate,
 } from "./extract";
 import type { MemoryStore } from "./store";
 import type { TranscriptStore } from "./transcript";
-import type { ConsolidationReport, MemoryFact, MemoryRecord, TranscriptMessage } from "./types";
+import { factSequence, type ConsolidationReport, type MemoryFact, type MemoryRecord, type TranscriptMessage } from "./types";
+
+const BATCH_SIZE = 5_000;
 
 export interface ConsolidatorDeps {
   transcript: TranscriptStore;
@@ -85,11 +87,8 @@ export class MemoryConsolidator {
     const touched = new Set<string>();
     const stamp = now.toISOString();
 
-    for (const conv of transcript.conversations(companyId)) {
-      const cursor = store.cursor(companyId, conv.conversationId);
-      if (conv.lastSeq <= cursor) continue;
-      const fresh = transcript.list(companyId, conv.conversationId, { afterSeq: cursor, limit: 5000 });
-      report.conversations++;
+    for (const { conv, fresh, firstBatch } of this.pendingBatches(companyId)) {
+      if (firstBatch) report.conversations++;
       report.messages += fresh.length;
 
       for (const m of fresh) {
@@ -99,7 +98,7 @@ export class MemoryConsolidator {
           if (m.senderRole !== "manager" || m.chatType !== "dm" || m.audience !== "managers" || !m.senderUserId) continue;
           const preference = extractManagerPreference(m.text);
           if (!preference) continue;
-          const saved = saveManagerPreference(records, m, m.senderUserId, preference, statedOn, stamp);
+          const saved = saveManagerPreference(records, transcript, m, m.senderUserId, preference, statedOn, stamp);
           if (saved) {
             touched.add(saved.recordId);
             report.factsAdded += saved.added;
@@ -139,7 +138,7 @@ export class MemoryConsolidator {
             audience: m.audience,
             status: "current",
             ...(c.validUntil ? { validUntil: c.validUntil } : {}),
-            source: { conversationId: m.conversationId, messageId: m.messageId, speaker: m.senderName, quote: clip(m.text, 220) },
+            source: { conversationId: m.conversationId, messageId: m.messageId, speaker: m.senderName, quote: clip(m.text, 220), seq: m.seq },
           };
           // A newer fact replaces an older one on the same subject and topic (same day/date or topic word).
           for (const old of record.facts) {
@@ -166,14 +165,20 @@ export class MemoryConsolidator {
       }
 
       // Rewrite the digest for every day this batch touched (compaction of the raw transcript).
+      const throughSeq = fresh[fresh.length - 1].seq;
       const days = new Set(fresh.map((m) => dateInTimezone(new Date(m.sentAt), timezone)));
       if (days.size) {
-        const all = transcript.list(companyId, conv.conversationId, { limit: 5000 });
+        const messagesByDay = new Map<string, TranscriptMessage[]>();
+        for (const message of transcript.list(companyId, conv.conversationId, { throughSeq, limit: BATCH_SIZE })) {
+          const day = dateInTimezone(new Date(message.sentAt), timezone);
+          if (!days.has(day)) continue;
+          const messages = messagesByDay.get(day);
+          if (messages) messages.push(message);
+          else messagesByDay.set(day, [message]);
+        }
         const notable = new Set<string>();
         for (const r of records.values()) for (const f of r.facts) if (f.source.conversationId === conv.conversationId) notable.add(f.source.messageId);
-        for (const day of days) {
-          const msgs = all.filter((m) => dateInTimezone(new Date(m.sentAt), timezone) === day);
-          if (!msgs.length) continue;
+        for (const [day, msgs] of messagesByDay) {
           store.putDigest({
             companyId,
             conversationId: conv.conversationId,
@@ -188,7 +193,7 @@ export class MemoryConsolidator {
       }
       store.transaction(() => {
         for (const id of touched) store.putRecord(records.get(id)!);
-        store.setCursor(companyId, conv.conversationId, fresh[fresh.length - 1].seq);
+        store.setCursor(companyId, conv.conversationId, throughSeq);
       });
     }
 
@@ -215,6 +220,22 @@ export class MemoryConsolidator {
     return report;
   }
 
+  /** Page from oldest to newest through the snapshot taken when this run started. */
+  private *pendingBatches(companyId: string) {
+    const { transcript, store } = this.deps;
+    for (const conv of transcript.conversations(companyId)) {
+      let afterSeq = store.cursor(companyId, conv.conversationId);
+      let firstBatch = true;
+      while (afterSeq < conv.lastSeq) {
+        const fresh = transcript.list(companyId, conv.conversationId, { afterSeq, throughSeq: conv.lastSeq, limit: BATCH_SIZE });
+        if (!fresh.length) break;
+        yield { conv, fresh, firstBatch };
+        afterSeq = fresh[fresh.length - 1].seq;
+        firstBatch = false;
+      }
+    }
+  }
+
   /**
    * "Actually I can do Saturday", "never mind": supersede what the speaker said before on that topic
    * with a dated correction fact. With no topic words, the speaker's most recent fact is corrected.
@@ -230,7 +251,7 @@ export class MemoryConsolidator {
     if (!own.length) return 0;
     let targets = own.filter(({ f }) => overlaps(f.keys, keys));
     if (!targets.length && !added.length) {
-      const latest = own.reduce((a, b) => (seqOf(b.f) > seqOf(a.f) ? b : a));
+      const latest = own.reduce((a, b) => (factSequence(b.f) > factSequence(a.f) ? b : a));
       targets = [latest];
     }
     for (const [i, { r, f }] of targets.entries()) {
@@ -242,7 +263,7 @@ export class MemoryConsolidator {
         statedOn,
         audience: m.audience,
         status: "current",
-        source: { conversationId: m.conversationId, messageId: m.messageId, speaker: m.senderName, quote: clip(m.text, 220) },
+        source: { conversationId: m.conversationId, messageId: m.messageId, speaker: m.senderName, quote: clip(m.text, 220), seq: m.seq },
       };
       supersede(f, correction.id);
       r.facts.push(correction);
@@ -254,16 +275,25 @@ export class MemoryConsolidator {
 }
 
 function saveManagerPreference(
-  records: Map<string, MemoryRecord>, m: TranscriptMessage, userId: string,
+  records: Map<string, MemoryRecord>, transcript: TranscriptStore, m: TranscriptMessage, userId: string,
   preference: NonNullable<ReturnType<typeof extractManagerPreference>>, statedOn: string, stamp: string,
 ): { recordId: string; added: number; superseded: number } | null {
   const recordId = managerPreferenceRecordId(userId);
   const record = records.get(recordId);
   const active = record?.facts.filter((fact) => fact.status === "current" && fact.kind === "preference" &&
     fact.audience === "managers" && fact.source.userId === userId && fact.source.conversationId === m.conversationId) ?? [];
-  const source = { conversationId: m.conversationId, messageId: m.messageId, speaker: m.senderName, quote: clip(m.text, 220), userId };
+  const source = {
+    conversationId: m.conversationId, messageId: m.messageId, speaker: m.senderName, quote: clip(m.text, 220), userId, seq: m.seq,
+  };
+  const arrivedLate = (fact: MemoryFact) => {
+    const savedAt = transcript.sentAt(m.companyId, m.channel, fact.source.conversationId, fact.source.messageId);
+    // Transcript writes normalize both timestamps to UTC. Ties use arrival order,
+    // and older snapshots without a corresponding transcript row still have a local date.
+    return savedAt === undefined ? statedOn < fact.statedOn : m.sentAt < savedAt;
+  };
   const duplicate = active.find((fact) => norm(fact.text) === norm(preference.text));
   if (record && duplicate) {
+    if (arrivedLate(duplicate)) return null;
     // Keep one active fact and point to the latest statement. The prior statements stay in the transcript.
     duplicate.source = source;
     duplicate.statedOn = statedOn;
@@ -275,11 +305,13 @@ function saveManagerPreference(
   const subject = (text: string) => norm(text).slice(text.indexOf(" ") + 1);
   let replaced = active.find((fact) => subject(fact.text) === subject(preference.text));
   if (preference.kind === "correct" && !replaced) {
-    const ranked = active.map((fact) => ({ fact, matches: fact.keys.filter((key) => preference.keys.includes(key)).length }))
+    const topic = new Set(preference.keys.filter((key) => !PREFERENCE_TIME_WORDS.has(key)));
+    const ranked = active.map((fact) => ({ fact, matches: fact.keys.filter((key) => topic.has(key)).length }))
       .sort((a, b) => b.matches - a.matches);
     if (!ranked[0]?.matches || ranked[0].matches === ranked[1]?.matches) return null;
     replaced = ranked[0].fact;
   }
+  if (replaced && arrivedLate(replaced)) return null;
 
   const target = record ?? upsertRecord(records, m.companyId, {
     recordId, recordType: "preference", title: "Manager preferences", aliases: ["manager", "preference", "preferences", "priority", "priorities"],
@@ -335,7 +367,10 @@ const sameScope = (a: MemoryFact, b: MemoryFact) => a.audience === b.audience ||
 const resolves = (text: string) => /\b(fixed|repaired|restocked|replaced|working again|back up|sorted|resolved)\b/i.test(text);
 const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
 const unique = (xs: string[]) => [...new Set(xs)];
-const seqOf = (f: MemoryFact) => Number(f.id.match(/^f(\d+)/)?.[1] ?? 0);
+const PREFERENCE_TIME_WORDS = new Set<string>([
+  ...WEEKDAYS, "weekend", "weekends", "weekday", "weekdays", "daily", "weekly", "monthly", "yearly",
+  "morning", "mornings", "afternoon", "afternoons", "evening", "evenings",
+]);
 
 /** One day of one conversation, compacted: who talked, how much, and the lines that mattered. */
 function digestOf(msgs: TranscriptMessage[], notable: Set<string>, timezone: string): string {

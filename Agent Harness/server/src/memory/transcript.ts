@@ -4,6 +4,7 @@
  */
 import type { DB } from "../local/db";
 import type { Audience, ChatType, TranscriptInput, TranscriptMessage } from "./types";
+import { visibleAudiences, type Viewer } from "./visibility";
 
 interface Row {
   seq: number;
@@ -67,23 +68,42 @@ export class TranscriptStore {
     return { message: toMessage(row), duplicate: inserted.changes === 0 };
   }
 
-  /** Messages of one conversation, oldest first. `afterSeq` reads only newer ones; `limit` keeps the newest. */
-  list(companyId: string, conversationId: string, opts: { afterSeq?: number; limit?: number } = {}): TranscriptMessage[] {
+  sentAt(companyId: string, channel: string, conversationId: string, messageId: string): string | undefined {
+    const row = this.db.prepare(
+      `SELECT sent_at FROM channel_messages
+       WHERE company_id = ? AND channel = ? AND conversation_id = ? AND message_id = ?`,
+    ).get(companyId, channel, conversationId, messageId) as { sent_at: string } | undefined;
+    return row?.sent_at;
+  }
+
+  /** Newest window for display, or the first batch after an explicit consolidation cursor. */
+  list(companyId: string, conversationId: string, opts: {
+    afterSeq?: number;
+    throughSeq?: number;
+    limit?: number;
+    viewer?: Viewer;
+  } = {}): TranscriptMessage[] {
+    const audience = audienceFilter(opts.viewer);
+    const order = opts.afterSeq === undefined ? "DESC" : "ASC";
     const rows = this.db
       .prepare(
         `SELECT * FROM (
-           SELECT * FROM channel_messages WHERE company_id = ? AND conversation_id = ? AND seq > ?
-           ORDER BY seq DESC LIMIT ?
+           SELECT * FROM channel_messages
+           WHERE company_id = ? AND conversation_id = ? AND seq > ? AND seq <= ?${audience.clause}
+           ORDER BY seq ${order} LIMIT ?
          ) ORDER BY seq`,
       )
-      .all(companyId, conversationId, opts.afterSeq ?? 0, opts.limit ?? 1000) as Row[];
+      .all(companyId, conversationId, opts.afterSeq ?? 0, opts.throughSeq ?? Number.MAX_SAFE_INTEGER,
+        ...audience.values, opts.limit ?? 1000) as Row[];
     return rows.map(toMessage);
   }
 
   conversations(companyId: string): ConversationSummary[] {
     const rows = this.db
       .prepare(
-        `SELECT conversation_id, MAX(chat_type) AS chat_type, MAX(audience) AS audience, COUNT(*) AS n,
+        `SELECT conversation_id, MAX(chat_type) AS chat_type,
+                CASE WHEN MIN(audience) = MAX(audience) THEN MIN(audience) ELSE 'managers' END AS audience,
+                COUNT(*) AS n,
                 MAX(seq) AS last_seq, MAX(sent_at) AS last_at
          FROM channel_messages WHERE company_id = ? GROUP BY conversation_id ORDER BY last_seq DESC`,
       )
@@ -99,12 +119,20 @@ export class TranscriptStore {
   }
 
   /** Keyword search over the raw transcript (grep-style, like Instinct). Newest first. */
-  search(companyId: string, terms: string[], limit = 200): TranscriptMessage[] {
+  search(companyId: string, viewer: Viewer, terms: string[], limit = 200): TranscriptMessage[] {
     if (!terms.length) return [];
     const where = terms.map(() => `LOWER(text) LIKE ?`).join(" OR ");
+    const audience = audienceFilter(viewer);
     const rows = this.db
-      .prepare(`SELECT * FROM channel_messages WHERE company_id = ? AND (${where}) ORDER BY seq DESC LIMIT ?`)
-      .all(companyId, ...terms.map((t) => `%${t.replace(/[%_]/g, "")}%`), limit) as Row[];
+      .prepare(`SELECT * FROM channel_messages WHERE company_id = ?${audience.clause} AND (${where}) ORDER BY seq DESC LIMIT ?`)
+      .all(companyId, ...audience.values, ...terms.map((t) => `%${t.replace(/[%_]/g, "")}%`), limit) as Row[];
     return rows.map(toMessage);
   }
+}
+
+function audienceFilter(viewer: Viewer | undefined): { clause: string; values: Audience[] } {
+  const audiences = viewer && visibleAudiences(viewer);
+  return audiences
+    ? { clause: ` AND audience IN (${audiences.map(() => "?").join(", ")})`, values: audiences }
+    : { clause: "", values: [] };
 }

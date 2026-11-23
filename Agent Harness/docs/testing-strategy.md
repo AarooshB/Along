@@ -57,4 +57,26 @@ Latency measures 12 legacy requests and 15 manager requests, including three fas
 
 The 13 scripted manager HTTP cases exercise profile changes, tenant isolation, ambiguity, real scheduling writes and independent validation, same-ID replay, and outages. A test interrupts receipt finalization after a ticket commit and verifies exactly one ticket and one user message after reopening. Other holdouts verify the previewed staffing dates across Chicago midnight and correct daily draft lookup. The full Harness suite passed 366 tests, the Python suite passed 44, and the Interaction Interface passed 26. Both TypeScript checks and the Playground build passed.
 
-The evaluation substitutes Spectrum delivery and uses fictional company data. A registered-phone run with the real Photon service is still pending. Open-ended model replies can still misinterpret free-form questions. Quotes and tool data cannot authorize writes. Confirmed action outcomes come from the tool execution.
+The evaluation substitutes Spectrum delivery and uses fictional company data. The original manager thread was tested separately with the existing Photon project. Open-ended model replies can still misinterpret free-form questions. Quotes and tool data cannot authorize writes. Confirmed action outcomes come from the tool execution.
+
+### Expanded stress pass
+
+Run the same BrightPath scenarios and nine extra cases against the current checkout or the manager version at `1e4762a`. Keep the scheduler and the local model running, and use Node 24 for the Photon driver.
+
+```bash
+PHOTON_NODE=/path/to/node24 npm run benchmark:photon -- --stress
+PHOTON_NODE=/path/to/node24 PHOTON_REFERENCE_DIR="/path/to/1e4762a/Agent Harness" npm run benchmark:photon -- --stress
+```
+
+| Measure | Manager reference | First repair pass | Final replay |
+| --- | ---: | ---: | ---: |
+| Scenario checks | 16 / 21 | 20 / 21 | 21 / 21 |
+| Sourced preference, correction and recall checks | 3 / 6 | 6 / 6 | 6 / 6 |
+| Expected tool selected in labelled cases | 11 / 11 | 10 / 11 | 11 / 11 |
+| Company fact and missing policy checks | 3 / 3 | 3 / 3 | 3 / 3 |
+| Loopback request median | 852 ms | 819 ms | 739 ms |
+| Loopback request 95th percentile | 2,558 ms | 3,006 ms | 3,215 ms |
+
+The reference sometimes promised to remember a preference without storing it. It also denied valid reminder and reopen requests after selecting the right tools. The first repair run invited a needless time clarification on a day-only reminder. The final replay confirmed the resulting task with its due date and no invented clock time. Each arm used a fresh fixture database. The latency samples cover 25, 27 and 28 injected events respectively, including confirmations and duplicate delivery.
+
+Independent holdouts exercised a 5,002-message consolidation backlog, delayed corrections, visibility before recall limits, a staffing confirmation spanning Chicago midnight, and ambiguous dates and hours. The transport burst injected 672 mixed events, produced all 96 eligible replies once and in order, and produced zero duplicate, unauthorized or group replies. Provider redelivery is still needed to recover a reply interrupted before send. An ambiguous send stays uncertain.

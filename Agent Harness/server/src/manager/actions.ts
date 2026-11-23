@@ -8,7 +8,7 @@ import { assertPatchGrounded, type ProfileLookupResult } from "../tools/companyP
 import { assertDueDateGrounded, assertTitleGrounded, serviceCtx } from "../tools/common";
 import { checkSchedulingReply } from "../tools/scheduleTool";
 import { groundedIntakePeriod } from "../tools/scheduleFromMessagesTool";
-import { prepareManagerSchedule } from "../tools/managerScheduleIntent";
+import { prepareManagerSchedule } from "./scheduleIntent";
 import { resolveAssignee } from "../tools/ticketTools";
 import { addDays, dateInTimezone, nextMonday } from "../util/dates";
 import { staffingOn } from "./reads";

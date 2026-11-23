@@ -50,13 +50,13 @@ The **Playground** still contains Chat, Execution Inspector, the JSON Tool Runne
 
 ## Run the Photon manager API
 
-From this folder on `agenttest1`, install the dependencies above. Start Ollama with `qwen3.5:4b` installed and run the Python scheduler in its own terminal.
+From this folder, install the dependencies above. Start Ollama with `qwen3.5:4b` installed and run the Python scheduler in its own terminal.
 
 ```bash
 .venv/bin/python -m uvicorn --app-dir scheduling scheduler.api:app --host 127.0.0.1 --port 8001
 ```
 
-Copy `.env.example` to `.env` if needed and set `PHOTON_AGENT_API_KEY` to a random secret, `PHOTON_MANAGER_PHONE` to your registered E.164 number, and `PHOTON_COMPANY_ID` and `PHOTON_MANAGER_USER_ID` to the intended company and manager. Use the same secret and phone in [Interaction Interface](../Interaction%20Interface/README.md#one-manager-on-agenttest1). To explicitly use the fictional BrightPath fixture, add these four values.
+Copy `.env.example` to `.env` if needed and set `PHOTON_AGENT_API_KEY` to a random secret, `PHOTON_MANAGER_PHONE` to your registered E.164 number, and `PHOTON_COMPANY_ID` and `PHOTON_MANAGER_USER_ID` to the intended company and manager. Use the same secret and phone in [Interaction Interface](../Interaction%20Interface/README.md#one-manager-mode-manager). To explicitly use the fictional BrightPath fixture, add these four values.
 
 ```dotenv
 PHOTON_DATA_MODE=fixture
@@ -85,8 +85,9 @@ What the manager can text:
 | “What tasks do I have?” · “What tasks are open?” · “What tasks does Jamie have?” | Read straight from the database in code (`server/src/manager/reads.ts`); no model call. |
 | “Mark task 2 done” · “Reopen task 2” | Applied right away. |
 | “What’s the schedule?” · “Who’s working Saturday?” · “When am I working?” | Reads the latest staffing draft in code. With no draft saved, it says how to make one. |
-| “Make next week’s schedule” | The CP-SAT solver drafts it after you reply with the `CONFIRM` code. |
-| “Update our cancellation policy …” | Profile edits also need the `CONFIRM` code. |
+| “Make next week’s schedule” | The CP-SAT solver drafts and saves it right away. |
+| “I got 3 employees A, B and C. A is off Tuesday … I can cover” | Schedules that team in code and remembers it for next time. |
+| “Update our cancellation policy …” | Profile edits need the `CONFIRM` code. |
 
 Managers can ask about stored company facts, remember and correct explicit preferences, read and manage tasks, and generate, read or validate staffing drafts. Drafts from pasted messages use the deterministic intake rules, and only verified constraints feed the draft. The Harness has no appointment calendar or schedule publication service. See the [manager architecture](docs/architecture.md#photon-manager-experiment) and [evaluation](docs/testing-strategy.md#photon-manager-evaluation).
 
@@ -109,6 +110,7 @@ The Python tests cover the solver and FastAPI. Vitest starts a temporary solver,
 - [Standalone API and examples](docs/scheduling-api.md)
 - [Testing strategy](docs/testing-strategy.md)
 - [Schedules from text messages](docs/schedule-intake.md)
+- [Manager conversation (routes, write policy, team schedules)](docs/manager-conversation.md)
 - [iMessage channel](docs/imessage-channel.md)
 - [Long-term memory](docs/memory.md)
 - [Live Qwen evaluation](docs/scheduling-evaluation.md)

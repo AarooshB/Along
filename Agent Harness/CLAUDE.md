@@ -9,6 +9,7 @@ Read [architecture](docs/architecture.md) and [tool contracts](docs/tool-contrac
 - Use SQLite `schedule_drafts` through the Action adapter for draft persistence. Keep the Python service stateless.
 - Preserve testing identities, ticket behavior, and the existing dashboard entry points when extending the planner.
 - Long-term memory ([memory](docs/memory.md)): the consolidation job is its only writer and the agent only reads it. Keep extraction deterministic and grounded, and filter every read by audience with `canSee()`. After changing extraction rules, rebuild with `POST /api/memory/consolidate?rebuild=1`.
+- Manager conversation ([manager conversation](docs/manager-conversation.md)): add exact answers as routes in `server/src/manager/routes.ts` and write guards in `actions.ts`. Replay each live failure in `server/tests/manager-crunch-tutor.test.ts`.
 - Route iMessage texts in code (`ImessageGateway`, `focusTicketTools`, `focusScheduleTools`), not with prompt wording. Add a test in `server/tests/i-imessage-channel.test.ts` or `j-memory.test.ts` for every live failure.
 
 Set up the native Python virtual environment and Node dependencies using the [README](README.md). Run `npm run test:solver`, `npm test`, `npm run typecheck`, and `npm run build:web`. Run `npm run benchmark:scheduling -- <label>` with Ollama and the standalone service up after changing scheduling prompts or tool schemas.

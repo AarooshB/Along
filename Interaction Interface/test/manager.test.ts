@@ -46,6 +46,9 @@ test("manager mode requires one phone and a key and uses a dedicated receipt dat
   assert.deepEqual([...config.allowedPhoneNumbers], [MANAGER]);
   assert.equal(config.databasePath, join(".data", "agenttest1", "test-project.sqlite"));
   assert.equal(config.allowGroups, false);
+  const named = readConfig({ ...env, MODE: "manager" });
+  assert.ok(named.mode === "agenttest1");
+  assert.equal(named.databasePath, config.databasePath);
   assert.throws(() => readConfig({ ...env, ALLOWED_PHONE_NUMBERS: `${MANAGER},${MANAGER}` }), /one manager phone/);
   assert.throws(() => readConfig({ ...env, PHOTON_AGENT_API_KEY: "", HARNESS_API_KEY: "other-key" }), /PHOTON_AGENT_API_KEY/);
   assert.throws(() => readConfig({ ...env, HARNESS_URL: "https://user:secret@example.com" }), /HARNESS_URL/);

@@ -14,7 +14,7 @@ The solver evaluates the supplied planning period and machine-readable policies.
 
 ## Photon manager experiment
 
-`agenttest1` connects the existing Photon direct conversation to one authenticated manager and company. It reuses the profile and tool registry, SQLite history and memory, and the CP-SAT staffing drafts. The experiment previews business changes and applies them after a one-time confirmation. [Architecture and decisions](architecture.md#photon-manager-experiment)
+`agenttest1` connects the existing Photon direct conversation to one authenticated manager and company. It reuses the profile and tool registry, SQLite history and memory, and the CP-SAT staffing drafts. Tasks and staffing drafts apply right away, profile edits after a one-time confirmation, and exact reads are answered in code. [Manager conversation](manager-conversation.md) [Architecture and decisions](architecture.md#photon-manager-experiment)
 
 | Finding | Change and verification |
 | --- | --- |

@@ -22,9 +22,12 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     throw new ConfigError("Set ALLOWED_PHONE_NUMBERS to a comma-separated list of E.164 phone numbers.");
   }
 
-  const mode = env.MODE?.trim() || "echo";
+  // MODE=manager is the documented name for the one-manager Agent Harness connection.
+  // MODE=agenttest1 is its original name and keeps working (same receipts folder).
+  const requested = env.MODE?.trim() || "echo";
+  const mode = requested === "manager" ? "agenttest1" : requested;
   if (mode !== "echo" && mode !== "ai" && mode !== "harness" && mode !== "agenttest1") {
-    throw new ConfigError("Set MODE to echo, ai, harness or agenttest1.");
+    throw new ConfigError("Set MODE to echo, ai, harness or manager.");
   }
 
   // MODE=harness relays every text to the Agent Harness, which resolves the sender's phone to a
@@ -50,10 +53,10 @@ export function readConfig(env: NodeJS.ProcessEnv) {
 
   if (mode === "agenttest1") {
     if (phoneNumbers.length !== 1) {
-      throw new ConfigError("MODE=agenttest1 needs one manager phone number in ALLOWED_PHONE_NUMBERS.");
+      throw new ConfigError("MODE=manager needs one manager phone number in ALLOWED_PHONE_NUMBERS.");
     }
     const photonAgentApiKey = env.PHOTON_AGENT_API_KEY?.trim();
-    if (!photonAgentApiKey) throw new ConfigError("Set PHOTON_AGENT_API_KEY for MODE=agenttest1.");
+    if (!photonAgentApiKey) throw new ConfigError("Set PHOTON_AGENT_API_KEY for MODE=manager.");
     const url = URL.parse(harnessUrl);
     if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password || /[?#]/.test(harnessUrl)) {
       throw new ConfigError("Set HARNESS_URL to the Agent Harness base URL, such as http://127.0.0.1:3001.");

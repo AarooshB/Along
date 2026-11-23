@@ -5,8 +5,8 @@ import { extractDays } from "../scheduling/intake";
 import { hasAmbiguousWindow } from "../scheduling/intake/rules";
 import type { IntakeService } from "../scheduling/intake/service";
 import { addDays, dateInTimezone, nextMonday, WEEKDAYS, weekdayOf } from "../util/dates";
-import { serviceCtx } from "./common";
-import { checkRequestedScheduleRange, needsAbsenceDate } from "./schedulingIntent";
+import { serviceCtx } from "../tools/common";
+import { checkRequestedScheduleRange, needsAbsenceDate } from "../tools/schedulingIntent";
 
 const scheduleRequest = /\b(?:draft|generate|schedule|staffing|roster)\b/i;
 const statedRestriction =

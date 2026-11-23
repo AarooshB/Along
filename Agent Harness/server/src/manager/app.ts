@@ -4,13 +4,11 @@ import { z } from "zod";
 import type { Runtime } from "../bootstrap";
 import type { Actor } from "../contracts";
 import type { AgentTurnResult, ChatMessage, ToolExecutionResult } from "../harness/types";
-import { extractManagerPreference, PHOTON_MANAGER_CHANNEL } from "../memory";
+import { PHOTON_MANAGER_CHANNEL } from "../memory";
 import { INLINE_CHAT_CHARS, MAX_INTAKE_CHARS } from "../scheduling/intake/limits";
 import { looksLikeThread } from "../scheduling/intake/transcript";
-import { confirmedReply, isAppointmentRequest, managerActions } from "./actions";
-import { answerSchedule, answerTasks, scheduleQuery, taskQuery } from "./reads";
-import { asksForSchedule, mentionsSchedule, parseTeam, planTeamSchedule, teamScheduleReply, teamScheduleRequest } from "./teamSchedule";
-import type { ScheduleResult } from "../contracts";
+import { managerActions } from "./actions";
+import { routeInCode, sourceId } from "./routes";
 import { ManagerStore, type ManagerConnection, type ManagerMessage, type Receipt, type TurnStatus } from "./store";
 
 export type { ManagerConnection } from "./store";
@@ -148,75 +146,13 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
     const id = start.ref;
     activeExecutions.add(id);
     try {
-      const command = /^(confirm|cancel)\s+([a-f0-9]{8})$/i.exec(input.text);
-      if (command) {
-        const action = command[1].toLowerCase() === "confirm" ? "confirm" : "cancel";
-        const proposal = store.claim(id, command[2].toUpperCase(), action, rt.clock());
-        if (!proposal || action === "cancel") {
-          const reply = proposal ? "Cancelled that proposed change." : "That confirmation code is no longer active. You can check the current records or request a new proposal.";
-          return void res.json(finish(actor, input, id, "completed", reply));
-        }
-        const result = await rt.registry.execute(proposal.tool, proposal.args, {
-          actor,
-          sessionId: SESSION_ID,
-          source: "agent",
-          now: rt.clock(),
-          conversation: proposal.conversation,
-          turnId: id,
-          idempotencyKey: `photon-manager:${id}`,
-          confirmedProposal: true,
-          proposalTime: new Date(proposal.now),
-        });
-        return void res.json(finish(actor, input, id, result.ok ? "completed" : "failed",
-          confirmedReply(result, proposal.conversation.userMessage), { toolResult: result }));
-      }
-
-      const preference = extractManagerPreference(input.text);
-      if (preference) {
-        await memory.consolidate(actor.companyId);
-        const saved = memory.findManagerPreference(actor, SESSION_ID, sourceId(input.messageId));
-        const reply = saved
-          ? `I’ll remember this preference: ${saved.text}`
-          : "Which saved preference should I replace? Include the subject and the new preference.";
-        return void res.json(finish(actor, input, id, "completed", reply));
-      }
-      // Reads are answered in code from the stored records (see reads.ts).
-      const tasks = taskQuery(input.text);
-      const schedule = tasks || isAppointmentRequest(input.text) ? undefined : scheduleQuery(input.text);
-      if (tasks || schedule) {
-        const deps = {
-          registry: rt.registry, actor, profile,
-          ctx: { actor, sessionId: SESSION_ID, source: "direct" as const, now: rt.clock(), turnId: id },
-        };
-        const reply = tasks ? await answerTasks(tasks, deps) : await answerSchedule(schedule!, deps);
-        return void res.json(finish(actor, input, id, "completed", reply));
-      }
-      // A team described in the text ("I got 3 employees A, B and C …") is scheduled in code.
-      const recent = rt.harness.sessions.get(sessionKey);
-      const priorUserTexts = recent.filter((m) => m.role === "user").slice(-3).map((m) => m.content);
-      const listedTeam = parseTeam(input.text);
-      if (listedTeam) store.saveTeam(listedTeam);
-      const team = listedTeam ?? store.team();
-      const wantsSchedule = listedTeam
-        ? mentionsSchedule(input.text) || priorUserTexts.some(mentionsSchedule)
-        : asksForSchedule(input.text);
-      if (listedTeam && !wantsSchedule) {
-        return void res.json(finish(actor, input, id, "completed",
-          `Got it, your team is ${listedTeam.join(", ")}. Text “make this week’s schedule” and tell me who’s off which day.`));
-      }
-      if (team && wantsSchedule && !isAppointmentRequest(input.text)) {
-        const plan = planTeamSchedule(input.text, team, profile, rt.clock());
-        const result = await rt.registry.execute("generate_schedule", teamScheduleRequest(plan, profile), {
-          actor, sessionId: SESSION_ID, source: "direct", now: rt.clock(), turnId: id, idempotencyKey: `photon-team:${id}`,
-        });
-        const reply = result.ok
-          ? teamScheduleReply(plan, { id: (result.output as ScheduleResult).draftId, result: result.output as ScheduleResult })
-          : "I couldn’t reach the scheduler just now, so nothing was saved. Please try again in a minute.";
-        return void res.json(finish(actor, input, id, result.ok ? "completed" : "failed", reply, { toolResult: result }));
-      }
-      if (isAppointmentRequest(input.text)) {
-        return void res.json(finish(actor, input, id, "completed",
-          "I can work with staffing drafts here. Appointment lookup, booking and changes aren’t available."));
+      const priorUserTexts = rt.harness.sessions.get(sessionKey)
+        .filter((message) => message.role === "user").map((message) => message.content);
+      const routed = await routeInCode({
+        rt, store, actor, profile, id, text: input.text, messageId: input.messageId, priorUserTexts,
+      });
+      if (routed) {
+        return void res.json(finish(actor, input, id, routed.status ?? "completed", routed.reply, { toolResult: routed.toolResult }));
       }
       const actions = managerActions(rt, profile, input.text);
       const result = await rt.harness.handleMessage({
@@ -254,9 +190,6 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
   return app;
 }
 
-function sourceId(messageId: string): string {
-  return `photon:${messageId}`;
-}
 
 function isRunning(receipt: Receipt): boolean {
   if (receipt.ownerPid === process.pid) return activeExecutions.has(receipt.executionId);

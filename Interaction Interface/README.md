@@ -1,6 +1,6 @@
 # Along Interaction Engine
 
-Text a Photon Spectrum Cloud number from an allowlisted iPhone. Along replies in the same conversation. `MODE=agenttest1` connects one manager's direct conversation to the full Agent Harness. Echo, local AI, and the staff-oriented relay are also available.
+Text a Photon Spectrum Cloud number from an allowlisted iPhone. Along replies in the same conversation. `MODE=manager` connects one manager's direct conversation to the full Agent Harness. Echo, local AI, and the staff-oriented relay are also available.
 
 ## Install
 
@@ -63,11 +63,11 @@ Text the same Photon number with `My demo word is maple.` After the AI replies, 
 
 ## Connect to the Agent Harness
 
-### One manager on `agenttest1`
+### One manager (`MODE=manager`)
 
 1. Start the [dedicated manager API and scheduler](../Agent%20Harness/README.md#run-the-photon-manager-api).
 2. Set `SPECTRUM_PROJECT_ID` and `SPECTRUM_PROJECT_SECRET` in this folder's `.env`. Set `ALLOWED_PHONE_NUMBERS` to the one registered manager's E.164 number. It must match `PHOTON_MANAGER_PHONE` in the Harness.
-3. Set `MODE=agenttest1`, `HARNESS_URL=http://127.0.0.1:3001`, and the same `PHOTON_AGENT_API_KEY` as the manager API. Run `npm start` under Node 24 from this folder.
+3. Set `MODE=manager` (the older name `agenttest1` still works), `HARNESS_URL=http://127.0.0.1:3001`, and the same `PHOTON_AGENT_API_KEY` as the manager API. Run `npm start` under Node 24 from this folder.
 4. Open the existing direct thread with the project's assigned Photon number in Messages. For the Crunch Tutor run (`npm run start:crunch` in the Harness), try “Add a task to follow up on unpaid invoices by Friday”, “What tasks do I have?”, “Make next week's schedule” (then the `CONFIRM` code), “Who's working Saturday?” and “How much is test prep?”.
 
 The first authenticated direct thread binds to the configured manager and company. Subsequent turns use the same thread and persisted history. Tasks are added and updated right away. For a staffing draft or a company profile change, review the details and reply with the displayed `CONFIRM` code. A confirmation applies once. To withdraw a pending change, send `CANCEL` and the same code.

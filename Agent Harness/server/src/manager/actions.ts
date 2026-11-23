@@ -1,0 +1,190 @@
+import { randomBytes } from "node:crypto";
+import type { Runtime } from "../bootstrap";
+import type { CompanyProfile, CompanyProfilePatch, ScheduleDraft, ScheduleRequest, Ticket } from "../contracts";
+import type { ReplyGuardResult } from "../harness/replyGuard";
+import { ToolInputError, ToolPermissionError, type ToolAuthorization } from "../harness/toolRegistry";
+import type { ToolExecutionResult, ToolResultSummary } from "../harness/types";
+import { assertPatchGrounded, type ProfileLookupResult } from "../tools/companyProfileTools";
+import { assertDueDateGrounded, assertTitleGrounded, serviceCtx } from "../tools/common";
+import { checkSchedulingReply } from "../tools/scheduleTool";
+import { groundedIntakePeriod } from "../tools/scheduleFromMessagesTool";
+import { schedulingIntent } from "../tools/schedulingIntent";
+import { resolveAssignee } from "../tools/ticketTools";
+import { addDays, dateInTimezone, nextMonday } from "../util/dates";
+import type { Proposal } from "./store";
+
+const CHANGE_REQUEST = /(?:^|[.!]\s*|\b(?:and|then)\s+|\b(?:can|could|would) you\s+|\b(?:want|need) you to\s+)(?:please\s+)?(?:add|apply|assign|change|close|create|draft|edit|file|generate|log|make|mark|open\s+(?:a|an|another|new)\b|record|reassign|regenerate|remove|replace|save|set|update)\b/i;
+const COMPLETION = /\b(?:i(?:['’]ve| have)?\s+(?:just\s+)?(?:added|applied|booked|cancelled|canceled|changed|closed|completed|created|deleted|filed|generated|logged|marked|moved|published|recorded|remembered|rescheduled|saved|scheduled|sent|set|updated)|(?:has|have|was|were|is) (?:been )?(?:successfully )?(?:booked|cancelled|canceled|closed|created|moved|published|rescheduled|saved|scheduled|updated)|(?:done|booked|cancelled|canceled|confirmed|rescheduled|saved)[.!])\b|^(?:done|confirmed|booked|cancelled|canceled|rescheduled|saved)[.!\s]*$/i;
+const PROPOSABLE_TOOLS = new Set(["create_ticket", "update_ticket", "update_company_profile", "generate_schedule", "schedule_from_messages"]);
+
+export function isAppointmentRequest(text: string): boolean {
+  if (/\b(?:polic(?:y|ies)|preferences?|prefer|priorit(?:y|ies|ize)|recall|remember)\b/i.test(text)) return false;
+  return /\b(?:appointments?|bookings?|calendar|tutoring sessions?)\b/i.test(text) &&
+    /\b(?:book|cancel|check|change|find|have|list|look\s*up|move|reschedule|schedule[ds]?|see|show|today|tomorrow|when|what|who)\b/i.test(text);
+}
+
+export function managerActions(rt: Runtime, profile: CompanyProfile, text: string) {
+  let proposal: Proposal | undefined;
+  let multiple = false;
+
+  const authorize: ToolAuthorization = async (tool, input, ctx) => {
+    if (!tool.mutating) return;
+    if (!PROPOSABLE_TOOLS.has(tool.name)) throw new ToolPermissionError("This action is unavailable in the manager conversation.");
+    const conversation = ctx.conversation!;
+    const answeringClarification = /\?\s*$/.test(conversation.lastAssistantMessage ?? "") &&
+      !/\?\s*$/.test(text) && CHANGE_REQUEST.test(conversation.priorUserMessages.at(-1) ?? "");
+    if (!CHANGE_REQUEST.test(text) && !answeringClarification) {
+      throw new ToolPermissionError("Only propose a change if the manager requested that change.");
+    }
+
+    let args = input;
+    let ticketTitle: string | undefined;
+    if (tool.name === "generate_schedule" || tool.name === "schedule_from_messages") {
+      const intent = tool.name === "schedule_from_messages"
+        ? groundedIntakePeriod(input as ScheduleRequest, conversation.userMessage)
+        : input as ScheduleRequest;
+      const weekStart = intent.weekStart ?? nextMonday(dateInTimezone(ctx.now, profile.timezone));
+      const periodEnd = intent.periodEnd ?? addDays(weekStart, 6);
+      args = { ...intent, weekStart, periodEnd };
+      if (tool.name === "generate_schedule") {
+        const request = schedulingIntent(args as ScheduleRequest, ctx);
+        for (const entry of [...(request.unavailability ?? []), ...(request.availabilityLimits ?? [])]) {
+          await resolveAssignee(rt.services.employees, serviceCtx(ctx), entry.employee);
+        }
+        args = request;
+      }
+    } else if (tool.name === "update_company_profile") {
+      assertPatchGrounded(input as CompanyProfilePatch, ctx);
+    } else if (tool.name === "create_ticket" || tool.name === "update_ticket") {
+      const ticket = input as { assignee?: string; ticketId?: number; title?: string; dueDate?: string | null };
+      if (ticket.title) assertTitleGrounded(ticket.title, ctx);
+      const current = ticket.ticketId === undefined ? null : await rt.services.tickets.getTicket(serviceCtx(ctx), ticket.ticketId);
+      if (ticket.ticketId !== undefined && !current) throw new ToolInputError(`Ticket #${ticket.ticketId} does not exist for this company.`);
+      ticketTitle = current?.title;
+      if (ticket.dueDate !== current?.dueDate) {
+        assertDueDateGrounded(ticket.dueDate, ctx);
+      }
+      if (ticket.assignee) await resolveAssignee(rt.services.employees, serviceCtx(ctx), ticket.assignee);
+    }
+
+    if (proposal && (proposal.tool !== tool.name || JSON.stringify(proposal.args) !== JSON.stringify(args))) {
+      multiple = true;
+    }
+    proposal ??= { token: randomBytes(4).toString("hex").toUpperCase(), tool: tool.name, args, now: ctx.now.toISOString(), conversation, ticketTitle };
+    throw new ToolPermissionError("This change needs the manager's separate confirmation. It has not been applied.");
+  };
+
+  const selectReply = (reply: string, results: ToolResultSummary[]): ReplyGuardResult => {
+    if (multiple) return { reply: "Please ask for one change at a time so I can show you exactly what to confirm.", reason: "multiple proposed changes" };
+    if (proposal) return { reply: proposalText(proposal), reason: "rendered the exact pending change" };
+    const date = /\b(tomorrow|today)\b/i.exec(text)?.[1]?.toLowerCase();
+    const draft = results.filter((result) => result.ok && result.tool === "get_schedule").at(-1)?.output as ScheduleDraft | undefined;
+    if (date && draft) {
+      const day = addDays(dateInTimezone(rt.clock(), profile.timezone), date === "tomorrow" ? 1 : 0);
+      return { reply: staffingOn(draft, day), reason: "rendered the requested day from the stored staffing draft" };
+    }
+    const schedule = checkSchedulingReply(reply, results, text);
+    if (schedule.reason) return schedule;
+    const profileResult = results.filter((r) => r.ok && r.tool === "get_company_profile").at(-1);
+    const lookup = profileResult?.output as ProfileLookupResult | undefined;
+    if (lookup?.status === "found" && lookup.topicLookup && results.length === 1) {
+      const topic = lookup.topicLookup;
+      return {
+        reply: topic.status === "found"
+          ? topic.matches.map((m) => `${m.title}: ${m.details}`).join("\n")
+          : `I don’t have information about ${topic.topic} on file.`,
+        reason: "rendered a verified company lookup",
+      };
+    }
+    if (COMPLETION.test(reply)) {
+      const failed = results.filter((result) => !result.ok).at(-1);
+      return {
+        reply: failed?.error ? cleanToolError(failed.error) : "I haven’t verified any completed change. What would you like me to check?",
+        reason: "discarded an unsupported completion claim",
+      };
+    }
+    return { reply };
+  };
+
+  return { authorize, selectReply, proposal: () => multiple ? undefined : proposal };
+}
+
+function proposalText(proposal: Proposal): string {
+  const args = proposal.args as Record<string, unknown>;
+  const preview = proposal.tool === "create_ticket" || proposal.tool === "update_ticket"
+    ? [
+        proposal.tool === "create_ticket" ? `Create the task “${args.title}”` : `Update task #${args.ticketId} “${proposal.ticketTitle}”`,
+        ...Object.entries(args).filter(([key]) => key !== "title" && key !== "ticketId")
+          .map(([key, value]) => `${labels[key] ?? key}: ${value === null ? "clear" : String(value)}`),
+      ].join("\n")
+    : proposal.tool === "generate_schedule" || proposal.tool === "schedule_from_messages"
+    ? [
+        `Save a staffing draft for ${args.weekStart} through ${args.periodEnd}.`,
+        ...Object.entries(args).filter(([key, value]) => key !== "weekStart" && key !== "periodEnd" && value !== undefined)
+          .map(([key, value]) => `${labels[key] ?? key}: ${JSON.stringify(value)}`),
+        ...(proposal.tool === "schedule_from_messages" ? ["Use the staff messages you supplied for this request."] : []),
+      ].join("\n")
+    : `Update the company profile with these values:\n${Object.entries(args)
+        .map(([key, value]) => `${labels[key] ?? key}: ${typeof value === "string" ? value : JSON.stringify(value)}`).join("\n")}`;
+  return `${preview}\nReply CONFIRM ${proposal.token} within 15 minutes to apply this change.`;
+}
+
+function staffingOn(draft: ScheduleDraft, date: string): string {
+  const { result } = draft;
+  const firstDay = result.weekStart ?? draft.weekStart;
+  if (!firstDay) return `Staffing draft #${draft.id} has no verified date range.`;
+  if (date < firstDay || date > (result.periodEnd ?? addDays(firstDay, 6))) {
+    return `Staffing draft #${draft.id} does not cover ${date}.`;
+  }
+  const shifts = result.assignments.filter((shift) => shift.date === date);
+  const gaps = result.unfilledShifts.filter((shift) => shift.date === date);
+  if (!shifts.length && !gaps.length) return `Staffing draft #${draft.id} has no shifts on ${date}.`;
+  const details = shifts.map((shift) => `${shift.label ?? "Shift"}, ${shift.start}–${shift.end}: ${shift.employeeNames.join(", ")}`);
+  return [
+    `Staffing draft #${draft.id} for ${date}:`,
+    ...details.slice(0, 10),
+    ...(details.length > 10 ? [`${details.length - 10} more shifts are in the draft.`] : []),
+    ...(gaps.length ? [`${gaps.length} shift(s) have open positions.`] : []),
+  ].join("\n");
+}
+
+const labels: Record<string, string> = {
+  assignee: "Assignee",
+  description: "Description",
+  dueDate: "Due date",
+  dueTime: "Due time",
+  status: "Status",
+  unavailability: "Unavailable",
+  availabilityLimits: "Availability limits",
+  companyPolicies: "Policies",
+  operatingHours: "Operating hours",
+  businessName: "Business name",
+  businessType: "Business type",
+  relevantBusinessInformation: "Business details",
+};
+
+export function confirmedReply(result: ToolExecutionResult, originalText: string): string {
+  if (!result.ok) {
+    return result.errorType === "execution_error"
+      ? "I couldn’t verify the outcome of that change. Check the current records before requesting it again."
+      : cleanToolError(result.message);
+  }
+  const schedule = checkSchedulingReply("", [{ ...result, callId: "confirmed" }], originalText);
+  if (schedule.reason) return schedule.reply;
+  if (result.tool === "create_ticket" || result.tool === "update_ticket") {
+    const { ticket, deduplicated } = result.output as { ticket: Ticket; deduplicated?: boolean };
+    if (deduplicated) return `Task #${ticket.id} “${ticket.title}” already exists.`;
+    const action = result.tool === "create_ticket" ? "Created" : "Updated";
+    const deadline = ticket.dueDate ? `, due ${ticket.dueDate}${ticket.dueTime ? ` at ${ticket.dueTime}` : ""}` : "";
+    return `${action} task #${ticket.id} “${ticket.title}” for ${ticket.assignee}${deadline}. Status: ${ticket.status.replace("_", " ")}.`;
+  }
+  if (result.tool === "update_company_profile") {
+    const { updatedFields } = result.output as { updatedFields: string[] };
+    return `Updated the company profile. Saved ${updatedFields.map((key) => (labels[key] ?? key).toLowerCase()).join(", ")}.`;
+  }
+  return "I couldn’t verify an outcome for that request.";
+}
+
+function cleanToolError(error: string): string {
+  return error.replace(/^Invalid arguments for "[^"]+": /, "");
+}

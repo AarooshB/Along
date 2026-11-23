@@ -52,6 +52,7 @@ export interface LLMRequest {
   messages: ChatMessage[];
   /** Omit or pass [] to force a plain-text answer. */
   tools?: LLMToolSpec[];
+  signal?: AbortSignal;
 }
 
 export interface LLMResponse {
@@ -90,6 +91,8 @@ export interface ToolContext {
   source: "agent" | "direct";
   turnId?: string;
   idempotencyKey?: string;
+  /** Set by an application after a human approves the exact parsed arguments. */
+  confirmedProposal?: boolean;
   traceHttp?: (event: ServiceHttpExchange) => void;
   /**
    * Present for agent calls. Lets a tool check that model-generated arguments

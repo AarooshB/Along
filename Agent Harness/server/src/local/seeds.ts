@@ -64,38 +64,39 @@ export type CompanySeed = z.infer<typeof companySeedSchema>;
 
 export function loadCompanySeeds(dir: string): CompanySeed[] {
   const files = readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
-  const seeds = files.map((f) => {
-    const path = join(dir, f);
-    const parsed = companySeedSchema.safeParse(JSON.parse(readFileSync(path, "utf8")));
-    if (!parsed.success) {
-      throw new Error(
-        `Invalid company seed ${path}: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
-      );
-    }
-    const seed = parsed.data;
-    const empIds = new Set(seed.employees.map((e) => e.id));
-    for (const u of seed.testUsers) {
-      if (u.employeeId && !empIds.has(u.employeeId)) {
-        throw new Error(`Seed ${path}: test user ${u.userId} references unknown employee ${u.employeeId}`);
-      }
-    }
-    const userIds = new Set(seed.testUsers.map((u) => u.userId));
-    for (const c of seed.contacts ?? []) {
-      if (c.employeeId && !empIds.has(c.employeeId)) {
-        throw new Error(`Seed ${path}: contact ${c.phone} references unknown employee ${c.employeeId}`);
-      }
-      if (c.userId && !userIds.has(c.userId)) {
-        throw new Error(`Seed ${path}: contact ${c.phone} references unknown test user ${c.userId}`);
-      }
-    }
-    return seed;
-  });
+  const seeds = files.map((f) => loadCompanySeed(join(dir, f)));
   const ids = new Set<string>();
   for (const s of seeds) {
     if (ids.has(s.profile.companyId)) throw new Error(`Duplicate companyId ${s.profile.companyId} in ${dir}`);
     ids.add(s.profile.companyId);
   }
   return seeds;
+}
+
+export function loadCompanySeed(path: string): CompanySeed {
+  const parsed = companySeedSchema.safeParse(JSON.parse(readFileSync(path, "utf8")));
+  if (!parsed.success) {
+    throw new Error(
+      `Invalid company seed ${path}: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
+    );
+  }
+  const seed = parsed.data;
+  const empIds = new Set(seed.employees.map((e) => e.id));
+  for (const u of seed.testUsers) {
+    if (u.employeeId && !empIds.has(u.employeeId)) {
+      throw new Error(`Seed ${path}: test user ${u.userId} references unknown employee ${u.employeeId}`);
+    }
+  }
+  const userIds = new Set(seed.testUsers.map((u) => u.userId));
+  for (const c of seed.contacts ?? []) {
+    if (c.employeeId && !empIds.has(c.employeeId)) {
+      throw new Error(`Seed ${path}: contact ${c.phone} references unknown employee ${c.employeeId}`);
+    }
+    if (c.userId && !userIds.has(c.userId)) {
+      throw new Error(`Seed ${path}: contact ${c.phone} references unknown test user ${c.userId}`);
+    }
+  }
+  return seed;
 }
 
 /** Expand recurring templates over the inclusive scheduling period. */

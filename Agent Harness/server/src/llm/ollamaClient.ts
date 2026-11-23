@@ -57,14 +57,14 @@ export class OllamaClient implements LLMClient {
     }
     if (this.sendThink) body.think = this.opts.think ?? false;
 
-    let res = await this.post("/api/chat", body);
+    let res = await this.post("/api/chat", body, request.signal);
     // Older Ollama builds / non-thinking models may reject the `think` field: retry once without it.
     if (res.status === 400 && this.sendThink) {
       const text = await res.text();
       if (/think/i.test(text)) {
         this.sendThink = false;
         delete body.think;
-        res = await this.post("/api/chat", body);
+        res = await this.post("/api/chat", body, request.signal);
       } else {
         throw new LLMError(`Ollama returned 400: ${text}`, false);
       }
@@ -78,7 +78,7 @@ export class OllamaClient implements LLMClient {
         const options = body.options as Record<string, unknown>;
         options.temperature = Math.min(1, ((options.temperature as number) ?? 0.2) + 0.5);
         options.seed = Date.now() % 100000;
-        res = await this.post("/api/chat", body);
+        res = await this.post("/api/chat", body, request.signal);
         if (res.status === 500) {
           const again = await res.text();
           throw new LLMError(
@@ -154,15 +154,17 @@ export class OllamaClient implements LLMClient {
     }
   }
 
-  private async post(path: string, body: unknown): Promise<Response> {
+  private async post(path: string, body: unknown, signal?: AbortSignal): Promise<Response> {
+    const timeout = AbortSignal.timeout(this.opts.timeoutMs ?? 120_000);
     try {
       return await this.fetchImpl(`${this.opts.host}${path}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(this.opts.timeoutMs ?? 120_000),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
     } catch (err) {
+      signal?.throwIfAborted();
       const reason = err instanceof Error ? err.message : String(err);
       const timedOut = err instanceof Error && (err.name === "TimeoutError" || /timed? ?out|aborted/i.test(reason));
       // Timeouts are NOT retried: a second attempt would double an already long wait.

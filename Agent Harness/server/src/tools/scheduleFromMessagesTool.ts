@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ScheduleResult } from "../contracts";
+import type { ScheduleRequest, ScheduleResult } from "../contracts";
 import { ServiceError } from "../contracts/errors";
 import { schedulePeriodSchema } from "../contracts/schemas";
 import { defineTool } from "../harness/toolRegistry";
@@ -58,17 +58,14 @@ export function createScheduleFromMessagesTool(intake: IntakeService) {
       }
       // The model may only choose the period when the user named it; otherwise use the
       // default (next Monday–Sunday). Live qwen picked a Thursday-start week for "saturday".
-      const periodText = fromAgent && text && text.length > INLINE_CHAT_CHARS && looksLikeThread(text)
-        ? threadPreamble(text)
-        : text ?? "";
-      const period = fromAgent && !periodNamed(periodText, input.weekStart)
-        ? { weekStart: undefined, periodEnd: undefined }
+      const period = fromAgent && !ctx.confirmedProposal
+        ? groundedIntakePeriod(input, text ?? "")
         : { weekStart: input.weekStart, periodEnd: input.periodEnd };
       const result = await intake.analyze(service, {
         text: messages?.length ? undefined : text,
         messages,
         ...period,
-        useModel: fromAgent ? undefined : direct.useModel,
+        useModel: ctx.confirmedProposal ? false : fromAgent ? undefined : direct.useModel,
         actorName: ctx.actor.displayName,
       });
       const generated = await intake.generate(service, {
@@ -79,6 +76,15 @@ export function createScheduleFromMessagesTool(intake: IntakeService) {
     },
     formatForModel: (out) => summarizeIntake(out),
   });
+}
+
+type IntakePeriod = Pick<ScheduleRequest, "weekStart" | "periodEnd">;
+
+export function groundedIntakePeriod(input: IntakePeriod, text: string): IntakePeriod {
+  const periodText = text.length > INLINE_CHAT_CHARS && looksLikeThread(text) ? threadPreamble(text) : text;
+  return periodNamed(periodText, input.weekStart)
+    ? { weekStart: input.weekStart, periodEnd: input.periodEnd }
+    : {};
 }
 
 export function summarizeIntake(out: ScheduleFromMessagesOutput): string {

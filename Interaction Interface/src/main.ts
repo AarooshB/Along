@@ -18,6 +18,9 @@ async function main(): Promise<void> {
     : config.mode === "harness" ? {
       mode: "harness" as const,
       harness: new HttpHarnessRelay(config.harnessUrl, config.harnessApiKey),
+    } : config.mode === "agenttest1" ? {
+      mode: "agenttest1" as const,
+      harness: new HttpHarnessRelay(config.harnessUrl, config.photonAgentApiKey, undefined, undefined, "agenttest1"),
     } : {
       mode: "ai" as const,
       ai: new OllamaProvider(config.ollamaModel),

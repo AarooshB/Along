@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { ToolRegistry } from "./toolRegistry";
+import { ToolRegistry, type ToolAuthorization } from "./toolRegistry";
 import { guardReply, type ReplyGuardResult } from "./replyGuard";
 import { InMemorySessionStore, type ProcessedMessageStore, type SessionStore } from "./sessionStore";
 import type {
@@ -38,6 +38,7 @@ export interface AgentHarnessOptions {
   sessions?: SessionStore & Partial<ProcessedMessageStore>;
   /** Max rounds of "LLM asks for tools -> harness runs them". Default 5. */
   maxIterations?: number;
+  maxToolCallsPerRound?: number;
   /** Extra attempts for LLM errors marked `retryable`. Default 1. */
   llmRetries?: number;
   /** Append a system note when the reply claims a success the tool results contradict. Default true. */
@@ -65,6 +66,13 @@ export interface HandleMessageInput {
   text: string;
   /** Optional idempotency key: the same messageId returns the stored result instead of re-running. */
   messageId?: string;
+  turnId?: string;
+  signal?: AbortSignal;
+  authorizeTool?: ToolAuthorization;
+  /** Select what the manager receives and what subsequent turns see. */
+  selectReply?: (reply: string, results: ToolResultSummary[]) => ReplyGuardResult;
+  /** Persist the complete exchange in the caller's transaction. */
+  saveTurn?: (result: AgentTurnResult, messages: ChatMessage[]) => void;
 }
 
 const FINAL_ANSWER_NUDGE =
@@ -83,6 +91,7 @@ export class AgentHarness {
   readonly sessions: SessionStore & Partial<ProcessedMessageStore>;
   readonly maxIterations: number;
   private readonly llmRetries: number;
+  private readonly maxToolCallsPerRound: number;
   private readonly replyGuard: boolean;
   private readonly checkToolReply: AgentHarnessOptions["checkToolReply"];
   private readonly focusTools: AgentHarnessOptions["focusTools"];
@@ -98,6 +107,7 @@ export class AgentHarness {
     this.sessions = opts.sessions ?? new InMemorySessionStore();
     this.maxIterations = opts.maxIterations ?? 5;
     this.llmRetries = opts.llmRetries ?? 1;
+    this.maxToolCallsPerRound = opts.maxToolCallsPerRound ?? Infinity;
     this.replyGuard = opts.replyGuard ?? true;
     this.checkToolReply = opts.checkToolReply;
     this.focusTools = opts.focusTools;
@@ -109,9 +119,9 @@ export class AgentHarness {
   }
 
   async handleMessage(input: HandleMessageInput): Promise<AgentTurnResult> {
-    const { sessionId, actor, text: userText, messageId } = input;
+    const { sessionId, actor, text: userText, messageId, signal } = input;
     const key: SessionKey = { companyId: actor.companyId, userId: actor.userId, sessionId };
-    const turnId = randomUUID();
+    const turnId = input.turnId ?? randomUUID();
     const idempotencyKey = messageId
       ? `message:${createHash("sha256").update(JSON.stringify([actor.userId, sessionId, messageId])).digest("hex")}`
       : undefined;
@@ -157,6 +167,7 @@ export class AgentHarness {
     record({ type: "user_message", content: userText });
 
     try {
+      signal?.throwIfAborted();
       const { allowed, denied } = this.registry.partition(actor);
       const focus = this.focusTools?.({ actor, text: userText, allowedTools: allowed })?.filter((t) => allowed.includes(t));
       const history = this.sessions.get(key);
@@ -206,8 +217,9 @@ export class AgentHarness {
           tools: tools.map((t) => t.name),
         });
         const started = performance.now();
-        const response = await this.chatWithRetry({ messages, tools }, iterations, record);
-        const toolCalls = response.toolCalls.map((c, idx) => ({
+        const response = await this.chatWithRetry({ messages, tools, signal }, iterations, record);
+        signal?.throwIfAborted();
+        const toolCalls = response.toolCalls.slice(0, this.maxToolCallsPerRound).map((c, idx) => ({
           ...c,
           id: c.id || `call_${iterations}_${idx + 1}`,
         }));
@@ -229,6 +241,7 @@ export class AgentHarness {
 
         // Run requested tools sequentially (order can matter, e.g. create then list).
         for (const call of toolCalls) {
+          signal?.throwIfAborted();
           record({ type: "tool_call", iteration: iterations, callId: call.id, tool: call.name, arguments: call.arguments });
           const result = await this.registry.execute(call.name, call.arguments, {
             sessionId,
@@ -238,7 +251,7 @@ export class AgentHarness {
             turnId,
             idempotencyKey,
             conversation,
-          });
+          }, input.authorizeTool);
           for (const exchange of result.httpTrace ?? []) {
             record({ type: "tool_http", iteration: iterations, callId: call.id, tool: call.name, exchange });
           }
@@ -293,7 +306,7 @@ export class AgentHarness {
         const messages = buildMessages(true);
         record({ type: "llm_request", iteration: iterations, messageCount: messages.length, tools: [] });
         const started = performance.now();
-        const response = await this.chatWithRetry({ messages, tools: [] }, iterations, record);
+        const response = await this.chatWithRetry({ messages, tools: [], signal }, iterations, record);
         record({
           type: "llm_response",
           iteration: iterations,
@@ -307,8 +320,10 @@ export class AgentHarness {
           `I stopped after ${this.maxIterations} rounds of tool calls without a final answer.`;
       }
 
+      signal?.throwIfAborted();
       if (this.replyGuard) {
-        const checked = this.checkToolReply?.(reply, toolResults, userText);
+        const selected = input.selectReply?.(reply, toolResults);
+        const checked = selected?.reason ? selected : this.checkToolReply?.(reply, toolResults, userText);
         const guarded = checked?.reason ? checked : guardReply(reply, toolResults, (t) => !!this.registry.get(t)?.mutating);
         if (guarded.reason) {
           record({ type: "reply_guard", reason: guarded.reason, originalReply: reply });
@@ -318,9 +333,13 @@ export class AgentHarness {
 
       turnMessages.push({ role: "assistant", content: reply });
       record({ type: "final_response", content: reply, totalDurationMs: Math.round(performance.now() - turnStarted) });
-      this.sessions.append(key, turnMessages);
       const result = finish(false, reply);
-      if (messageId && this.sessions.putProcessed) this.sessions.putProcessed(key, messageId, result);
+      if (input.saveTurn) {
+        input.saveTurn(result, turnMessages);
+      } else {
+        this.sessions.append(key, turnMessages);
+        if (messageId && this.sessions.putProcessed) this.sessions.putProcessed(key, messageId, result);
+      }
       return result;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -347,8 +366,10 @@ export class AgentHarness {
   ): Promise<LLMResponse> {
     for (let attempt = 0; ; attempt++) {
       try {
+        req.signal?.throwIfAborted();
         return await this.llm.chat(req);
       } catch (err) {
+        req.signal?.throwIfAborted();
         const retryable = (err as { retryable?: unknown })?.retryable === true;
         if (!retryable || attempt >= this.llmRetries) throw err;
         record({

@@ -1,3 +1,4 @@
+import { setTimeout as wait } from "node:timers/promises";
 import type { NormalizedMessage } from "./messaging.ts";
 
 /** Relays one inbound text to the Agent Harness and returns the reply, or null to stay silent. */
@@ -7,45 +8,95 @@ export interface HarnessRelay {
 
 // The harness may run the local model several times (tools, then the reply) for one text.
 const HARNESS_TIMEOUT_MS = 150_000;
+const MANAGER_RETRY_DELAY_MS = 250;
+const RETRYABLE_STATUSES = new Set([408, 429, 502, 503, 504]);
+
+type RelayMode = "harness" | "agenttest1";
+
+class RetryableRelayError extends Error {}
 
 export class HttpHarnessRelay implements HarnessRelay {
   private readonly endpoint: string;
   private readonly apiKey: string | undefined;
   private readonly request: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly mode: RelayMode;
 
-  constructor(baseUrl: string, apiKey?: string, request: typeof fetch = fetch, timeoutMs = HARNESS_TIMEOUT_MS) {
-    this.endpoint = `${baseUrl.replace(/\/$/, "")}/api/channels/imessage/inbound`;
+  constructor(
+    baseUrl: string,
+    apiKey?: string,
+    request: typeof fetch = fetch,
+    timeoutMs = HARNESS_TIMEOUT_MS,
+    mode: RelayMode = "harness",
+  ) {
+    if (mode === "agenttest1" && !apiKey) throw new Error("The manager relay requires an API key.");
+    const path = mode === "agenttest1" ? "/api/manager/messages" : "/api/channels/imessage/inbound";
+    this.endpoint = `${baseUrl.replace(/\/$/, "")}${path}`;
     this.apiKey = apiKey;
     this.request = request;
     this.timeoutMs = timeoutMs;
+    this.mode = mode;
   }
 
   async relay(message: NormalizedMessage, signal: AbortSignal): Promise<string | null> {
+    const body = JSON.stringify({
+      conversationId: message.conversationId,
+      messageId: message.messageId,
+      sender: message.senderId,
+      text: message.text,
+      sentAt: message.timestamp,
+      ...(this.mode === "harness" ? { chatType: message.chatType ?? "dm" } : {}),
+    });
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]);
+    try {
+      return await this.relayOnce(body, deadline);
+    } catch (error) {
+      // Reuse the original provider receipt and the same deadline after a transient failure.
+      if (this.mode !== "agenttest1" || deadline.aborted ||
+        !(error instanceof RetryableRelayError || error instanceof TypeError)) throw error;
+      await wait(MANAGER_RETRY_DELAY_MS, undefined, { signal: deadline });
+      return this.relayOnce(body, deadline);
+    }
+  }
+
+  private async relayOnce(body: string, signal: AbortSignal): Promise<string | null> {
     const response = await this.request(this.endpoint, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         ...(this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : {}),
       },
-      redirect: "error",
-      signal: AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]),
-      body: JSON.stringify({
-        conversationId: message.conversationId,
-        messageId: message.messageId,
-        sender: message.senderId,
-        text: message.text,
-        sentAt: message.timestamp,
-        chatType: message.chatType ?? "dm",
-      }),
+      redirect: this.mode === "agenttest1" ? "manual" : "error",
+      signal,
+      body,
     });
     if (!response.ok) {
+      if (this.mode === "agenttest1" && response.status === 409) {
+        const conflict = await response.json().catch(() => null) as { code?: unknown } | null;
+        if (conflict?.code === "busy") throw new RetryableRelayError("The manager conversation is busy.");
+        return null;
+      }
       await response.body?.cancel();
+      if (this.mode === "agenttest1") {
+        if (response.status === 401 || response.status === 403) return null;
+        if (RETRYABLE_STATUSES.has(response.status)) {
+          throw new RetryableRelayError(`The manager endpoint is temporarily unavailable (HTTP ${response.status}).`);
+        }
+      }
       throw new Error(`The Agent Harness rejected the text (HTTP ${response.status}).`);
     }
-    const data = await response.json() as { reply?: unknown } | null;
+    const data = await response.json() as {
+      reply?: unknown;
+      status?: unknown;
+      executionId?: unknown;
+      replayed?: unknown;
+    } | null;
     const reply = data?.reply;
-    if (reply === null) return null;
+    if (reply === null && this.mode === "harness") return null;
+    if (this.mode === "agenttest1" && (
+      (data?.status !== "completed" && data?.status !== "failed" && data?.status !== "interrupted") ||
+      typeof data.executionId !== "string" || !data.executionId || typeof data.replayed !== "boolean"
+    )) throw new Error("The manager endpoint returned an invalid execution result.");
     if (typeof reply !== "string" || !reply.trim()) throw new Error("The Agent Harness returned no reply.");
     return reply.trim();
   }

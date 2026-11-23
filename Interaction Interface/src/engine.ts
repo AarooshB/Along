@@ -3,10 +3,14 @@ import type { AiProvider, ChatTurn } from "./ollama.ts";
 import type { HarnessRelay } from "./harness.ts";
 import type { ConversationStore } from "./store.ts";
 
-type ReplyMode = { mode: "echo" } | { mode: "ai"; ai: AiProvider } | { mode: "harness"; harness: HarnessRelay };
+type ReplyMode =
+  | { mode: "echo" }
+  | { mode: "ai"; ai: AiProvider }
+  | { mode: "harness" | "agenttest1"; harness: HarnessRelay };
 
 const MODEL_FAILURE_REPLY = "I couldn't generate a reply just now. Please try again.";
 const HARNESS_FAILURE_REPLY = "I couldn't reach the team assistant just now. Please try again in a minute.";
+const MANAGER_FAILURE_REPLY = "I couldn't verify the outcome of that request. If it asked for a change, check the current state before repeating it.";
 
 export class InteractionEngine {
   private readonly store: ConversationStore;
@@ -24,6 +28,7 @@ export class InteractionEngine {
 
   receive(incoming: IncomingMessage): void {
     if (!this.accepting || incoming.message.direction !== "inbound") return;
+    if (this.replyMode.mode === "agenttest1" && incoming.message.chatType === "group") return;
 
     const key = JSON.stringify([incoming.message.provider, incoming.message.conversationId]);
     const previous = this.pending.get(key) ?? Promise.resolve();
@@ -55,21 +60,25 @@ export class InteractionEngine {
   private async respond(incoming: IncomingMessage): Promise<void> {
     const { message } = incoming;
     const { signal } = this.shutdown;
-    if (signal.aborted || !this.store.recordInbound(message)) return;
+    const managerMode = this.replyMode.mode === "agenttest1";
+    if (signal.aborted || !this.store.recordInbound(message, managerMode)) return;
 
     let text = `Echo: ${message.text}`;
-    if (this.replyMode.mode === "harness") {
+    if (this.replyMode.mode === "harness" || managerMode) {
       let reply: string | null;
       try {
         reply = await this.replyMode.harness.relay(message, signal);
       } catch {
         if (signal.aborted) return;
         this.log("The Agent Harness did not answer. Check that it is running at HARNESS_URL.");
-        // Never post an error into a group chat the assistant was not addressed in.
-        reply = message.chatType === "group" ? null : HARNESS_FAILURE_REPLY;
+        // An outage cannot establish that a provider space belongs to the manager conversation.
+        if (managerMode && !this.store.hasAcceptedReply(message)) return;
+        reply = managerMode ? MANAGER_FAILURE_REPLY : message.chatType === "group" ? null : HARNESS_FAILURE_REPLY;
       }
       if (reply === null) {
-        this.log("Inbound text handled without a reply.");
+        this.log(managerMode
+          ? "The manager endpoint did not accept the text. Check the manager, conversation and key configuration."
+          : "Inbound text handled without a reply.");
         return;
       }
       text = reply;
@@ -85,9 +94,7 @@ export class InteractionEngine {
         text = MODEL_FAILURE_REPLY;
       }
     }
-    if (signal.aborted) return;
-
-    this.store.beginSend(message);
+    if (signal.aborted || !this.store.beginSend(message)) return;
     let result: SendResult;
     try {
       result = await incoming.send(text);

@@ -23,8 +23,8 @@ export function readConfig(env: NodeJS.ProcessEnv) {
   }
 
   const mode = env.MODE?.trim() || "echo";
-  if (mode !== "echo" && mode !== "ai" && mode !== "harness") {
-    throw new ConfigError("Set MODE to echo, ai or harness.");
+  if (mode !== "echo" && mode !== "ai" && mode !== "harness" && mode !== "agenttest1") {
+    throw new ConfigError("Set MODE to echo, ai, harness or agenttest1.");
   }
 
   // MODE=harness relays every text to the Agent Harness, which resolves the sender's phone to a
@@ -39,16 +39,40 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     throw new ConfigError("Select a locally installed model in OLLAMA_MODEL.");
   }
 
-  return {
+  const common = {
     projectId,
     projectSecret,
     allowedPhoneNumbers: new Set(phoneNumbers),
-    mode,
     ollamaModel,
     harnessUrl,
     harnessApiKey: env.HARNESS_API_KEY?.trim() || undefined,
+  };
+
+  if (mode === "agenttest1") {
+    if (phoneNumbers.length !== 1) {
+      throw new ConfigError("MODE=agenttest1 needs one manager phone number in ALLOWED_PHONE_NUMBERS.");
+    }
+    const photonAgentApiKey = env.PHOTON_AGENT_API_KEY?.trim();
+    if (!photonAgentApiKey) throw new ConfigError("Set PHOTON_AGENT_API_KEY for MODE=agenttest1.");
+    const url = URL.parse(harnessUrl);
+    if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password || /[?#]/.test(harnessUrl)) {
+      throw new ConfigError("Set HARNESS_URL to the Agent Harness base URL, such as http://127.0.0.1:3001.");
+    }
+    return {
+      ...common,
+      mode,
+      harnessUrl: url.href.replace(/\/+$/, ""),
+      photonAgentApiKey,
+      allowGroups: false,
+      databasePath: join(".data", "agenttest1", `${projectId}.sqlite`),
+    } as const;
+  }
+
+  return {
+    ...common,
+    mode,
     /** Group chats only reach the harness, which stays silent unless the assistant is addressed. */
     allowGroups: mode === "harness",
     databasePath: join(".data", `${projectId}.sqlite`),
-  };
+  } as const;
 }

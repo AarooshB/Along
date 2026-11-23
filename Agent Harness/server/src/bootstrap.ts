@@ -14,7 +14,7 @@ import { OllamaClient } from "./llm/ollamaClient";
 import { openDatabase, type DB } from "./local/db";
 import { LocalDirectory } from "./local/localDirectory";
 import { LocalSchedulingService } from "./local/scheduler/localSchedulingService";
-import { loadCompanySeeds } from "./local/seeds";
+import { loadCompanySeeds, type CompanySeed } from "./local/seeds";
 import { SqliteCompanyProfileService } from "./local/sqliteCompanyProfileService";
 import { SqliteSessionStore } from "./local/sqliteSessionStore";
 import { SqliteTicketService } from "./local/sqliteTicketService";
@@ -80,12 +80,15 @@ export interface RuntimeOverrides {
   onTrace?: (sessionId: string, e: TraceEvent) => void;
   /** Consolidate memory automatically after each text (default: on, except under vitest). */
   memoryAutoConsolidate?: boolean;
+  /** A dedicated manager process provisions a single explicit seed, or opens an existing DB. */
+  companySeeds?: CompanySeed[];
+  managerOnly?: boolean;
 }
 
 export function createLocalServices(
   config: AppConfig, db: DB, clock: () => Date, schedulingProfiles?: CompanyProfileService,
+  seeds = loadCompanySeeds(config.companiesDir),
 ) {
-  const seeds = loadCompanySeeds(config.companiesDir);
   const profiles = new SqliteCompanyProfileService(db, clock);
   profiles.seed(seeds.map((s) => s.profile));
   const directory = new LocalDirectory(db);
@@ -108,7 +111,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
   const http = createHttpServices(config);
   const profileSource = overrides.services?.companyProfile ??
     (config.adapters.memory === "http" ? http.companyProfile : undefined);
-  const local = createLocalServices(config, db, clock, profileSource);
+  const local = createLocalServices(config, db, clock, profileSource, overrides.companySeeds);
   const services: Services = {
     ...local.services,
     ...(config.adapters.action === "http" ? { scheduling: http.scheduling, tickets: http.tickets, employees: http.employees } : {}),
@@ -144,7 +147,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     clock,
     useModel: config.scheduleIntake.useModel,
   });
-  applyContactOverrides(local.directory, config.imessage.contacts);
+  if (!overrides.managerOnly) applyContactOverrides(local.directory, config.imessage.contacts);
   const staffTexts = new SqliteStaffTextStore(db, clock);
   const memory = config.memory.enabled
     ? new LongTermMemory({
@@ -161,7 +164,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     profileMode: config.profileContextMode,
     defaultTimezone: config.defaultTimezone,
     intake,
-    staffTexts,
+    staffTexts: overrides.managerOnly ? undefined : staffTexts,
     memory: memory?.recall,
   });
 
@@ -170,6 +173,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     registry,
     clock,
     maxIterations: config.maxIterations,
+    maxToolCallsPerRound: overrides.managerOnly ? 4 : undefined,
     llmRetries: config.llmRetries,
     checkToolReply: checkSchedulingReply,
     // Scheduling routing first (pasted threads, staff texts), then task texts (report / resolve).
@@ -184,6 +188,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
       profileMode: config.profileContextMode,
       employees: services.employees,
       memory,
+      managerOnly: overrides.managerOnly,
     }),
     onTrace: overrides.onTrace ?? (config.traceLog ? logTrace : undefined),
   });

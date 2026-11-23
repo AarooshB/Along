@@ -41,6 +41,9 @@ export interface ToolDefinition<TInput = any, TOutput = any> {
   examples?: { label: string; input: unknown }[];
 }
 
+/** Application authorization after role and schema checks, before any tool side effects. */
+export type ToolAuthorization = (tool: ToolDefinition, input: unknown, ctx: ToolContext) => void | Promise<void>;
+
 /** Base class for errors a tool throws on purpose. The registry maps `code` to a structured tool error. */
 export class ToolError extends Error {
   constructor(
@@ -165,7 +168,7 @@ export class ToolRegistry {
    * Authorize, validate and run a tool. Never throws: every failure becomes a
    * structured error result that can be fed back to the model and shown in the trace.
    */
-  async execute(name: string, rawArgs: unknown, ctx: ToolContext): Promise<ToolExecutionResult> {
+  async execute(name: string, rawArgs: unknown, ctx: ToolContext, authorize?: ToolAuthorization): Promise<ToolExecutionResult> {
     const started = performance.now();
     const elapsed = () => Math.round(performance.now() - started);
     const tool = this.tools.get(name);
@@ -220,6 +223,7 @@ export class ToolRegistry {
     }
 
     try {
+      if (authorize) await authorize(tool, parsed.data, ctx);
       const rawOutput = await tool.execute(parsed.data, {
         ...ctx,
         traceHttp: (event) => {

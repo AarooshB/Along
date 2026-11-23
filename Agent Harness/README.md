@@ -48,6 +48,33 @@ Set shell variables or copy [.env.example](.env.example) to `.env` for the harne
 
 The **Playground** still contains Chat, Execution Inspector, the JSON Tool Runner, Test Scenarios, Company Profile, and Task Tickets. Tool permissions and reads follow the selected identity. Scheduling changes create drafts for review. Custom rosters or shifts submitted in the direct runner are previews.
 
+## Run the Photon manager API
+
+From this folder on `agenttest1`, install the dependencies above. Start Ollama with `qwen3.5:4b` installed and run the Python scheduler in its own terminal.
+
+```bash
+.venv/bin/python -m uvicorn --app-dir scheduling scheduler.api:app --host 127.0.0.1 --port 8001
+```
+
+Copy `.env.example` to `.env` if needed and set `PHOTON_AGENT_API_KEY` to a random secret, `PHOTON_MANAGER_PHONE` to your registered E.164 number, and `PHOTON_COMPANY_ID` and `PHOTON_MANAGER_USER_ID` to the intended company and manager. Use the same secret and phone in [Interaction Interface](../Interaction%20Interface/README.md#one-manager-on-agenttest1). To explicitly use the fictional BrightPath fixture, add these four values.
+
+```dotenv
+PHOTON_DATA_MODE=fixture
+PHOTON_COMPANY_ID=brightpath-tutoring
+PHOTON_MANAGER_USER_ID=tutoring-manager
+PHOTON_COMPANY_SEED=server/data/companies/brightpath-tutoring.json
+```
+
+```bash
+npm run start:manager
+```
+
+For customer data, use `PHOTON_DATA_MODE=customer` with a provisioned profile and manager in `PHOTON_DB_PATH` or an explicit seed of the same schema whose profile has `dataClassification: "customer_supplied"`. Keep supplying the seed on restart if its roster and shift templates back the local scheduling adapter. The seeded SQLite profile is updated in place and is never replaced by the seed. The process fails setup if the company, manager role or profile classification cannot be verified.
+
+The API listens on loopback and defaults to `.data/agenttest1.db`, independently of the Playground's `DB_PATH`. Keep the dedicated database and the Interaction Interface receipt database for continuity. The existing `PORT`, Ollama and scheduling variables still apply. `PHOTON_TRACE_LOG` controls diagnostic logging and defaults to off since traces can contain business data. Keep memory enabled.
+
+Managers can ask about stored company facts, remember and correct explicit preferences, read and manage tickets, and generate, read or validate staffing drafts. Drafts from pasted messages use the deterministic intake rules, and only verified constraints feed the draft. The Harness has no appointment calendar or schedule publication service. See the [manager architecture](docs/architecture.md#photon-manager-experiment) and [evaluation](docs/testing-strategy.md#photon-manager-evaluation).
+
 ## Verify
 
 ```bash

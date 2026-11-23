@@ -1,5 +1,28 @@
 # Harness architecture
 
+## Photon manager experiment
+
+The Photon application in this repository is the Interaction Interface listener. Spectrum supplies the existing direct conversation and verified sender. The listener queues a turn, stores its delivery receipt in SQLite, and sends the resulting text to the originating space. The original `ai` mode only calls Ollama. The later `harness` mode relays to the staff-oriented text gateway. The repository's React UI is for Harness Playground. Along Platform uses a separate Postgres schema and fake text channel.
+
+`agenttest1` starts at `0e8d60e`, which includes the interaction-interface work already in `main` and the committed Harness runtime. This keeps the Harness source and its history intact.
+
+Manager's direct conversation → Photon listener → authenticated manager endpoint → existing Agent Harness → role-checked tools → company services and SQLite (and CP-SAT for staff drafts) → verified reply → Photon.
+
+| Decision | Reason |
+| --- | --- |
+| Keep the HTTP boundary between the listener and the Harness | The relay already crosses that boundary. The listener uses Node 24's built-in SQLite and the two projects have independent package lifecycles. An in-process import would couple the native Harness SQLite dependency and the transport. |
+| Run a dedicated manager API using the same Harness composition | The Playground routes accept caller-selected testing identities. The legacy relay also reaches staff and group handling. A narrow API can bind one phone and thread to one server-selected manager and company. |
+| Confirm model-proposed writes in the manager conversation | Current tool grounding checks that details came from user-authored text and can use prior turns. A distinct confirmation of the stored arguments supplies authorization for the current action. The registry still validates role and business constraints at execution. |
+| Use the existing SQL stores and consolidation | Company profile, model history, transcript, sourced memory, tickets and staffing drafts already have distinct storage. A manager turn receipt covers interruptions across those stores. |
+
+The scheduling contract covers stored staffing inputs and verified drafts, including incomplete coverage. No appointment calendar, appointment mutation or staffing publication service appears in the current Harness. The selected seed, if any, must be explicit. The manager API needs a persisted company profile and manager identity to start.
+
+The dedicated loopback process accepts a bearer-authenticated `POST /api/manager/messages` from the Photon listener. It accepts one E.164 manager number and fixes the first authorized provider conversation in SQLite. The provider message ID and immutable payload identify the turn. A repeated payload returns the original execution ID and reply. A changed payload or second provider conversation receives a conflict. `GET /api/manager/conversation` returns the latest 200 manager and assistant messages to the authenticated caller.
+
+The manager API records inbound text and the processing receipt before model execution. The harness reads its usual SQLite session, company profile and recalled memory. The registry validates role and schema. A write proposal keeps the parsed arguments, the source turn and the original text for existing grounding checks. A confirmation reserves that proposal before invoking the same registered tool. The API renders the outcome from its result and stores the reply along with its execution and invocation IDs. Successful model turns persist their cached result, session messages and display transcript in the same database transaction. The send receipt stays separate in Photon because provider delivery and business execution have independent outcomes.
+
+A process restart can recover the stored result or flag the original turn as interrupted. An interrupted confirmed operation may have applied. Its token remains consumed, and the manager can inspect actual state before making another request. The experiment uses one local manager API process and one listener per Spectrum project.
+
 ```mermaid
 flowchart LR
     UI["Playground / Schedule Planner"] --> HTTP["Express playground API"]

@@ -1,10 +1,10 @@
 # Along Interaction Engine
 
-Text a Photon Spectrum Cloud number from an allowlisted iPhone. Along replies in the same conversation, either echoing the message or generating a reply with local Ollama. It keeps the latest 16 messages per conversation in SQLite across restarts.
+Text a Photon Spectrum Cloud number from an allowlisted iPhone. Along replies in the same conversation. `MODE=agenttest1` connects one manager's direct conversation to the full Agent Harness. Echo, local AI, and the staff-oriented relay are also available.
 
 ## Install
 
-Run the commands from the repository root. For a fresh macOS setup with Homebrew, install Node.js 24 LTS and put it on your shell's `PATH`.
+Run the commands from `Interaction Interface`. For a fresh macOS setup with Homebrew, install Node.js 24 LTS and put it on your shell's `PATH`.
 
 ```sh
 brew install node@24
@@ -62,6 +62,19 @@ MODE=ai npm start
 Text the same Photon number with `My demo word is maple.` After the AI replies, ask `What is my demo word?` Stop and restart the listener with `MODE=ai npm start`, then ask again in the same thread. The follow-up exercises history saved in `.data/<project-id>.sqlite`.
 
 ## Connect to the Agent Harness
+
+### One manager on `agenttest1`
+
+1. Start the [dedicated manager API and scheduler](../Agent%20Harness/README.md#run-the-photon-manager-api).
+2. Set `SPECTRUM_PROJECT_ID` and `SPECTRUM_PROJECT_SECRET` in this folder's `.env`. Set `ALLOWED_PHONE_NUMBERS` to the one registered manager's E.164 number. It must match `PHOTON_MANAGER_PHONE` in the Harness.
+3. Set `MODE=agenttest1`, `HARNESS_URL=http://127.0.0.1:3001`, and the same `PHOTON_AGENT_API_KEY` as the manager API. Run `npm start` under Node 24 from this folder.
+4. Open the existing direct thread with the project's assigned Photon number in Messages. For a BrightPath fixture run, try “What is our cancellation policy?”, “Remember that we want to prioritize weekend tutoring sessions”, and “Draft next week's staff schedule”.
+
+The first authenticated direct thread binds to the configured manager and company. Subsequent turns use the same thread and persisted history. For a change, review the details and reply with the displayed `CONFIRM` code. A confirmation applies once. To withdraw a pending change, send `CANCEL` and the same code.
+
+The Harness keeps conversation history, company facts and action results. This listener stores transport receipts in `.data/agenttest1/<project-id>.sqlite`. If a send might have reached the phone, it is kept as uncertain. If a business operation was interrupted, check the current ticket or draft before making a new request. Messages handles the chat display and delivery indicators.
+
+### Staff-oriented Harness relay
 
 `MODE=harness` relays every text, including group-chat texts, to the [Agent Harness](../Agent%20Harness/docs/imessage-channel.md) instead of answering with Ollama directly. The harness identifies the sender by phone number. It files tickets, stores availability texts for the manager, and builds schedules with the solver.
 

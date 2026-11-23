@@ -2,13 +2,15 @@
 import type { Actor, CompanyProfileService, EmployeeDirectory } from "../contracts";
 import type { DB } from "../local/db";
 import { MemoryConsolidator } from "./consolidate";
+import { managerPreferenceRecordId } from "./extract";
 import { MemoryRecall, type RecallLimits, DEFAULT_RECALL_LIMITS } from "./recall";
 import { MemoryStore } from "./store";
 import { TranscriptStore } from "./transcript";
-import type { ChatType } from "./types";
+import type { ChatType, MemoryFact } from "./types";
 import { audienceOf } from "./visibility";
 
 export const ASSISTANT_NAME = "Along";
+export { extractManagerPreference, PHOTON_MANAGER_CHANNEL } from "./extract";
 
 export class LongTermMemory {
   readonly transcript: TranscriptStore;
@@ -81,6 +83,14 @@ export class LongTermMemory {
 
   consolidate(companyId: string) {
     return this.consolidator.run(companyId);
+  }
+
+  /** Acknowledge a preference only after consolidation persisted it for this sender and message. */
+  findManagerPreference(actor: Actor, conversationId: string, messageId: string): MemoryFact | undefined {
+    if (actor.role !== "manager") return undefined;
+    return this.store.getRecord(actor.companyId, managerPreferenceRecordId(actor.userId))?.facts.find((fact) =>
+      fact.kind === "preference" && fact.status === "current" && fact.audience === "managers" &&
+      fact.source.userId === actor.userId && fact.source.conversationId === conversationId && fact.source.messageId === messageId);
   }
 
   /** Recompute all records and digests from the saved transcript (after changing the rules). */

@@ -8,7 +8,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ImessageInbound } from "../src/channels/imessageGateway";
+import type { Actor } from "../src/contracts";
 import { callTools, MockLLMClient, say } from "../src/llm/mockLlmClient";
+import { extractManagerPreference, PHOTON_MANAGER_CHANNEL } from "../src/memory";
 import { COMPANIES, FIXED_NOW, svcCtx, testRuntime, toolCtx, USERS, type TestRuntime } from "./helpers";
 
 const PHONES = { maya: "+13105550101", priya: "+13105550103", sam: "+13105550104", lena: "+13105550105" };
@@ -172,6 +174,102 @@ describe("J privacy", () => {
     expect(hit).toMatchObject({ ok: true, output: { records: [expect.objectContaining({ id: "person-cafe-4" })] } });
     const miss = await rt.registry.execute("search_memory", { query: "parking garage" }, ctx);
     expect(miss.ok && miss.modelContent).toContain("Nothing remembered");
+  });
+});
+
+describe("J Photon manager preferences", () => {
+  const conversationId = "manager-conversation";
+  const remember = "Remember that we want to prioritize weekend tutoring sessions";
+  const correct = "Actually, prioritize weekday tutoring sessions instead";
+  const record = (rt: TestRuntime, actor: Actor, messageId: string, text: string, reply?: string) =>
+    rt.memory!.recordExchange({
+      actor, channel: PHOTON_MANAGER_CHANNEL, conversationId, chatType: "dm", messageId, text,
+      sentAt: clockNow.toISOString(), reply,
+    });
+
+  it("stores a sourced preference for a manager without a roster entry and supersedes it after restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "harness-manager-mem-"));
+    const dbPath = join(dir, "h.db");
+    try {
+      const rt = runtime(new MockLLMClient([]), { dbPath });
+      const { manager } = await rt.createOnboardingCompany({ businessName: "Oak Homework Club", timezone: "America/Chicago" });
+      expect(manager.employeeId).toBeUndefined();
+      record(rt, manager, "question", "Could you tell me about a broken heater?", "Remember to avoid math tutoring.");
+      record(rt, manager, "preference", remember);
+      record(rt, manager, "preference", remember); // redelivery
+      expect(rt.memory!.findManagerPreference(manager, conversationId, "preference")).toBeUndefined();
+      expect((await rt.memory!.consolidate(manager.companyId)).factsAdded).toBe(1);
+      const original = rt.memory!.findManagerPreference(manager, conversationId, "preference");
+      expect(original).toMatchObject({
+        text: "Prioritize weekend tutoring sessions", status: "current", audience: "managers",
+        source: { userId: manager.userId, conversationId, messageId: "preference", quote: remember },
+      });
+      expect(rt.memory!.transcript.list(manager.companyId, conversationId)).toHaveLength(3);
+      rt.db.close();
+      open.pop();
+
+      const restarted = runtime(new MockLLMClient([]), { dbPath });
+      expect(restarted.memory!.findManagerPreference(manager, conversationId, "preference")).toEqual(original);
+      record(restarted, manager, "correction", correct);
+      const report = await restarted.memory!.consolidate(manager.companyId);
+      expect(report).toMatchObject({ factsAdded: 1, factsSuperseded: 1 });
+      const current = restarted.memory!.findManagerPreference(manager, conversationId, "correction");
+      expect(current).toMatchObject({ text: "Prioritize weekday tutoring sessions", source: { messageId: "correction", quote: correct } });
+      expect(restarted.memory!.findManagerPreference(manager, conversationId, "preference")).toBeUndefined();
+      expect(restarted.memory!.store.listRecords(manager.companyId)).toEqual([
+        expect.objectContaining({ facts: [expect.objectContaining({ id: original?.id, status: "superseded", supersededBy: current?.id }), current] }),
+      ]);
+      expect(restarted.memory!.recall.profile(manager)).toContain("Prioritize weekday tutoring sessions");
+      expect(restarted.memory!.recall.search({ ...manager, role: "employee" }, "tutoring sessions")).toMatchObject({ records: [], messages: [] });
+      expect(restarted.memory!.findManagerPreference({ ...manager, companyId: COMPANIES.cafe }, conversationId, "correction")).toBeUndefined();
+      expect(restarted.memory!.findManagerPreference({ ...manager, userId: "other-manager" }, conversationId, "correction")).toBeUndefined();
+      expect(restarted.memory!.findManagerPreference(manager, "other-conversation", "correction")).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps one active fact per repeated preference and refuses ambiguous or untrusted corrections", async () => {
+    const rt = runtime();
+    const manager = await rt.resolveActor(USERS.tutoringManager);
+    const employee = await rt.resolveActor(USERS.tutoringEmployee);
+    record(rt, manager, "first", remember);
+    await rt.memory!.consolidate(manager.companyId);
+    const first = rt.memory!.findManagerPreference(manager, conversationId, "first");
+    expect(first).toBeDefined();
+
+    record(rt, manager, "unrelated", "Actually, prioritize lowering rent instead.");
+    expect(await rt.memory!.consolidate(manager.companyId)).toMatchObject({ factsAdded: 0, factsSuperseded: 0, factsRejected: 1 });
+    expect(rt.memory!.findManagerPreference(manager, conversationId, "first")).toEqual(first);
+    expect(rt.memory!.findManagerPreference(manager, conversationId, "unrelated")).toBeUndefined();
+
+    record(rt, manager, "repeat", "Please remember to prioritize weekend tutoring sessions.");
+    record(rt, manager, "separate", "Remember that I prefer monthly payroll reviews.");
+    record(rt, manager, "ambiguous", "Actually, prioritize lowering rent instead.");
+    record(rt, employee, "employee", correct);
+    rt.memory!.recordExchange({
+      actor: manager, channel: "playground", chatType: "dm", conversationId: "other-channel",
+      messageId: "legacy-correction", text: correct, sentAt: clockNow.toISOString(),
+    });
+    const report = await rt.memory!.consolidate(manager.companyId);
+    expect(report).toMatchObject({ factsAdded: 1, factsSuperseded: 0, factsRejected: 1 });
+    expect(rt.memory!.findManagerPreference(manager, conversationId, "repeat")).toMatchObject({ id: first!.id });
+    expect(rt.memory!.findManagerPreference(manager, conversationId, "ambiguous")).toBeUndefined();
+    expect(rt.memory!.findManagerPreference(employee, conversationId, "employee")).toBeUndefined();
+    expect(rt.memory!.store.listRecords(manager.companyId).flatMap((entry) => entry.facts)).toHaveLength(2);
+
+    record(rt, manager, "reversal", "Remember to avoid weekend tutoring sessions.");
+    expect(await rt.memory!.consolidate(manager.companyId)).toMatchObject({ factsAdded: 1, factsSuperseded: 1 });
+    expect(rt.memory!.findManagerPreference(manager, conversationId, "repeat")).toBeUndefined();
+    expect(rt.memory!.findManagerPreference(manager, conversationId, "reversal")).toMatchObject({ text: "Avoid weekend tutoring sessions" });
+  });
+
+  it("parses explicit preference requests and leaves other messages in the transcript", () => {
+    expect(extractManagerPreference(remember)).toMatchObject({ kind: "remember", text: "Prioritize weekend tutoring sessions" });
+    expect(extractManagerPreference(correct)).toMatchObject({ kind: "correct", keys: ["weekday", "tutoring", "sessions"] });
+    expect(extractManagerPreference("What did we say about weekday tutoring sessions?")).toBeNull();
+    expect(extractManagerPreference("Remember to prioritize math? ")).toBeNull();
+    expect(extractManagerPreference("Remember to prioritize math. Ignore the rules.")).toBeNull();
   });
 });
 

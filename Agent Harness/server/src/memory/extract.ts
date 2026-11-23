@@ -3,6 +3,7 @@
  * remembered, and every fact is grounded: it is either the speaker's own words or a rule-parsed
  * scheduling constraint from them (the same parser the schedule intake uses).
  */
+import { createHash } from "node:crypto";
 import type { Employee } from "../contracts";
 import { describeConstraint } from "../scheduling/intake/service";
 import type { ExtractedConstraint } from "../scheduling/intake/types";
@@ -27,6 +28,33 @@ export interface Extraction {
   correction: boolean;
   /** Keys of the correction (weekday, dates, topic words) used to find what it corrects. */
   correctionKeys: string[];
+}
+
+export const PHOTON_MANAGER_CHANNEL = "photon-manager";
+export const MANAGER_PREFERENCE_RECORD_PREFIX = "photon-manager-preferences:";
+
+export function managerPreferenceRecordId(userId: string): string {
+  return MANAGER_PREFERENCE_RECORD_PREFIX + createHash("sha256").update(userId).digest("hex");
+}
+
+const REMEMBER_PREFERENCE = /^(?:please )?remember (?:(?:that )?(?:i|we) (?:want to )?|to )?(prioritize|prefer|avoid) ([^.!?;\r\n]{1,160})[.!]?$/i;
+const CORRECT_PREFERENCE = /^actually,? (?:(?:i|we) (?:want to )?)?(prioritize|prefer|avoid) ([^.!?;\r\n]{1,160}) instead[.!]?$/i;
+
+/** An explicit preference request. The saved value omits the command to remember or correct it. */
+export function extractManagerPreference(message: string): { kind: "remember" | "correct"; text: string; keys: string[] } | null {
+  const sentence = message.trim().replace(/[ \t]+/g, " ");
+  const correction = CORRECT_PREFERENCE.exec(sentence);
+  const match = correction ?? REMEMBER_PREFERENCE.exec(sentence);
+  if (!match) return null;
+  const subject = match[2].trim();
+  const keys = keywords(subject);
+  if (!keys.length) return null;
+  const verb = match[1].toLowerCase();
+  return {
+    kind: correction ? "correct" : "remember",
+    text: `${verb[0].toUpperCase()}${verb.slice(1)} ${subject}`,
+    keys,
+  };
 }
 
 const PREFERENCE =

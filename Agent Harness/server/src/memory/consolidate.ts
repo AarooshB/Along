@@ -15,7 +15,10 @@
 import type { Actor, CompanyProfileService, EmployeeDirectory, ServiceContext } from "../contracts";
 import { classifyStaffText, MANAGER_ROLE } from "../channels/classifyStaffText";
 import { dateInTimezone, timeInTimezone } from "../util/dates";
-import { clip, extractFacts, type FactCandidate } from "./extract";
+import {
+  clip, extractFacts, extractManagerPreference, MANAGER_PREFERENCE_RECORD_PREFIX, managerPreferenceRecordId,
+  PHOTON_MANAGER_CHANNEL, type FactCandidate,
+} from "./extract";
 import type { MemoryStore } from "./store";
 import type { TranscriptStore } from "./transcript";
 import type { ConsolidationReport, MemoryFact, MemoryRecord, TranscriptMessage } from "./types";
@@ -91,6 +94,21 @@ export class MemoryConsolidator {
 
       for (const m of fresh) {
         if (m.senderKind !== "person") continue;
+        const statedOn = dateInTimezone(new Date(m.sentAt), timezone);
+        if (m.channel === PHOTON_MANAGER_CHANNEL) {
+          if (m.senderRole !== "manager" || m.chatType !== "dm" || m.audience !== "managers" || !m.senderUserId) continue;
+          const preference = extractManagerPreference(m.text);
+          if (!preference) continue;
+          const saved = saveManagerPreference(records, m, m.senderUserId, preference, statedOn, stamp);
+          if (saved) {
+            touched.add(saved.recordId);
+            report.factsAdded += saved.added;
+            report.factsSuperseded += saved.superseded;
+          } else {
+            report.factsRejected++;
+          }
+          continue;
+        }
         const speaker = roster.find((e) => e.id === m.employeeId);
         const isManager = m.senderRole === "manager" || MANAGER_ROLE.test(speaker?.role ?? "");
         const constraints = speaker
@@ -106,9 +124,8 @@ export class MemoryConsolidator {
           : [];
         const extraction = extractFacts({
           text: m.text, speaker, speakerIsManager: isManager, constraints, roster,
-          today: dateInTimezone(new Date(m.sentAt), timezone),
+          today: statedOn,
         });
-        const statedOn = dateInTimezone(new Date(m.sentAt), timezone);
         const added: MemoryFact[] = [];
         extraction.facts.forEach((c, i) => {
           const record = upsertRecord(records, companyId, c, stamp);
@@ -206,8 +223,9 @@ export class MemoryConsolidator {
     records: Map<string, MemoryRecord>, m: TranscriptMessage, keys: string[], added: MemoryFact[],
     statedOn: string, stamp: string, touched: Set<string>,
   ): number {
-    const own = [...records.values()].flatMap((r) =>
-      r.facts.filter((f) => f.status === "current" && f.source.speaker === m.senderName && f.source.messageId !== m.messageId
+    const own = [...records.values()]
+      .filter((r) => !r.id.startsWith(MANAGER_PREFERENCE_RECORD_PREFIX))
+      .flatMap((r) => r.facts.filter((f) => f.status === "current" && f.source.speaker === m.senderName && f.source.messageId !== m.messageId
         && f.audience === m.audience).map((f) => ({ r, f })));
     if (!own.length) return 0;
     let targets = own.filter(({ f }) => overlaps(f.keys, keys));
@@ -233,6 +251,48 @@ export class MemoryConsolidator {
     }
     return targets.length;
   }
+}
+
+function saveManagerPreference(
+  records: Map<string, MemoryRecord>, m: TranscriptMessage, userId: string,
+  preference: NonNullable<ReturnType<typeof extractManagerPreference>>, statedOn: string, stamp: string,
+): { recordId: string; added: number; superseded: number } | null {
+  const recordId = managerPreferenceRecordId(userId);
+  const record = records.get(recordId);
+  const active = record?.facts.filter((fact) => fact.status === "current" && fact.kind === "preference" &&
+    fact.audience === "managers" && fact.source.userId === userId && fact.source.conversationId === m.conversationId) ?? [];
+  const source = { conversationId: m.conversationId, messageId: m.messageId, speaker: m.senderName, quote: clip(m.text, 220), userId };
+  const duplicate = active.find((fact) => norm(fact.text) === norm(preference.text));
+  if (record && duplicate) {
+    // Keep one active fact and point to the latest statement. The prior statements stay in the transcript.
+    duplicate.source = source;
+    duplicate.statedOn = statedOn;
+    record.updatedAt = stamp;
+    return { recordId, added: 0, superseded: 0 };
+  }
+
+  // A new preference about the identical value can change its priority or reverse it.
+  const subject = (text: string) => norm(text).slice(text.indexOf(" ") + 1);
+  let replaced = active.find((fact) => subject(fact.text) === subject(preference.text));
+  if (preference.kind === "correct" && !replaced) {
+    const ranked = active.map((fact) => ({ fact, matches: fact.keys.filter((key) => preference.keys.includes(key)).length }))
+      .sort((a, b) => b.matches - a.matches);
+    if (!ranked[0]?.matches || ranked[0].matches === ranked[1]?.matches) return null;
+    replaced = ranked[0].fact;
+  }
+
+  const target = record ?? upsertRecord(records, m.companyId, {
+    recordId, recordType: "preference", title: "Manager preferences", aliases: ["manager", "preference", "preferences", "priority", "priorities"],
+    kind: "preference", text: preference.text, keys: preference.keys,
+  }, stamp);
+  const fact: MemoryFact = {
+    id: `f${m.seq}-0`, kind: "preference", text: preference.text, keys: preference.keys, statedOn,
+    audience: "managers", status: "current", source,
+  };
+  if (replaced) supersede(replaced, fact.id);
+  target.facts.push(fact);
+  target.updatedAt = stamp;
+  return { recordId, added: 1, superseded: replaced ? 1 : 0 };
 }
 
 function actorFor(m: TranscriptMessage, companyId: string, isManager: boolean): Actor {

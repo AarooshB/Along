@@ -1,5 +1,11 @@
 # Long-term memory
 
+## Photon manager preferences
+
+The manager API records direct messages in the existing transcript. The consolidation job recognizes explicit requests such as “Remember that we want to prioritize weekend tutoring sessions” and a correction such as “Actually, prioritize weekday tutoring sessions instead.” It stores the active preference with the original message ID, quote, manager identity and conversation. A correction needs an identifiable preference on the same subject. A reaffirmation retains one active record. The manager only receives an acknowledgment after consolidation verifies the saved fact.
+
+Company policies and hours live in the profile. Tickets and staffing drafts live in their action stores. The model receives bounded session history and read-only memory recall. A preference informs conversation and remains distinct from the roster and solver constraints.
+
 The assistant remembers what people text it, across conversations, days and restarts. A staff member can say "I can't work Saturday" on Monday and "actually I can" on Wednesday. The manager who asks on Thursday then gets the corrected answer. The group chat keeps its context, so "that" and "the one Sam mentioned" make sense to the assistant.
 
 The design follows Supermemory's [reverse-engineering of Instinct's memory](https://supermemory.ai/blog/reverse-engineering-instinct-memory/). Like Instinct, it uses dated records with aliases and links, keyword search with no vectors, a background writer, and a read-only agent. The differences are listed [below](#differences-from-instinct). The code is in `server/src/memory/`.

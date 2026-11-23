@@ -1,0 +1,22 @@
+# Milestone T scripted scenario: `pnpm sim:tickets`
+# A tutor runs out of worksheets before the 4 PM group. Along logs #14, confirms, tells Dana,
+# links a second report, reminds Dana (high priority: every 2 business hours), respects a
+# snooze, and tells both tutors when Dana closes it with "#14 done".
+:reset 2026-11-23 15:20
+maria: we're out of printed algebra 2 worksheets for the 4pm group
+# The provider retries the webhook: nothing happens twice.
+:dup
+sam: we are almost out of the algebra 2 worksheets
+:tickets
+# Two business hours later Dana gets a reminder.
+advance 2h
+dana: snooze 1h
+# Snoozed: nothing for 30 minutes...
+advance 30m
+# ...then it comes back at the snooze time.
+advance 30m
+:tickets
+dana: #14 done
+:tickets
+# Next morning: nothing open, so no digest for Dana.
+advance 16h

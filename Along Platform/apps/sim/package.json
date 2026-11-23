@@ -1,0 +1,21 @@
+{
+  "name": "@along/sim",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p .",
+    "start": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "@along/channels": "workspace:*",
+    "@along/config": "workspace:*",
+    "@along/core": "workspace:*",
+    "@along/db": "workspace:*",
+    "@date-fns/tz": "^1.5.0",
+    "date-fns": "^4.4.0"
+  }
+}

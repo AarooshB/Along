@@ -1,0 +1,19 @@
+{
+  "name": "@along/core",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "dependencies": {
+    "@along/channels": "workspace:*",
+    "@date-fns/tz": "^1.5.0",
+    "chrono-node": "^2.10.3",
+    "date-fns": "^4.4.0",
+    "zod": "^4.6.7"
+  }
+}

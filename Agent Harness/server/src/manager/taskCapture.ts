@@ -26,10 +26,12 @@ const DAYS: Record<string, Weekday> = {
 };
 const WEEKDAY = String.raw`(?:mon(?:day)?|tues?(?:day)?|wed(?:nesday)?|thu(?:rs?)?(?:day)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)`;
 const TIME = String.raw`(?:\s*(?:at|@|by)\s*(\d{1,2})(?::(\d{2}))?\s*([ap])?\.?m?\.?)?`;
-const WHEN = new RegExp(String.raw`\s*(?:,\s*)?(?:(?:by|on|for|before|due|this|next|until)\s+)*(today|tonight|tomorrow|tmrw|tmr|${WEEKDAY})\b${TIME}`, "i");
+const WHEN = new RegExp(String.raw`\s*(?:,\s*)?(?:(?:by|on|for|before|due|this|next|until)\s+)*(today|tonight|tomorrow|tmrw|tmr|${WEEKDAY}|in (?:\d+|one|two|three|four|five|six|seven|a couple(?: of)?) days?)\b${TIME}`, "i");
 const AT_ONLY = new RegExp(String.raw`\s+(?:at|@)\s*(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?`, "i");
 
 const ADD = [
+  // "can you set a task for something in two days for me called explode", "add another task … which is take out the dishes"
+  /^(?:add|create|make|set(?: up)?|put|start)\s+(?:a|an|another|one more|new)?\s*(?:new\s+)?(?:task|reminder|to-?do)\b.*?\b(?:cal+ed|named|titled|that says|which is|saying)\s+(.+)$/i,
   /^(?:i\s+)?(?:really\s+)?(?:need to|have to|got to|gotta|must|should)\s+(.+)$/i,
   /^remind me to\s+(.+)$/i,
   /^(?:don['’]?t|do not) (?:let me )?forget to\s+(.+)$/i,
@@ -52,7 +54,8 @@ const FILLER_END = /[\s,.!]*(?:please|pls|plz|thanks|thank you|thx|ty|asap|lol|o
 const LAST = /^(?:that|it|this|that one|this one|that task|this task|the task|that reminder)$/i;
 
 export function taskCommand(text: string, today: string): TaskCommand | undefined {
-  const t = text.trim().replace(/\s+/g, " ").replace(/[.!]+$/, "");
+  const t = text.trim().replace(/\s+/g, " ").replace(/[.!]+$/, "")
+    .replace(/^(?:(?:ok(?:ay)?|yeah|yes|ya|so|hey|also|and|um|alright)(?: of ?c(?:ourse)?)?[,\s]+)*(?:(?:can|could|would|will) you\s+|please\s+|pls\s+)*/i, "");
   if (!t || QUESTION.test(t) || OTHER_TOPIC.test(t) || t.length > 160) return undefined;
 
   const move = MOVE.exec(t);
@@ -72,8 +75,10 @@ export function taskCommand(text: string, today: string): TaskCommand | undefine
     const match = pattern.exec(t);
     if (!match) continue;
     let body = match[1].replace(FILLER_END, "");
-    const when = parseWhen(body, today);
-    if (when) body = (body.slice(0, when.index) + body.slice(when.index + when.length)).trim();
+    const inBody = parseWhen(body, today);
+    if (inBody) body = (body.slice(0, inBody.index) + body.slice(inBody.index + inBody.length)).trim();
+    // "… tonight at 12pm which is take out the dishes": the date can come before the title.
+    const when = inBody ?? parseWhen(t.slice(0, t.length - match[1].length), today);
     body = body.replace(/^(?:to\s+)/i, "").replace(/[\s,;:–-]+$/, "");
     if (body.split(/\s+/).length > 12 || body.length < 3) return undefined;
     return {
@@ -104,6 +109,8 @@ function parseWhen(text: string, today: string): { dueDate?: string; dueTime?: s
 
 function dateFor(word: string, today: string): string {
   const w = word.toLowerCase();
+  const inDays = /^in (\d+|one|two|three|four|five|six|seven|a couple(?: of)?) days?$/.exec(w)?.[1];
+  if (inDays) return addDays(today, Number(inDays) || IN_WORDS[inDays.replace(/ of$/, "")]);
   if (w === "today" || w === "tonight") return today;
   if (w.startsWith("tom") || w === "tmr" || w === "tmrw") return addDays(today, 1);
   const day = DAYS[w.slice(0, 3)];
@@ -122,6 +129,8 @@ function timeOf(hour?: string, minute?: string, half?: string, day?: string): st
   else if (!half && h >= 1 && h <= 7) h += 12;
   return `${String(h).padStart(2, "0")}:${minute ?? "00"}`;
 }
+
+const IN_WORDS: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, "a couple": 2 };
 
 const STOP = new Set(["the", "a", "an", "my", "our", "to", "for", "of", "on", "with", "and", "task", "reminder", "it", "that"]);
 

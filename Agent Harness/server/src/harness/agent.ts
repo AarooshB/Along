@@ -71,6 +71,8 @@ export interface HandleMessageInput {
   authorizeTool?: ToolAuthorization;
   /** Select what the manager receives and what subsequent turns see. */
   selectReply?: (reply: string, results: ToolResultSummary[]) => ReplyGuardResult;
+  /** Rewrite or drop (undefined) earlier messages in the model's view of history. Stored history is unchanged. */
+  viewHistory?: (message: ChatMessage) => ChatMessage | undefined;
   /** Persist the complete exchange in the caller's transaction. */
   saveTurn?: (result: AgentTurnResult, messages: ChatMessage[]) => void;
 }
@@ -197,7 +199,8 @@ export class AgentHarness {
         message.role === "user" && this.projectUserMessage
           ? { ...message, content: this.projectUserMessage(message.content) }
           : message;
-      const modelHistory = history.map(project);
+      const modelHistory = history.map(project)
+        .flatMap((message) => { const seen = input.viewHistory ? input.viewHistory(message) : message; return seen ? [seen] : []; });
       const modelUser = project(turnMessages[0]);
       const system: ChatMessage = { role: "system", content: ctx.systemPrompt };
       const buildMessages = (final = false): ChatMessage[] => {

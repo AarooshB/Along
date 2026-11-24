@@ -115,14 +115,19 @@ const scheduleRead: Route = async (turn) => {
   }) };
 };
 
+const YES = /^(?:y|ya|yes|yeah|yea|yep|yup|sure|ok(?:ay)?|k|please|pls|do it|go ahead|go for it|sounds good|perfect|yes please|please do|👍)\b[\s\S]{0,30}$/i;
+const OFFER = /^Want me to add “(.+)” to your list\?$/;
+
 const taskWrite: Route = async (turn) => {
   const { rt, actor, profile, text } = turn;
   const today = dateInTimezone(rt.clock(), profile.timezone);
-  const command = taskCommand(text, today);
+  // “yes” to our own “Want me to add “X” to your list?” is done in code, so it can’t loop.
+  const offered = OFFER.exec(turn.lastAssistantText?.trim() ?? "")?.[1];
+  const command = offered && YES.test(text.trim()) ? { kind: "add" as const, title: offered } : taskCommand(text, today);
   if (!command) return undefined;
   const ctx = {
     ...directContext(turn),
-    conversation: { userMessage: text, priorUserMessages: turn.priorUserTexts.slice(-3), lastAssistantMessage: turn.lastAssistantText },
+    conversation: { userMessage: offered ? `${text}\n${offered}` : text, priorUserMessages: turn.priorUserTexts.slice(-3), lastAssistantMessage: turn.lastAssistantText },
     idempotencyKey: `photon-task:${turn.id}`,
   };
   const failed = (result: Extract<ToolExecutionResult, { ok: false }>): RouteResult => ({

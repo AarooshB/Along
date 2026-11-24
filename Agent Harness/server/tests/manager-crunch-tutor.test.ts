@@ -1,4 +1,4 @@
-import { join } from "../src/manager/voice";
+import { ASK_FOR_TASK, join } from "../src/manager/voice";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
@@ -203,7 +203,7 @@ describe("Crunch Tutor manager over iMessage", () => {
         callTools(["create_ticket", { title: "Pay students", assignee: "me", dueDate: "2026-11-20", dueTime: "08:00" }]),
         say("Created."),
       ]);
-      await api.send("can you create a task for me due in two days to pay students");
+      await api.send("can you create a task for me due in two days to pay students?");
       expect(await api.send(followUp)).toBe("Added “Pay students” to your list for Fri at 8am (#1).");
       expect(await api.tickets()).toHaveLength(1);
     });
@@ -300,7 +300,7 @@ describe("draft2 voice: natural, human replies", () => {
     ]);
     const reply = await api.send("pay the tutors on friday");
     expect(reply).not.toMatch(/unable|explicit request/i);
-    expect(reply).toBe("Want me to go ahead with that?");
+    expect(reply).toBe(ASK_FOR_TASK);
   });
 
   it("treats a plain statement as a task request (no “add” needed)", async () => {
@@ -383,6 +383,11 @@ describe("task texts handled in code (draft2)", () => {
     ["the whiteboards are done", { kind: "done", target: { words: "whiteboards" } }],
     ["move that to wednesday", { kind: "move", target: { last: true }, dueDate: "2026-11-25" }],
     ["push the invoices to friday at 3", { kind: "move", target: { words: "invoices" }, dueDate: "2026-11-20", dueTime: "15:00" }],
+    // Live texts (draft2 launch)
+    ["yeah ofc can you set a task for something in two days for me callled explode", { kind: "add", title: "Explode", dueDate: "2026-11-20" }],
+    ["can you set a task for something in two days for me called explode", { kind: "add", title: "Explode", dueDate: "2026-11-20" }],
+    ["okay add another task for me to do tonight at 12pm which is take out the dishes", { kind: "add", title: "Take out the dishes", dueDate: "2026-11-18", dueTime: "12:00" }],
+    ["please create a task to pay students in two days at 8", { kind: "add", title: "Pay students", dueDate: "2026-11-20", dueTime: "08:00" }],
   ])("reads %j", (text, expected) => {
     expect(taskCommand(text, today)).toEqual(expected);
   });
@@ -443,6 +448,46 @@ describe("voice helpers", () => {
     const { humanize } = await import("../src/manager/voice");
     expect(humanize("Certainly! Your next shift is Friday. Let me know if you need anything else!")).toBe("Your next shift is Friday.");
     expect(humanize("**Tasks**\n- Pay tutors\n- Order markers\nIs there anything else I can help you with today?")).toBe("Tasks\n• Pay tutors\n• Order markers");
-    expect(humanize("I am sorry, but I am not able to update tasks without your explicit confirmation.")).toBe("Want me to go ahead with that?");
+    expect(humanize("I am sorry, but I am not able to update tasks without your explicit confirmation.")).toBe(ASK_FOR_TASK);
+  });
+});
+
+describe("the “explicit request” refusal can't come back (live, draft2)", () => {
+  const LIVE = "I'm sorry, but I cannot create tasks without your explicit request. You've asked me to create a task for you to pay students due in two days at 8:00 AM. Is there anything else I can help you with today?";
+
+  it.each([
+    LIVE,
+    "I'm unable to create tasks without an explicit request from you first. Would you like me to proceed with creating the task for you?",
+    "I can't add that until you confirm.",
+    "I need your explicit confirmation before creating this task.",
+    "Before I make changes I need your permission to proceed.",
+  ])("replaces %j with a clear next step", async (text) => {
+    const { humanize, ASK_FOR_TASK } = await import("../src/manager/voice");
+    expect(humanize(text)).toBe(ASK_FOR_TASK);
+  });
+
+  it("hides old refusals from the model's view of the conversation", async () => {
+    const api = await manager([say("Hi!")]);
+    const { PHOTON_MANAGER_CHANNEL } = await import("../src/memory");
+    api.rt.harness.sessions.append(
+      { companyId: connection.companyId, userId: connection.userId, sessionId: PHOTON_MANAGER_CHANNEL },
+      [{ role: "user", content: "8:00" }, { role: "assistant", content: LIVE }],
+    );
+    await api.send("hey there what's up");
+    const seen = JSON.stringify(api.llm.requests[0].messages);
+    expect(seen).toContain("8:00");
+    expect(seen).not.toContain("explicit request");
+  });
+
+  it("adds the offered task in code when the manager says yes", async () => {
+    const api = await manager([
+      callTools(["create_ticket", { title: "Pay the tutors", assignee: "me" }]),
+      say("I cannot create tasks without your explicit request."),
+    ]);
+    expect(await api.send("did I pay the tutors yet?")).toBe("Want me to add “Pay the tutors” to your list?");
+    const calls = api.llm.callCount;
+    expect(await api.send("yes please")).toBe("Added “Pay the tutors” to your list (#1).");
+    expect(api.llm.callCount).toBe(calls);
+    expect(await api.tickets()).toMatchObject([{ title: "Pay the tutors", assignee: "Alex Morgan" }]);
   });
 });

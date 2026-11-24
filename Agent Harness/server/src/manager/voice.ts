@@ -122,9 +122,13 @@ const FILLER = [
   /\s*I(?:['’]m| am) here to help[^.!?\n]*[.!]?\s*$/i,
 ];
 const SYSTEM_CHECK = /⚠️ System check: (\S+) did not complete \((?:\w+: )?(?:Invalid arguments for "[^"]+": )?([\s\S]*?)\)\. Nothing was saved by that action\./;
+/** Any wording of “I can’t do that without your explicit request/confirmation”. */
+export const REFUSAL = /\b(?:can(?:no|['’])?t|cannot|unable to|not able to|won['’]t|need (?:your|an?))\b[^.?!]{0,80}\b(?:without|until|before)\b[^.?!]{0,40}\b(?:request|confirmation|confirm|permission|approval|instruction|go-?ahead)s?\b|\b(?:explicit|direct) (?:request|confirmation|permission|approval|instruction)s?\b|\bneed (?:your |an? |explicit )?(?:permission|confirmation|approval|go-?ahead)\b/i;
+/** What we say instead: a clear next step, never a loop. */
+export const ASK_FOR_TASK = "What should the task say? Just text it, like “remind me to pay students Friday at 8am”.";
+
 const OPENERS = /^(?:Certainly|Absolutely|Of course|Sure thing|Great question)[!,.]\s+/i;
 const ROBOTIC: Array<[RegExp, string]> = [
-  [/\bI(?:['’]m| am| can['’]?t|cannot|can not) (?:(?:unable|not able) to )?(?:\w+ )*?without (?:an? )?(?:explicit|your explicit|direct|a direct) (?:request|confirmation|approval)[^.!?]*[.!?]?(?:\s*(?:Would|Do|Shall) (?:you like me to|you want me to|I) (?:proceed|go ahead|continue)[^?]*\?)?/gi, "Want me to go ahead with that?"],
   [/\bWould you like me to proceed with [^?]*\?/gi, "Want me to go ahead?"],
   [/\bI(?:['’]m| am) sorry, but\s+/gi, ""],
   [/\bAs an AI(?: language model| assistant)?,?\s*/gi, ""],
@@ -133,6 +137,7 @@ const ROBOTIC: Array<[RegExp, string]> = [
 
 /** Remove filler and robotic phrasing; keep the content. Code-rendered replies pass through unchanged in substance. */
 export function humanize(reply: string): string {
+  if (REFUSAL.test(reply)) return ASK_FOR_TASK;
   const failed = SYSTEM_CHECK.exec(reply);
   if (failed) {
     // A write failed: the model's text around it is unverified, keep only a question it asked.

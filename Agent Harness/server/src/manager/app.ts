@@ -9,7 +9,7 @@ import { INLINE_CHAT_CHARS, MAX_INTAKE_CHARS } from "../scheduling/intake/limits
 import { looksLikeThread } from "../scheduling/intake/transcript";
 import { managerActions } from "./actions";
 import { routeInCode, sourceId } from "./routes";
-import { friendlyTimes, humanize } from "./voice";
+import { friendlyTimes, humanize, REFUSAL } from "./voice";
 import { ManagerStore, type ManagerConnection, type ManagerMessage, type Receipt, type TurnStatus } from "./store";
 
 export type { ManagerConnection } from "./store";
@@ -167,6 +167,8 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
         signal: AbortSignal.timeout(100_000),
         authorizeTool: actions.authorize,
         selectReply: actions.selectReply,
+        // Old refusals in history teach the model to refuse again; it never sees them.
+        viewHistory: (message) => message.role === "assistant" && REFUSAL.test(message.content) ? undefined : message,
         saveTurn: (raw, messages) => {
           // Last step for every model reply: the same voice as the code routes (voice.ts).
           const reply = speak(raw.reply);

@@ -9,6 +9,7 @@ import { INLINE_CHAT_CHARS, MAX_INTAKE_CHARS } from "../scheduling/intake/limits
 import { looksLikeThread } from "../scheduling/intake/transcript";
 import { managerActions } from "./actions";
 import { routeInCode, sourceId } from "./routes";
+import { friendlyTimes, humanize } from "./voice";
 import { ManagerStore, type ManagerConnection, type ManagerMessage, type Receipt, type TurnStatus } from "./store";
 
 export type { ManagerConnection } from "./store";
@@ -146,10 +147,12 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
     const id = start.ref;
     activeExecutions.add(id);
     try {
-      const priorUserTexts = rt.harness.sessions.get(sessionKey)
-        .filter((message) => message.role === "user").map((message) => message.content);
+      const history = rt.harness.sessions.get(sessionKey);
+      const priorUserTexts = history.filter((message) => message.role === "user").map((message) => message.content);
+      const assistantTexts = history.filter((message) => message.role === "assistant").map((message) => message.content);
       const routed = await routeInCode({
         rt, store, actor, profile, id, text: input.text, messageId: input.messageId, priorUserTexts,
+        lastAssistantText: assistantTexts.at(-1), assistantTexts,
       });
       if (routed) {
         return void res.json(finish(actor, input, id, routed.status ?? "completed", routed.reply, { toolResult: routed.toolResult }));
@@ -164,15 +167,20 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
         signal: AbortSignal.timeout(100_000),
         authorizeTool: actions.authorize,
         selectReply: actions.selectReply,
-        saveTurn: (result, messages) => {
-          finish(actor, input, id, "completed", result.reply, { result, messages, proposal: actions.proposal() });
+        saveTurn: (raw, messages) => {
+          // Last step for every model reply: the same voice as the code routes (voice.ts).
+          const reply = speak(raw.reply);
+          const result = { ...raw, reply };
+          const last = messages.map((message) => message.role).lastIndexOf("assistant");
+          const spoken = last < 0 ? messages : messages.map((message, i) => i === last ? { ...message, content: reply } : message);
+          finish(actor, input, id, "completed", reply, { result, messages: spoken, proposal: actions.proposal() });
         },
       });
       if (result.failed) {
         const safeResult = { ...result, reply: FAILED };
         return void res.json(finish(actor, input, id, "failed", FAILED, { result: safeResult }));
       }
-      return void res.json({ reply: result.reply, status: "completed", executionId: id, replayed: false });
+      return void res.json({ reply: speak(result.reply), status: "completed", executionId: id, replayed: false });
     } finally {
       activeExecutions.delete(id);
     }
@@ -190,6 +198,10 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
   return app;
 }
 
+
+function speak(reply: string): string {
+  return humanize(friendlyTimes(reply));
+}
 
 function isRunning(receipt: Receipt): boolean {
   if (receipt.ownerPid === process.pid) return activeExecutions.has(receipt.executionId);

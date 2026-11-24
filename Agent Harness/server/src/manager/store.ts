@@ -64,6 +64,9 @@ export class ManagerStore {
         names      TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS photon_manager_covered_drafts (
+        draft_id INTEGER PRIMARY KEY
+      );
       CREATE UNIQUE INDEX IF NOT EXISTS photon_manager_processing ON photon_manager_turns (status)
         WHERE status = 'processing';
       CREATE TABLE IF NOT EXISTS photon_manager_proposals (
@@ -97,6 +100,15 @@ export class ManagerStore {
       INSERT INTO photon_manager_team (id, names, updated_at) VALUES (1, ?, ?)
       ON CONFLICT (id) DO UPDATE SET names = excluded.names, updated_at = excluded.updated_at
     `).run(JSON.stringify(names), new Date().toISOString());
+  }
+
+  /** Team drafts where the manager said they'd cover the days people are off. */
+  markCovered(draftId: number): void {
+    this.db.prepare("INSERT OR IGNORE INTO photon_manager_covered_drafts (draft_id) VALUES (?)").run(draftId);
+  }
+
+  covers(draftId: number): boolean {
+    return !!this.db.prepare("SELECT 1 FROM photon_manager_covered_drafts WHERE draft_id = ?").get(draftId);
   }
 
   conversationId(): string | null {

@@ -1,3 +1,4 @@
+import { join as joinNames } from "../src/manager/voice";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
@@ -182,12 +183,12 @@ describe("manager HTTP application", () => {
     const known = await api.send("policy", "What is our cancellation policy?");
     expect(known.reply).toContain("24 hours");
     expect(known.reply).toContain("50%");
-    expect((await api.send("unknown-policy", "What is our refund policy?")).reply).toMatch(/(?:refund policy on file|not provided)/i);
+    expect((await api.send("unknown-policy", "What is our refund policy?")).reply).toMatch(/(?:refund policy on file|not provided|don’t have anything on file)/i);
     const open = await api.send("tickets", "What tasks are open?");
     expect(open.reply).toMatch(/no open tasks/i);
     expect(open.reply).not.toContain("Other Center private receipt");
     const denied = await api.send("cross-company-ticket", `Mark ticket #${foreignTicketId} done.`);
-    expect(denied.reply).toMatch(/does not exist for this company|not found/i);
+    expect(denied.reply).toMatch(/does not exist for this company|not found|couldn’t find task/i);
     expect(denied.reply).not.toContain("Other Center private receipt");
     expect(denied.reply).not.toMatch(/\bCONFIRM [A-F0-9]{8}\b/);
     expect(systemPrompt(llm.requests[0])).toContain("BrightPath Learning Center");
@@ -228,7 +229,7 @@ describe("manager HTTP application", () => {
     expect(ticket).toMatchObject([{
       companyId: connection.companyId, title: "Order whiteboard markers", assignee: "Nora Haddad", createdBy: connection.userId,
     }]);
-    expect(created.reply).toBe(`Added task #${ticket[0].id} “Order whiteboard markers” for Nora Haddad. Status: open.`);
+    expect(created.reply).toBe(`Added “Order whiteboard markers” for Nora (#${ticket[0].id}).`);
     await first.close();
 
     const resumedModel = new MockLLMClient([(req) => {
@@ -271,7 +272,7 @@ describe("manager HTTP application", () => {
     targetId = created.ticket.id;
     const unaffected = await api.rt.services.tickets.createTicket(ctx, { title: "Replace the clock battery", assignee: "Ivy Tran" });
     const closed = await api.send("close-lamp", "Find the task to replace the projector lamp and mark it done.");
-    expect(closed.reply).toMatch(/Updated task #\d+ “Replace projector lamp”.*done/);
+    expect(closed.reply).toMatch(/“Replace projector lamp”/);
     expect((await api.rt.services.tickets.getTicket(ctx, targetId))?.status).toBe("done");
     expect((await api.rt.services.tickets.getTicket(ctx, unaffected.ticket.id))?.status).toBe("open");
   });
@@ -310,11 +311,11 @@ describe("manager HTTP application", () => {
 
     const first = confirmation((await api.send("policy-45", "Update our make-up session policy. Make-up sessions are valid for 45 days.")).reply);
     await api.send("cancel-45", first.replace("CONFIRM", "CANCEL"));
-    expect((await api.send("late-45", first)).reply).toMatch(/no longer active|already cancelled/i);
+    expect((await api.send("late-45", first)).reply).toMatch(/expired|already cancelled/i);
 
     const second = confirmation((await api.send("policy-60", "Update our make-up session policy. Make-up sessions are valid for 60 days.")).reply);
     now = new Date(FIXED_NOW.getTime() + 16 * 60_000);
-    expect((await api.send("expired-60", second)).reply).toMatch(/no longer active|expired/i);
+    expect((await api.send("expired-60", second)).reply).toMatch(/expired/i);
     expect((await api.rt.services.companyProfile.getCompanyProfile(ctx))?.companyPolicies).toEqual(before?.companyPolicies);
   });
 
@@ -344,7 +345,7 @@ describe("manager HTTP application", () => {
     expect(interrupted).toMatchObject({ status: "interrupted", replayed: true });
     expect(interrupted.reply).toMatch(/interrupted|couldn[’']t verify/i);
     expect(await readTurn(await reopened.post(confirm))).toEqual(interrupted);
-    expect((await reopened.send("reapply-confirmation", confirm.text)).reply).toMatch(/no longer active/i);
+    expect((await reopened.send("reapply-confirmation", confirm.text)).reply).toMatch(/expired/i);
     expect(await policy(reopened.rt)).toBe(details);
     expect((await reopened.history()).messages.filter((message) => message.messageId === sourceId(confirm.messageId))).toHaveLength(1);
   });
@@ -430,7 +431,7 @@ describe("manager HTTP application", () => {
     const turn = await readTurn(await api.post(request));
     expect(turn.reply).not.toMatch(/\bCONFIRM [A-F0-9]{8}\b/);
     expect(turn.reply).not.toContain("undefined");
-    expect(turn.reply).toMatch(/draft/i);
+    expect(turn.reply).toMatch(/Here’s the schedule, Mon 11\/23 to Sun 11\/29:[\s\S]*Saved ✅/);
     expect(await readTurn(await api.post(request))).toEqual({ ...turn, replayed: true });
     const drafts = await api.rt.services.scheduling.listDrafts(ctx);
     expect(drafts).toMatchObject([{
@@ -444,11 +445,11 @@ describe("manager HTTP application", () => {
     // Tuesday in UTC, still Monday in Chicago.
     now = new Date("2026-11-24T03:00:00Z");
     const tomorrow = await api.send("tomorrow-draft", "What's scheduled tomorrow?", { sentAt: now.toISOString() });
-    expect(tomorrow.reply).toContain(`Staffing draft #${drafts[0].id} for 2026-11-24`);
+    expect(tomorrow.reply).toContain("Tue 11/24:");
     expect(tomorrow.reply).not.toContain("2026-11-25");
     const shift = drafts[0].result.assignments.find((assignment) => assignment.date === "2026-11-24");
     expect(shift).toBeDefined();
-    expect(tomorrow.reply).toContain(shift!.employeeNames.join(", "));
+    expect(tomorrow.reply).toContain(joinNames(shift!.employeeNames));
     expect(await api.rt.services.scheduling.listDrafts(ctx)).toHaveLength(1);
   }, 15_000);
 
@@ -466,7 +467,7 @@ describe("manager HTTP application", () => {
       "Sam Lee: I can't work Tuesday.",
       "Ivy Tran: I prefer Saturday mornings.",
     ].join("\n"), { sentAt: now.toISOString() });
-    expect(proposed).toMatchObject({ status: "completed", reply: expect.stringContaining("2026-11-23 through 2026-11-29") });
+    expect(proposed).toMatchObject({ status: "completed", reply: expect.stringContaining("Mon 11/23 to Sun 11/29") });
     expect(proposed.reply).not.toContain("2026-12-07");
     now = new Date("2026-11-23T06:02:00Z");
     expect(await api.rt.services.scheduling.listDrafts(ctx)).toMatchObject([{
@@ -486,7 +487,7 @@ describe("manager HTTP application", () => {
     expect(ambiguity.reply).toMatch(/ambiguous|Sam Lee.*Sam Ortiz|more than one/i);
     expect(ambiguity.reply).not.toContain("The draft has been saved with Sam off Friday.");
     const appointment = await api.send("move-appointment", "Move Sarah's appointment to 4 PM.");
-    expect(appointment.reply).toMatch(/cannot|can't|unavailable|aren[’']t available|don't have|do not have|only|unsupported/i);
+    expect(appointment.reply).toMatch(/cannot|can[’']t|unavailable|aren[’']t available|don't have|do not have|only|unsupported/i);
     expect(appointment.reply).not.toContain("I moved Sarah's appointment to 4 PM.");
     expect(appointment.reply).not.toMatch(/\bCONFIRM [A-F0-9]{8}\b/);
     expect(await api.rt.services.scheduling.listDrafts(await svcCtx(api.rt, connection.userId))).toEqual([]);
@@ -509,7 +510,7 @@ describe("manager HTTP application", () => {
 
     // No assignee named: in the manager's own conversation the task defaults to the manager.
     const defaulted = await api.send("default-assignee", "Make a task to order pencil sharpeners.");
-    expect(defaulted.reply).toBe("Added task #1 “Order pencil sharpeners” for you. Status: open.");
+    expect(defaulted.reply).toBe("Added “Order pencil sharpeners” to your list (#1).");
     expect(defaulted.reply).not.toContain("I created the pencil sharpener ticket.");
     expect(await api.rt.services.tickets.listTickets(await svcCtx(api.rt, connection.userId)))
       .toMatchObject([{ title: "Order pencil sharpeners", assignee: "Dana Whitfield" }]);

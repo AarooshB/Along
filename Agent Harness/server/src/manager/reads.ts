@@ -14,12 +14,13 @@ import type { ToolRegistry } from "../harness/toolRegistry";
 import { looksLikeThread } from "../scheduling/intake/transcript";
 import { addDays, dateInTimezone, WEEKDAYS, weekdayOf } from "../util/dates";
 import type { Weekday } from "../contracts";
+import { firstName, hours, join, shortDate, taskLine } from "./voice";
 
 const CHANGE = /\b(?:add|assign|cancel|change|close|create|delete|draft|edit|file|generate|log|make|mark|move|put|reassign|record|redo|regenerate|remind|remove|rename|reopen|replace|save|set|update)\b/i;
 const QUESTION_START = /^(?:(?:hey|hi|ok|okay|so|and|also|please|um)[,\s]+)*(?:what|what['’]?s|whats|which|who|who['’]?s|whos|when|how many|how['’]?s|hows|any|anything|show|list|see|view|tell me|give me|send me|pull up|let me see|can (?:you|i) (?:see|show|list|tell|pull|get|send)|could you (?:show|list|tell|pull|send)|do i|do we|is there|are there|am i|is|are|my|our|the|this|next|today|tomorrow)\b/i;
 
 // "to do" with a space only counts as a list ("what did I ask Nora to do?" is not a task-list question).
-const TASK_NOUN = /\b(?:tasks?|todos?|to-dos?|to do list|to-do list|task list|tickets?|reminders)\b/i;
+const TASK_NOUN = /\b(?:tasks?|todos?|to-dos?|to do list|to-do list|task list|tickets?|reminders|(?:my|the|our) list)\b/i;
 const MINE = /\b(?:my|mine|i have|i['’]ve got|i got|do i|for me|on me|assigned to me)\b/i;
 const DONE = /\b(?:done|completed|finished|closed)\b/i;
 const ASSIGNEE = /\b(?:does|do|has|have|for|assigned to)\s+([a-z][a-z'’-]+(?:\s+[a-z][a-z'’-]+)?)/i;
@@ -73,15 +74,17 @@ interface ReadDeps {
   actor: Actor;
   profile: CompanyProfile;
   ctx: ToolContext;
+  /** True for a team draft where the manager covers the open spots. */
+  managerCovers?: (draftId: number) => boolean;
 }
 
-export async function answerTasks(query: TaskQuery, { registry, actor, ctx }: ReadDeps): Promise<string> {
+export async function answerTasks(query: TaskQuery, { registry, actor, profile, ctx }: ReadDeps): Promise<string> {
   const result = await registry.execute("list_tickets", {
     limit: 100,
     ...(query.done ? { status: "done" } : {}),
     ...(query.assignee ? { assignee: query.assignee } : {}),
   }, ctx);
-  if (!result.ok) return "I couldn’t load the task list right now. Please try again in a moment.";
+  if (!result.ok) return "I couldn’t pull up your tasks just now. Try again in a minute?";
   const all = (result.output as { tickets: Ticket[] }).tickets;
   const mineOnly = (ticket: Ticket) => !!actor.employeeId && ticket.assigneeEmployeeId === actor.employeeId ||
     /^(?:manager|owner|owner\/manager)$/i.test(ticket.assignee);
@@ -90,82 +93,94 @@ export async function answerTasks(query: TaskQuery, { registry, actor, ctx }: Re
     .filter((ticket) => !query.mine || mineOnly(ticket))
     .sort((a, b) => (a.dueDate ?? "9999").localeCompare(b.dueDate ?? "9999") || a.id - b.id);
 
-  const kind = query.done ? "completed" : "open";
-  const whose = query.mine ? "You have" : query.assignee ? `${titleCase(query.assignee)} has`
-    : tickets.length === 1 ? "There is" : "There are";
-  if (!tickets.length) {
-    return query.mine && !query.done
-      ? "You have no open tasks. Text something like “add a task to follow up on unpaid invoices by Friday” to add one."
-      : `${whose} no ${kind} tasks.`;
+  const today = dateInTimezone(ctx.now, profile.timezone);
+  const who = query.assignee ? firstName(titleCase(query.assignee)) : undefined;
+  const n = tickets.length;
+  const things = `${n} ${n === 1 ? "thing" : "things"}`;
+  if (!n) {
+    if (query.done) return query.mine ? "Nothing checked off yet." : `${who ?? "Nobody"} hasn’t finished any tasks yet.`;
+    if (query.mine) return "Your list is clear 🎉 Text something like “remind me to call Jamie Friday” to add one.";
+    return who ? `${who} has nothing open right now.` : "No open tasks right now. Text “add …” to start a list.";
   }
-  const lines = tickets.slice(0, 10).map((ticket) => {
-    const due = ticket.dueDate ? ` (due ${ticket.dueDate}${ticket.dueTime ? ` ${ticket.dueTime}` : ""})` : "";
-    const who = query.mine ? "" : ` – ${ticket.assigneeEmployeeId && ticket.assigneeEmployeeId === actor.employeeId ? "you" : ticket.assignee}`;
-    const status = ticket.status === "in_progress" ? " [in progress]" : "";
-    return `#${ticket.id} ${ticket.title}${who}${due}${status}`;
-  });
-  const more = tickets.length > 10 ? [`…and ${tickets.length - 10} more.`] : [];
-  const count = `${tickets.length} ${kind} task${tickets.length === 1 ? "" : "s"}`;
-  return [`${whose} ${count}:`, ...lines, ...more].join("\n");
+  const owner = (ticket: Ticket) => query.mine || query.assignee ? undefined
+    : ticket.assigneeEmployeeId && ticket.assigneeEmployeeId === actor.employeeId ? "you" : firstName(ticket.assignee);
+  const header = query.done
+    ? `${query.mine ? "You’ve" : who ? `${who} has` : "The team has"} finished ${things}:`
+    : query.mine ? `You’ve got ${things} on your list:`
+    : who ? `${who} has ${things} open:` : `${n} open ${n === 1 ? "task" : "tasks"}:`;
+  const overdue = query.done ? 0 : tickets.filter((ticket) => ticket.dueDate && ticket.dueDate < today).length;
+  return [
+    header,
+    ...tickets.slice(0, 10).map((ticket) => taskLine(ticket, today, owner(ticket))),
+    ...(n > 10 ? [`…plus ${n - 10} more.`] : []),
+    ...(overdue ? [`${overdue === 1 ? "One is" : `${overdue} are`} overdue. Want to move ${overdue === 1 ? "it" : "them"}?`] : []),
+  ].join("\n");
 }
 
-export async function answerSchedule(query: ScheduleQuery, { registry, actor, profile, ctx }: ReadDeps): Promise<string> {
+export async function answerSchedule(query: ScheduleQuery, { registry, actor, profile, ctx, managerCovers }: ReadDeps): Promise<string> {
   const result = await registry.execute("get_schedule", {}, ctx);
   if (!result.ok) {
     return result.errorType === "not_found"
-      ? "There’s no saved schedule yet. Text “make next week’s schedule” and I’ll draft one for you to confirm."
-      : "I couldn’t load the schedule right now. Please try again in a moment.";
+      ? "No schedule yet. Tell me who’s on your team and who’s off when (like “I have 3 tutors, Maya, Sam and Leo, Sam’s off Tuesday”) and I’ll make one."
+      : "I couldn’t pull up the schedule just now. Try again in a minute?";
   }
   const draft = result.output as ScheduleDraft;
   const today = dateInTimezone(ctx.now, profile.timezone);
   const filter = query.mine ? actor.employeeId : undefined;
-  if (query.mine && !filter) return "You aren’t on the staff roster, so you have no shifts.";
-  if (query.day) return staffingOn(draft, resolveDay(query.day, draft, today), filter);
-  return weekView(draft, filter);
+  if (query.mine && !filter) return "You’re not on the schedule. It only lists your team’s shifts.";
+  const covered = !filter && !!managerCovers?.(draft.id);
+  if (query.day) return staffingOn(draft, resolveDay(query.day, draft, today), filter, covered);
+  return weekView(draft, filter, covered);
 }
 
 /** One day of a draft. Shared with the agent reply guard. */
-export function staffingOn(draft: ScheduleDraft, date: string, employeeId?: string): string {
+export function staffingOn(draft: ScheduleDraft, date: string, employeeId?: string, covered = false): string {
   const { result } = draft;
   const firstDay = result.weekStart ?? draft.weekStart;
-  if (!firstDay) return `Staffing draft #${draft.id} has no verified date range.`;
+  if (!firstDay) return "That schedule has no dates on it. Text “make next week’s schedule” to redo it.";
   const lastDay = result.periodEnd ?? addDays(firstDay, 6);
   if (date < firstDay || date > lastDay) {
-    return `Staffing draft #${draft.id} covers ${firstDay} to ${lastDay}, not ${date}. Text “make next week’s schedule” to draft a new week.`;
+    return `The latest schedule runs ${shortDate(firstDay)} to ${shortDate(lastDay)}, so nothing’s planned for ${shortDate(date)} yet. Want me to make that week?`;
   }
   const shifts = result.assignments.filter((shift) => shift.date === date &&
     (!employeeId || shift.employeeIds.includes(employeeId)));
-  const gaps = employeeId ? [] : result.unfilledShifts.filter((shift) => shift.date === date);
-  if (employeeId && !shifts.length) return `You have no shifts on ${dayLabel(date)} in staffing draft #${draft.id}.`;
-  if (!shifts.length && !gaps.length) return `Staffing draft #${draft.id} has no shifts on ${date}.`;
-  const details = shifts.map((shift) => `${shift.label ?? "Shift"}, ${shift.start}–${shift.end}: ${shift.employeeNames.join(", ")}`);
+  const allGaps = employeeId ? [] : result.unfilledShifts.filter((shift) => shift.date === date);
+  const gaps = covered ? [] : allGaps;
+  if (employeeId && !shifts.length) return `You’re off ${shortDate(date)}.`;
+  if (!shifts.length && !allGaps.length) return `Nothing scheduled ${shortDate(date)}.`;
+  const you = (shift: { start: string; end: string }) =>
+    covered && allGaps.some((gap) => gap.start === shift.start && gap.end === shift.end) ? " + you" : "";
+  const details = shifts.map((shift) => `• ${hours(shift.start, shift.end)}${shift.label ? ` ${shift.label}` : ""}: ${join(shift.employeeNames)}${you(shift)}`);
   return [
-    `Staffing draft #${draft.id} for ${date}:`,
+    `${shortDate(date)}:`,
     ...details.slice(0, 10),
-    ...(details.length > 10 ? [`${details.length - 10} more shifts are in the draft.`] : []),
-    ...(gaps.length ? [`${gaps.length} shift(s) have open positions.`] : []),
+    ...(details.length > 10 ? [`…plus ${details.length - 10} more shifts.`] : []),
+    ...gaps.map((gap) => `• ${hours(gap.start, gap.end)} still needs ${gap.required - gap.assigned} more`),
   ].join("\n");
 }
 
-function weekView(draft: ScheduleDraft, employeeId?: string): string {
+export function weekView(draft: Pick<ScheduleDraft, "id" | "weekStart" | "result">, employeeId?: string, covered = false): string {
   const { result } = draft;
-  const start = result.weekStart ?? draft.weekStart ?? "?";
-  const end = result.periodEnd ?? (draft.weekStart ? addDays(draft.weekStart, 6) : "?");
+  const start = result.weekStart ?? draft.weekStart;
+  const end = result.periodEnd ?? (start ? addDays(start, 6) : undefined);
+  const range = start && end ? `${shortDate(start)} to ${shortDate(end)}` : "the latest schedule";
   const shifts = result.assignments
     .filter((shift) => !employeeId || shift.employeeIds.includes(employeeId))
     .sort((a, b) => a.date.localeCompare(b.date) || a.start.localeCompare(b.start));
-  if (employeeId && !shifts.length) return `You have no shifts in staffing draft #${draft.id} (${start} to ${end}).`;
-  const gaps = employeeId ? [] : result.unfilledShifts;
+  if (employeeId && !shifts.length) return `You don’t have any shifts ${range}.`;
+  const gaps = employeeId || covered ? [] : result.unfilledShifts;
+  const you = (shift: { date: string; start: string; end: string }) => covered &&
+    result.unfilledShifts.some((gap) => gap.date === shift.date && gap.start === shift.start && gap.end === shift.end) ? " + you" : "";
   const lines = shifts.slice(0, 14).map((shift) =>
-    `${dayLabel(shift.date)} ${shift.start}–${shift.end}${shift.label ? ` ${shift.label}` : ""}: ${employeeId ? "you" : shift.employeeNames.join(", ") || "nobody yet"}`);
+    `${dayLabel(shift.date)} ${hours(shift.start, shift.end)}${shift.label ? ` ${shift.label}` : ""}: ${employeeId ? "you" : join(shift.employeeNames) || "nobody yet"}${you(shift)}`);
   const gapLines = gaps.slice(0, 5).map((gap) => {
     const roles = gap.missingRoles?.map((m) => `${m.required - m.assigned} ${m.role}`).join(", ");
-    return `Open: ${dayLabel(gap.date)} ${gap.start}–${gap.end} needs ${gap.required - gap.assigned} more${roles ? ` (${roles})` : ""}`;
+    return `Still open: ${dayLabel(gap.date)} ${hours(gap.start, gap.end)} needs ${gap.required - gap.assigned} more${roles ? ` (${roles})` : ""}`;
   });
   return [
-    `${employeeId ? "Your shifts in staffing draft" : "Staffing draft"} #${draft.id}, ${start} to ${end}:`,
+    employeeId ? `Your shifts, ${range}:` : `Here’s the schedule, ${range}:`,
     ...lines,
-    ...(shifts.length > 14 ? [`…and ${shifts.length - 14} more shifts.`] : []),
+    ...(shifts.length > 14 ? [`…plus ${shifts.length - 14} more shifts.`] : []),
     ...gapLines,
     ...(gaps.length > 5 ? [`…and ${gaps.length - 5} more open shifts.`] : []),
   ].join("\n");
@@ -190,8 +205,7 @@ function resolveDay(word: string, draft: ScheduleDraft, today: string): string {
 }
 
 function dayLabel(date: string): string {
-  const day = weekdayOf(date);
-  return `${day.charAt(0).toUpperCase()}${day.slice(1, 3)} ${date.slice(5)}`;
+  return shortDate(date);
 }
 
 function titleCase(text: string): string {

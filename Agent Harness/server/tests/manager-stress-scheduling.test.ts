@@ -74,11 +74,11 @@ describe("manager staffing prompt stress", () => {
   it("uses one requested Saturday when the model starts the following week and omits an end", async () => {
     await withManager({ weekStart: "2026-11-28" }, async (f) => {
       const preview = await f.send("request", "Draft the staffing schedule for this Saturday only.");
-      expect(preview.reply).toContain("2026-11-21 through 2026-11-21");
+      expect(preview.reply).toContain("Sat 11/21 to Sat 11/21");
       const confirmed = await f.confirm(preview.reply);
       const drafts = await f.drafts();
       expect(drafts.map(({ result }) => [result.weekStart, result.periodEnd])).toEqual([["2026-11-21", "2026-11-21"]]);
-      expect(confirmed.reply).toContain(`Draft #${drafts[0].id}`);
+      expect(confirmed.reply).toContain("Saved ✅");
     });
   });
 
@@ -86,7 +86,7 @@ describe("manager staffing prompt stress", () => {
     let now = new Date("2026-11-23T05:54:00Z");
     await withManager({ weekStart: "2026-11-24", periodEnd: "2026-11-24" }, async (f) => {
       const first = await f.send("request", "Generate a staffing draft for tomorrow.");
-      expect(first.reply).toContain("2026-11-23 through 2026-11-23");
+      expect(first.reply).toContain("Mon 11/23 to Mon 11/23");
       const replay = await f.send("request", "Generate a staffing draft for tomorrow.");
       expect(replay).toEqual({ ...first, replayed: true });
       now = new Date("2026-11-23T06:02:00Z");
@@ -100,10 +100,10 @@ describe("manager staffing prompt stress", () => {
       unavailability: [{ employee: "Sam Lee", weekday: "tuesday" }],
     }, async (f) => {
       const preview = await f.send("request", "Draft next week’s schedule. Sam Lee won't be available on Friday.");
-      expect(preview.reply).toContain("2026-11-27");
+      expect(preview.reply).toContain("Fri 11/27");
       const confirmed = await f.confirm(preview.reply);
-      expect(confirmed.reply).toContain("Sam Lee unavailable on 2026-11-27");
-      expect(confirmed.reply).not.toContain("Sam Lee unavailable on 2026-11-24");
+      expect(confirmed.reply).toContain("Sam Lee unavailable on Fri 11/27");
+      expect(confirmed.reply).not.toContain("Sam Lee unavailable on Tue 11/24");
     });
   });
 
@@ -146,12 +146,12 @@ describe("manager staffing prompt stress", () => {
     }, async (f) => {
       const preview = await f.send("request",
         "Draft the staffing schedule from Nov. 23 through Dec. 6. Nora Haddad can only work until 4 p.m. on Fridays.");
-      expect(preview.reply).toContain("2026-11-23 through 2026-12-06");
-      expect(preview.reply).toContain("16:00");
+      expect(preview.reply).toContain("Mon 11/23 to Sun 12/6");
+      expect(preview.reply).toContain("4pm");
       expect(preview.reply).not.toContain("04:00");
       const confirmed = await f.confirm(preview.reply);
-      expect(confirmed.reply).toContain("Nora Haddad can work 00:00–16:00 on 2026-11-27");
-      expect(confirmed.reply).toContain("Nora Haddad can work 00:00–16:00 on 2026-12-04");
+      expect(confirmed.reply).toContain("Nora Haddad can work midnight–4pm on Fri 11/27");
+      expect(confirmed.reply).toContain("Nora Haddad can work midnight–4pm on Fri 12/4");
     });
   });
 
@@ -180,16 +180,16 @@ describe("manager staffing prompt stress", () => {
       expect(ask.reply).toMatch(/\?$/);
       expect(ask.reply).not.toContain("Reply CONFIRM ");
       const preview = await f.send("clarification", "Friday.");
-      expect(preview.reply).toContain("2026-11-27");
+      expect(preview.reply).toContain("Fri 11/27");
       const confirmed = await f.confirm(preview.reply);
-      expect(confirmed.reply).toContain("Sam Ortiz unavailable on 2026-11-27");
+      expect(confirmed.reply).toContain("Sam Ortiz unavailable on Fri 11/27");
     });
   });
 
   it("uses the default week when no period was stated, even if the model selected a later week", async () => {
     await withManager({ weekStart: "2026-12-07", periodEnd: "2026-12-13" }, async (f) => {
       const preview = await f.send("request", "Please draft the staffing schedule.");
-      expect(preview.reply).toContain("2026-11-23 through 2026-11-29");
+      expect(preview.reply).toContain("Mon 11/23 to Sun 11/29");
     });
   });
 
@@ -205,7 +205,7 @@ describe("manager staffing prompt stress", () => {
   it("recognizes a two-week request", async () => {
     await withManager({ weekStart: "2026-12-07", periodEnd: "2026-12-13" }, async (f) => {
       const preview = await f.send("request", "Draft the staffing schedule for the next two weeks.");
-      expect(preview.reply).toContain("2026-11-23 through 2026-12-06");
+      expect(preview.reply).toContain("Mon 11/23 to Sun 12/6");
     });
   });
 
@@ -226,11 +226,11 @@ describe("manager staffing prompt stress", () => {
         "Ivy Tran: I cannot work tomorrow.",
         "Sam Lee: I can make Wednesday.",
       ].join("\n"));
-      expect(preview.reply).toContain("2026-11-23 through 2026-11-29");
+      expect(preview.reply).toContain("Mon 11/23 to Sun 11/29");
       now = new Date("2026-11-25T06:02:00Z");
       const confirmed = await f.confirm(preview.reply);
-      expect(confirmed.reply).toContain("Ivy Tran unavailable 2026-11-25");
-      expect(confirmed.reply).not.toContain("Ivy Tran unavailable 2026-11-26");
+      expect(confirmed.reply).toContain("Ivy Tran unavailable Wed 11/25");
+      expect(confirmed.reply).not.toContain("Ivy Tran unavailable Thu 11/26");
       const [draft] = await f.drafts();
       expect(draft.result.notes).toContain("Ivy Tran unavailable on 2026-11-25 (all day).");
       expect(draft.result.assignments.filter((shift) => shift.date === "2026-11-25").flatMap((shift) => shift.employeeNames))

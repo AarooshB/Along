@@ -292,6 +292,7 @@ export class AgentHarness {
               callId: call.id,
               tool: call.name,
               ok: false,
+              input: result.input ?? call.arguments,
               errorType: result.errorType,
               error: result.message,
             });

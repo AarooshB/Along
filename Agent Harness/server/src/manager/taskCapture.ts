@@ -1,0 +1,135 @@
+/**
+ * Clear task texts handled in code, so the small model can't ask "who should do it?",
+ * pick the wrong date, or create a task when the manager said they finished one.
+ *
+ *   add   "need to order new whiteboards", "remind me to call the Johnsons tomorrow at 4",
+ *         "don't forget to pay tutors friday", "add a task to …", "todo: …"
+ *   done  "done with the whiteboards", "finished the invoices", "check off whiteboards", "mark #3 done"
+ *   move  "move that to wednesday", "push the invoices to friday"
+ *
+ * Only the manager's own tasks are added here. A text that names someone else, asks a
+ * question, or mentions schedules or company info goes to the model as before.
+ */
+import type { Weekday } from "../contracts";
+import { addDays, weekdayOf } from "../util/dates";
+
+export type TaskCommand =
+  | { kind: "add"; title: string; dueDate?: string; dueTime?: string }
+  | { kind: "done"; target: Target }
+  | { kind: "move"; target: Target; dueDate: string; dueTime?: string };
+
+/** A task named by number, by words from its title, or as "that/it" (the last one we talked about). */
+export type Target = { id: number } | { words: string } | { last: true };
+
+const DAYS: Record<string, Weekday> = {
+  mon: "monday", tue: "tuesday", wed: "wednesday", thu: "thursday", fri: "friday", sat: "saturday", sun: "sunday",
+};
+const WEEKDAY = String.raw`(?:mon(?:day)?|tues?(?:day)?|wed(?:nesday)?|thu(?:rs?)?(?:day)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)`;
+const TIME = String.raw`(?:\s*(?:at|@|by)\s*(\d{1,2})(?::(\d{2}))?\s*([ap])?\.?m?\.?)?`;
+const WHEN = new RegExp(String.raw`\s*(?:,\s*)?(?:(?:by|on|for|before|due|this|next|until)\s+)*(today|tonight|tomorrow|tmrw|tmr|${WEEKDAY})\b${TIME}`, "i");
+const AT_ONLY = new RegExp(String.raw`\s+(?:at|@)\s*(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?`, "i");
+
+const ADD = [
+  /^(?:i\s+)?(?:really\s+)?(?:need to|have to|got to|gotta|must|should)\s+(.+)$/i,
+  /^remind me to\s+(.+)$/i,
+  /^(?:don['’]?t|do not) (?:let me )?forget to\s+(.+)$/i,
+  /^(?:add|create|make|put|set)\s+(?:a\s+)?(?:new\s+)?(?:task|reminder|to-?do)(?:\s+(?:on|to|in)\s+my\s+(?:task\s+|to-?do\s+)?list)?(?:\s+(?:to|for me to|for me))?\s*:?\s+(.+)$/i,
+  /^(?:add|put)\s+(.+?)\s+(?:to|on)\s+my\s+(?:list|tasks|task list|to-?do(?:\s+list)?)$/i,
+  /^(?:to-?do|task|reminder)\s*[:\-–]\s*(.+)$/i,
+];
+const DONE = [
+  /^(?:i(?:['’]m| am)?\s+)?(?:all\s+)?(?:done with|finished(?: with)?|completed|wrapped up)\s+(.+)$/i,
+  /^(?:mark|check off|cross off|close(?: out)?)\s+(.+?)(?:\s+(?:as\s+)?(?:done|complete|completed|finished))?$/i,
+  /^(.+?)\s+(?:is|are)\s+(?:done|finished|complete|taken care of)$/i,
+];
+const MOVE = /^(?:can you\s+|please\s+)?(?:move|push|change|reschedule|bump)\s+(.+?)\s+(?:to|till|until)\s+(.+)$/i;
+
+// Words that mean the text is about something other than the manager's own to-do list.
+const OTHER_TOPIC = /\b(?:schedul\w*|shifts?|roster|polic(?:y|ies)|hours|pricing|prices?|profile|remember|appointments?|bookings?|calendar)\b/i;
+const QUESTION = /\?\s*$|^(?:what|who|when|where|why|how|which|is|are|do|does|did|can i|should i)\b/i;
+const FOR_SOMEONE = /\b(?:for|assign(?:ed)? to|tell|ask|have)\s+(?!me\b|myself\b)[A-Z][a-z]+/;
+const FILLER_END = /[\s,.!]*(?:please|pls|plz|thanks|thank you|thx|ty|asap|lol|ok|okay)?[\s,.!]*$/i;
+const LAST = /^(?:that|it|this|that one|this one|that task|this task|the task|that reminder)$/i;
+
+export function taskCommand(text: string, today: string): TaskCommand | undefined {
+  const t = text.trim().replace(/\s+/g, " ").replace(/[.!]+$/, "");
+  if (!t || QUESTION.test(t) || OTHER_TOPIC.test(t) || t.length > 160) return undefined;
+
+  const move = MOVE.exec(t);
+  if (move) {
+    const when = parseWhen(` ${move[2]}`, today);
+    if (!when?.dueDate) return undefined;
+    return { kind: "move", target: target(move[1]), dueDate: when.dueDate, ...(when.dueTime ? { dueTime: when.dueTime } : {}) };
+  }
+
+  for (const pattern of DONE) {
+    const match = pattern.exec(t);
+    if (match) return { kind: "done", target: target(match[1].replace(FILLER_END, "")) };
+  }
+
+  if (FOR_SOMEONE.test(t)) return undefined;
+  for (const pattern of ADD) {
+    const match = pattern.exec(t);
+    if (!match) continue;
+    let body = match[1].replace(FILLER_END, "");
+    const when = parseWhen(body, today);
+    if (when) body = (body.slice(0, when.index) + body.slice(when.index + when.length)).trim();
+    body = body.replace(/^(?:to\s+)/i, "").replace(/[\s,;:–-]+$/, "");
+    if (body.split(/\s+/).length > 12 || body.length < 3) return undefined;
+    return {
+      kind: "add",
+      title: body.charAt(0).toUpperCase() + body.slice(1),
+      ...(when?.dueDate ? { dueDate: when.dueDate } : {}),
+      ...(when?.dueTime ? { dueTime: when.dueTime } : {}),
+    };
+  }
+  return undefined;
+}
+
+function target(words: string): Target {
+  const w = words.trim().replace(/^(?:the|my|our)\s+/i, "");
+  const id = /^(?:task\s+|ticket\s+)?#\s*(\d+)$/i.exec(w)?.[1];
+  if (id) return { id: Number(id) };
+  return LAST.test(w) ? { last: true } : { words: w };
+}
+
+function parseWhen(text: string, today: string): { dueDate?: string; dueTime?: string; index: number; length: number } | undefined {
+  const match = WHEN.exec(text);
+  if (match) {
+    return { dueDate: dateFor(match[1], today), dueTime: timeOf(match[2], match[3], match[4], match[1]), index: match.index, length: match[0].length };
+  }
+  const at = AT_ONLY.exec(text);
+  return at ? { dueTime: timeOf(at[1], at[2], at[3]), index: at.index, length: at[0].length } : undefined;
+}
+
+function dateFor(word: string, today: string): string {
+  const w = word.toLowerCase();
+  if (w === "today" || w === "tonight") return today;
+  if (w.startsWith("tom") || w === "tmr" || w === "tmrw") return addDays(today, 1);
+  const day = DAYS[w.slice(0, 3)];
+  let date = addDays(today, 1);
+  while (weekdayOf(date) !== day) date = addDays(date, 1);
+  return date;
+}
+
+/** "4" → 16:00 (business hours read as afternoon for 1–7), "9" → 09:00, "4:30p" → 16:30. */
+function timeOf(hour?: string, minute?: string, half?: string, day?: string): string | undefined {
+  if (!hour) return day?.toLowerCase() === "tonight" ? undefined : undefined;
+  let h = Number(hour);
+  if (h > 23) return undefined;
+  if (half?.toLowerCase() === "p" && h < 12) h += 12;
+  else if (half?.toLowerCase() === "a" && h === 12) h = 0;
+  else if (!half && h >= 1 && h <= 7) h += 12;
+  return `${String(h).padStart(2, "0")}:${minute ?? "00"}`;
+}
+
+const STOP = new Set(["the", "a", "an", "my", "our", "to", "for", "of", "on", "with", "and", "task", "reminder", "it", "that"]);
+
+/** Open tasks whose titles share the most words (by 4-letter stem) with the manager's words. */
+export function bestMatches<T extends { title: string }>(words: string, tickets: T[]): T[] {
+  const stems = (s: string) => new Set(s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w && !STOP.has(w)).map((w) => w.slice(0, 4)));
+  const wanted = stems(words);
+  const scored = tickets.map((ticket) => ({ ticket, score: [...stems(ticket.title)].filter((s) => wanted.has(s)).length }));
+  const top = Math.max(0, ...scored.map((s) => s.score));
+  return top ? scored.filter((s) => s.score === top).map((s) => s.ticket) : [];
+}

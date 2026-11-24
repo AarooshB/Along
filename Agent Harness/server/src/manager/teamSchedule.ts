@@ -12,6 +12,7 @@
  */
 import type { CompanyProfile, Employee, ScheduleDraft, Shift, Weekday } from "../contracts";
 import { addDays, dateInTimezone, nextMonday, WEEKDAYS, weekdayOf } from "../util/dates";
+import { hours, shortDate } from "./voice";
 
 const NUMBER_WORDS: Record<string, number> = {
   one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
@@ -49,15 +50,37 @@ export function parseTeam(text: string): string[] | undefined {
   const labeled = counted ? undefined : LABELED_TEAM.exec(text);
   const list = counted?.[2] ?? labeled?.[1];
   if (!list) return undefined;
+  const names = namesPart(list);
   const count = counted ? Number(counted[1]) || NUMBER_WORDS[counted[1].toLowerCase()] : undefined;
-  const parts = /,/.test(list) ? list.split(/,|\band\b|&/i) : list.split(/\band\b|&|\s+/i);
-  const names = parts.map((part) => part.trim().replace(/^(?:and|&)\s+/i, ""))
-    .filter((part) => /^[\p{L}][\p{L}'’ -]*$/u.test(part) && !NOT_NAMES.has(part.toLowerCase()))
-    .map(display);
-  const unique = [...new Set(names)];
+  const byComma = /,/.test(names) ? namesIn(names.split(/,|\band\b|&/i)) : [];
+  const bySpace = namesIn(names.split(/\band\b|&|,|\s+/i));
+  const fits = (team: string[]) => team.length > 0 && team.length <= 30 && (!count || team.length >= count);
+  const unique = fits(byComma) ? byComma : bySpace;
   const team = count ? unique.slice(0, count) : unique;
-  if (!team.length || team.length > 30 || (count && team.length < count)) return undefined;
-  return team;
+  return fits(team) ? team : undefined;
+}
+
+const CLAUSE = new RegExp(String.raw`\b(?:is|are|isn['’]t|aren['’]t|can|can['’]?t|cannot|won['’]t|has|have|works?|un-?available|available|off|out|only|on)\b|` + DAY.source, "i");
+
+/** "a b and c, a is unavailable on tuesday" → "a b and c": the names end where a constraint clause starts. */
+function namesPart(list: string): string {
+  const segments = list.split(",");
+  const end = segments.findIndex((segment) => CLAUSE.test(segment));
+  return (end < 0 ? segments : segments.slice(0, end)).join(",");
+}
+
+/** The words that define the team, so they aren't read again as days off. */
+function teamDefinition(text: string): string | undefined {
+  const match = COUNTED_TEAM.exec(text);
+  if (match) return match[0].slice(0, match[0].length - match[2].length) + namesPart(match[2]);
+  const labeled = LABELED_TEAM.exec(text);
+  return labeled ? labeled[0].slice(0, labeled[0].length - labeled[1].length) + namesPart(labeled[1]) : undefined;
+}
+
+function namesIn(parts: string[]): string[] {
+  return [...new Set(parts.map((part) => part.trim().replace(/^(?:and|&)\s+/i, ""))
+    .filter((part) => /^[\p{L}][\p{L}'’ -]*$/u.test(part) && !NOT_NAMES.has(part.toLowerCase()))
+    .map(display))];
 }
 
 /** True when the text asks to make a schedule (as opposed to reading one). */
@@ -71,7 +94,7 @@ export function mentionsSchedule(text: string): boolean {
 
 export function planTeamSchedule(text: string, team: string[], profile: CompanyProfile, now: Date): TeamPlan {
   const listed = parseTeam(text);
-  const definition = COUNTED_TEAM.exec(text)?.[0] ?? LABELED_TEAM.exec(text)?.[0];
+  const definition = teamDefinition(text);
   const body = definition && listed ? text.replace(definition, " ") : text;
   const off = new Map<string, Weekday[]>();
   const only = new Map<string, Weekday[]>();
@@ -137,14 +160,12 @@ export function teamScheduleReply(plan: TeamPlan, draft: { id?: number; result: 
     const cover = !missing ? "" : plan.managerCovers
       ? ` + you (covering ${away.length ? join(away) : "the open spot"})`
       : ` (${away.length ? `${join(away)} off, ` : ""}${missing} open spot${missing === 1 ? "" : "s"})`;
-    return `${label(date)} ${shift.start}–${shift.end}: ${working.length ? join(working) : "nobody"}${cover}`;
+    return `${label(date)} ${hours(shift.start, shift.end)}: ${working.length ? join(working) : "nobody"}${cover}`;
   });
-  const header = draft.id
-    ? `Here’s the schedule for ${label(plan.weekStart)} to ${label(plan.periodEnd)} (draft #${draft.id}):`
-    : `Here’s the schedule for ${label(plan.weekStart)} to ${label(plan.periodEnd)}:`;
+  const header = `Here’s your schedule, ${label(plan.weekStart)} to ${label(plan.periodEnd)}:`;
   const footer = plan.managerCovers || !dates.some((date) => (byDate.get(date)?.employeeNames.length ?? 0) < plan.team.length)
-    ? "Text “what’s the schedule” anytime to see it again."
-    : "Want to cover the open spots yourself? Just say so and I’ll redo it.";
+    ? "Saved ✅ Ask “who’s working Friday?” anytime, or tell me if anything changes."
+    : "Saved ✅ Want to cover the open spots yourself? Just say so and I’ll redo it.";
   return [header, ...lines, footer].join("\n");
 }
 
@@ -183,8 +204,7 @@ function display(name: string): string {
 }
 
 function label(date: string): string {
-  const day = weekdayOf(date);
-  return `${day.charAt(0).toUpperCase()}${day.slice(1, 3)} ${date.slice(5)}`;
+  return shortDate(date);
 }
 
 function join(names: string[]): string {

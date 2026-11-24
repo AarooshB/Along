@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { Runtime } from "../bootstrap";
-import type { CompanyProfile, CompanyProfilePatch, ScheduleDraft, ScheduleRequest, Ticket } from "../contracts";
+import type { CompanyProfile, CompanyProfilePatch, ScheduleDraft, ScheduleRequest, ScheduleResult, Ticket, Weekday } from "../contracts";
 import type { ReplyGuardResult } from "../harness/replyGuard";
 import { ToolInputError, ToolPermissionError, type ToolAuthorization } from "../harness/toolRegistry";
 import type { ToolExecutionResult, ToolResultSummary } from "../harness/types";
@@ -10,8 +10,9 @@ import { checkSchedulingReply } from "../tools/scheduleTool";
 import { groundedIntakePeriod } from "../tools/scheduleFromMessagesTool";
 import { prepareManagerSchedule } from "./scheduleIntent";
 import { resolveAssignee } from "../tools/ticketTools";
-import { addDays, dateInTimezone, nextMonday } from "../util/dates";
-import { staffingOn } from "./reads";
+import { addDays, dateInTimezone, nextMonday, weekdayOf } from "../util/dates";
+import { staffingOn, weekView } from "./reads";
+import { taskSaved } from "./voice";
 import type { Proposal } from "./store";
 
 const REQUEST_START = String.raw`(?:^|[.!?]\s*)(?:(?:please|actually|also|hey)[,\s]+)*(?:(?:(?:can|could|would|will) you|(?:i|we) (?:want|need) you to|let['’]s)\s+(?:please\s+)?)?`;
@@ -33,6 +34,29 @@ const SELF = /^(?:me|myself|i|manager|the manager)$/i;
 const TASK_VERB = /\b(?:add|assign|build|change|close|complete|create|delete|do|draft|file|finish|generate|log|make|mark|move|plan|push|put|redo|remind|remove|rename|reopen|schedule|set|update|proceed|go ahead|need|want)\b/i;
 const HYPOTHETICAL = /^(?:what (?:happens|if|would)|should (?:i|we)|would (?:it|that)|is it (?:possible|ok))\b/i;
 const TASK_FOLLOW_UP_TURNS = 3;
+// A plain statement to your assistant ("call parents tomorrow") is a request; a question isn't.
+const QUESTION = /\?\s*$|^(?:what|what['’]?s|who|who['’]?s|when|where|why|how|which|is|are|was|were|does|did|do (?:i|we|you)|have (?:i|we|you)|has|should|could (?:i|we)|can (?:i|we)|any)\b/i;
+const YES = /^(?:y|ya|yes|yeah|yea|yep|yup|sure|ok(?:ay)?|k|please|pls|do it|go for it|sounds good|perfect|great|correct|right|that works|👍)\b[\s\S]{0,40}$/i;
+const ACK = /^(?:thanks?(?: you)?|thx|ty|tysm|thank u|appreciate it|cool|nice|awesome|got it|lol|haha|hey|hi|hello)\b[\s\S]{0,20}$/i;
+export const NOT_REQUESTED = "The manager hasn’t asked for this change.";
+
+const WEEKDAY_WORD = /\b(mon|tue|wed|thu|fri|sat|sun)[a-z]*\b/gi;
+const WEEKDAY_BY_PREFIX: Record<string, Weekday> = {
+  mon: "monday", tue: "tuesday", wed: "wednesday", thu: "thursday", fri: "friday", sat: "saturday", sun: "sunday",
+};
+
+/** The weekday named in the manager's most recent message that names one, if it names exactly one. */
+function namedWeekday(messages: string[]): Weekday | undefined {
+  for (const message of [...messages].reverse()) {
+    if (/\b(?:today|tomorrow|tonight)\b|\d{1,2}[/-]\d{1,2}|\b\d{4}-\d{2}-\d{2}\b/i.test(message)) return undefined;
+    const days = new Set([...message.matchAll(WEEKDAY_WORD)]
+      .filter((match) => /^(?:mon|tues?|wed|thu|thur|thurs|fri|sat|sun)(?:day|nesday|rsday|urday)?s?$/i.test(match[0]))
+      .map((match) => WEEKDAY_BY_PREFIX[match[1].toLowerCase()]));
+    if (days.size === 1) return [...days][0];
+    if (days.size > 1) return undefined;
+  }
+  return undefined;
+}
 
 function requestsChange(text: string): boolean {
   return DIRECT_CHANGE.test(text) || READ_THEN_CHANGE.test(text);
@@ -63,24 +87,41 @@ export function managerActions(rt: Runtime, profile: CompanyProfile, text: strin
     if (ticket.title) assertTitleGrounded(ticket.title, grounded);
     const current = ticket.ticketId === undefined ? null : await rt.services.tickets.getTicket(serviceCtx(ctx), ticket.ticketId);
     if (ticket.ticketId !== undefined && !current) throw new ToolInputError(`Ticket #${ticket.ticketId} does not exist for this company.`);
-    if (ticket.dueDate !== current?.dueDate) assertDueDateGrounded(ticket.dueDate, grounded);
-    if (ticket.assignee && SELF.test(ticket.assignee)) {
+    if (ticket.dueDate !== current?.dueDate) {
+      assertDueDateGrounded(ticket.dueDate, grounded);
+      // “move it to wednesday”: a small model often picks the wrong date for a named weekday. Use the named one.
+      const named = namedWeekday([...recent, text]);
+      if (ticket.dueDate && named && weekdayOf(ticket.dueDate) !== named) {
+        const today = dateInTimezone(ctx.now, profile.timezone);
+        let date = addDays(today, 1);
+        while (weekdayOf(date) !== named) date = addDays(date, 1);
+        args = { ...(args as object), dueDate: date };
+      }
+    }
+    const assignee = (args as { assignee?: string }).assignee;
+    if (assignee && SELF.test(assignee)) {
       // The manager's own conversation: "me", or no named person, is the manager's task list.
       const roster = await rt.services.employees.listEmployees(serviceCtx(ctx));
       const manager = roster.find((employee) => employee.id === ctx.actor.employeeId);
       if (!manager) throw new ToolInputError("Who should this task be assigned to?");
-      args = { ...ticket, assignee: manager.name };
+      args = { ...(args as object), assignee: manager.name };
     }
     // Applied now. The tool itself re-checks grounding, the due date and the assignee.
     return { input: args, conversation: grounded.conversation };
   };
 
-  const asks = (message: string) => TASK_VERB.test(message) && !HYPOTHETICAL.test(message.trim()) && !DECLINED.test(message.trim());
+  // A yes only answers the assistant's latest question, so it counts in the current text, never from history.
+  const asks = (message: string, current: boolean) => {
+    const m = message.trim();
+    if (!m || HYPOTHETICAL.test(m) || DECLINED.test(m)) return false;
+    if (YES.test(m) || ACK.test(m)) return current && YES.test(m);
+    return TASK_VERB.test(m) || !QUESTION.test(m);
+  };
   const assertRequested = (conversation: { priorUserMessages: string[] }) => {
     const recent = conversation.priorUserMessages.slice(-TASK_FOLLOW_UP_TURNS);
     const declined = DECLINED.test(text.trim()) || HYPOTHETICAL.test(text.trim());
-    if (declined || (!asks(text) && !recent.some(asks))) {
-      throw new ToolInputError("The manager hasn’t asked for this change. Ask whether they want it before calling the tool.");
+    if (declined || (!asks(text, true) && !recent.some((message) => asks(message, false)))) {
+      throw new ToolInputError(`${NOT_REQUESTED} Ask whether they want it before calling the tool.`);
     }
   };
 
@@ -148,25 +189,51 @@ export function managerActions(rt: Runtime, profile: CompanyProfile, text: strin
     return typeof assignee === "string" && assignee.trim() ? args : { ...args, assignee: "me" };
   };
 
-  const selectReply = (reply: string, results: ToolResultSummary[]): ReplyGuardResult => {
+  const today = () => dateInTimezone(rt.clock(), profile.timezone);
+  const choose = (reply: string, results: ToolResultSummary[]): ReplyGuardResult => {
     const tasks = results.filter((result) => result.ok && TASK_TOOLS.has(result.tool))
-      .map((result) => taskReply(result.tool, result.output, selfId));
+      .map((result) => taskSaved(result.tool, result.output as Parameters<typeof taskSaved>[1], { today: today(), selfId }));
     const saved = [...new Set(tasks)];
     if (multiple) {
-      return { reply: [...saved, "Please ask for one other change at a time so I can show you exactly what to confirm."].join("\n"), reason: "multiple proposed changes" };
+      return { reply: [...saved, "Let’s do the profile changes one at a time. Which one first?"].join("\n"), reason: "multiple proposed changes" };
     }
     if (proposal) return { reply: [...saved, proposalText(proposal)].join("\n"), reason: "rendered the exact pending change" };
     if (saved.length) {
       const failed = results.filter((result) => !result.ok && TASK_TOOLS.has(result.tool)).map((result) => cleanToolError(result.error ?? ""));
       return { reply: [...saved, ...failed.filter(Boolean)].join("\n"), reason: "rendered the saved task changes" };
     }
+    // The guard stopped a task the manager may not have meant: ask in plain words (never the guard's wording).
+    const unasked = results.find((result) => !result.ok && TASK_TOOLS.has(result.tool) && result.error?.includes(NOT_REQUESTED));
+    if (unasked) {
+      const title = (unasked.input as { title?: string } | undefined)?.title;
+      return {
+        reply: unasked.tool === "create_ticket" && title ? `Want me to add “${title}” to your list?` : "Want me to make that change?",
+        reason: "asked before an unrequested task change",
+      };
+    }
     const date = /\b(tomorrow|today)\b/i.exec(text)?.[1]?.toLowerCase();
     const draft = results.filter((result) => result.ok && result.tool === "get_schedule").at(-1)?.output as ScheduleDraft | undefined;
     if (date && draft) {
-      const day = addDays(dateInTimezone(rt.clock(), profile.timezone), date === "tomorrow" ? 1 : 0);
+      const day = addDays(today(), date === "tomorrow" ? 1 : 0);
       return { reply: staffingOn(draft, day), reason: "rendered the requested day from the stored staffing draft" };
     }
     const schedule = checkSchedulingReply(reply, results, text);
+    const made = results.filter((result) => SCHEDULE_TOOLS.has(result.tool) || result.tool === "get_schedule").at(-1);
+    if (schedule.reason && made?.ok && made.tool === "generate_schedule") {
+      // Show the saved week itself, the way “what’s the schedule?” does, instead of a solver report.
+      const saved = made.output as ScheduleResult;
+      if (saved.draftId != null && saved.weekStart) {
+        const gaps = saved.unfilledShifts.length;
+        return {
+          reply: [
+            weekView({ id: saved.draftId, weekStart: saved.weekStart, result: saved }),
+            ...(saved.notes ?? []).map((note) => `Noted: ${note}`),
+            gaps ? "Saved ✅ Want to cover the open spots yourself, or should I try again with changes?" : "Saved ✅ Tell me if anyone’s off and I’ll redo it.",
+          ].join("\n"),
+          reason: "rendered the saved staffing draft",
+        };
+      }
+    }
     if (schedule.reason) return schedule;
     const profileResult = results.filter((r) => r.ok && r.tool === "get_company_profile").at(-1);
     const lookup = profileResult?.output as ProfileLookupResult | undefined;
@@ -175,25 +242,27 @@ export function managerActions(rt: Runtime, profile: CompanyProfile, text: strin
       return {
         reply: topic.status === "found"
           ? topic.matches.map((m) => `${m.title}: ${m.details}`).join("\n")
-          : `I don’t have information about ${topic.topic} on file.`,
+          : `I don’t have anything on file about ${topic.topic} yet. If you tell me, I can add it to the company profile.`,
         reason: "rendered a verified company lookup",
       };
     }
     if (MEMORY_ACKNOWLEDGEMENT.test(reply)) {
       return {
-        reply: "I haven’t saved a preference from this message. Tell me what you’d like me to remember.",
+        reply: "I didn’t save that one. Text “remember that …” and I’ll keep it.",
         reason: "discarded an unverified memory acknowledgement",
       };
     }
     if (COMPLETION.test(reply)) {
       const failed = results.filter((result) => !result.ok).at(-1);
       return {
-        reply: failed?.error ? cleanToolError(failed.error) : "I haven’t verified any completed change. What would you like me to check?",
+        reply: failed?.error ? cleanToolError(failed.error) : "Hmm, I didn’t actually save anything there. What should I change?",
         reason: "discarded an unsupported completion claim",
       };
     }
     return { reply };
   };
+  // The voice pass (voice.ts) runs on the final reply in app.ts, after every guard.
+  const selectReply = choose;
 
   return { authorize, selectReply, proposal: () => multiple ? undefined : proposal };
 }
@@ -215,7 +284,7 @@ function proposalText(proposal: Proposal): string {
       ].join("\n")
     : `Update the company profile with these values:\n${Object.entries(args)
         .map(([key, value]) => `${labels[key] ?? key}: ${typeof value === "string" ? value : JSON.stringify(value)}`).join("\n")}`;
-  return `${preview}\nReply CONFIRM ${proposal.token} within 15 minutes to apply this change.`;
+  return `${preview}\nThis changes what I tell everyone, so reply CONFIRM ${proposal.token} to save it (good for 15 minutes).`;
 }
 
 const labels: Record<string, string> = {
@@ -233,7 +302,7 @@ const labels: Record<string, string> = {
   relevantBusinessInformation: "Business details",
 };
 
-export function confirmedReply(result: ToolExecutionResult, originalText: string): string {
+export function confirmedReply(result: ToolExecutionResult, originalText: string, today: string): string {
   if (!result.ok) {
     return result.errorType === "execution_error"
       ? "I couldn’t verify the outcome of that change. Check the current records before requesting it again."
@@ -241,21 +310,14 @@ export function confirmedReply(result: ToolExecutionResult, originalText: string
   }
   const schedule = checkSchedulingReply("", [{ ...result, callId: "confirmed" }], originalText);
   if (schedule.reason) return schedule.reply;
-  if (result.tool === "create_ticket" || result.tool === "update_ticket") return taskReply(result.tool, result.output);
+  if (result.tool === "create_ticket" || result.tool === "update_ticket") {
+    return taskSaved(result.tool, result.output as Parameters<typeof taskSaved>[1], { today });
+  }
   if (result.tool === "update_company_profile") {
     const { updatedFields } = result.output as { updatedFields: string[] };
-    return `Updated the company profile. Saved ${updatedFields.map((key) => (labels[key] ?? key).toLowerCase()).join(", ")}.`;
+    return `Done, the company profile is updated (${updatedFields.map((key) => (labels[key] ?? key).toLowerCase()).join(", ")}).`;
   }
   return "I couldn’t verify an outcome for that request.";
-}
-
-function taskReply(tool: string, output: unknown, selfId?: string): string {
-  const { ticket, deduplicated } = output as { ticket: Ticket; deduplicated?: boolean };
-  if (deduplicated) return `Task #${ticket.id} “${ticket.title}” already exists.`;
-  const action = tool === "create_ticket" ? "Added" : "Updated";
-  const deadline = ticket.dueDate ? `, due ${ticket.dueDate}${ticket.dueTime ? ` at ${ticket.dueTime}` : ""}` : "";
-  const who = selfId && ticket.assigneeEmployeeId === selfId ? "you" : ticket.assignee;
-  return `${action} task #${ticket.id} “${ticket.title}” for ${who}${deadline}. Status: ${ticket.status.replace("_", " ")}.`;
 }
 
 function cleanToolError(error: string): string {

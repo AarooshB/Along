@@ -162,6 +162,9 @@ export function createContextBuilder(opts: ContextBuilderOptions): ContextBuilde
           "When they name a staff member, use that name. Tasks are saved immediately, so call create_ticket instead of asking for confirmation. " +
           "A requested day is enough for a deadline. Leave dueTime unset when they give no clock time.",
         "Reply in a few short sentences for a direct text conversation. Never say an action was performed unless its execution succeeded.",
+        "Sound like a helpful coworker texting: warm, plain words, no “Certainly” or “Is there anything else I can help with”. " +
+          "If they say something that sounds like a to-do, just add it. Never ask who should do a task: it is the manager’s unless they name someone. " +
+          "Never say you need an explicit request; if unsure, ask “Want me to add …?”",
       );
     if (chatType === "group")
       rules.push(

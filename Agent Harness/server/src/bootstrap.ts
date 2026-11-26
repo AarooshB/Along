@@ -29,6 +29,8 @@ import { focusTicketTools } from "./tools/ticketTools";
 import { ImessageGateway } from "./channels/imessageGateway";
 import { SqliteStaffTextStore, type StaffTextStore } from "./channels/staffTexts";
 import { LongTermMemory } from "./memory";
+import { registerExternalTools, type ExternalOverrides } from "./tools/externalTools";
+import { routeExternal } from "./tools/externalRouting";
 
 export interface ChatRequest {
   /** Authenticated user id (Photon: resolved from the sender's phone number; playground: a testing identity). */
@@ -83,6 +85,8 @@ export interface RuntimeOverrides {
   /** A dedicated manager process provisions a single explicit seed, or opens an existing DB. */
   companySeeds?: CompanySeed[];
   managerOnly?: boolean;
+  /** Web provider / network fakes for tests and the offline evaluation. */
+  external?: ExternalOverrides;
 }
 
 export function createLocalServices(
@@ -167,6 +171,9 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     staffTexts: overrides.managerOnly ? undefined : staffTexts,
     memory: memory?.recall,
   });
+  // Optional tools: calculator, dates, and (when configured) web search / fetch / research.
+  registerExternalTools(registry, services, config, overrides.external);
+  for (const name of config.external.disabledTools) registry.unregister(name);
 
   const harness = new AgentHarness({
     llm,
@@ -178,6 +185,8 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     checkToolReply: checkSchedulingReply,
     // Scheduling routing first (pasted threads, staff texts), then task texts (report / resolve).
     focusTools: (input) => focusScheduleTools(input) ?? focusTicketTools(input),
+    // Unambiguous outside lookups (a URL, explicit research, pure arithmetic) run before the model.
+    preRoute: config.external.routing ? routeExternal : undefined,
     projectUserMessage: projectScheduleThread,
     // Budget serialized bytes conservatively and leave room for completion tokens.
     promptBudgetBytes: config.ollama.numCtx * 1.5,
@@ -367,6 +376,12 @@ export function logTrace(sessionId: string, e: TraceEvent): void {
       return console.log(`${tag} max iterations (${e.iterations}) reached; forcing final answer`);
     case "reply_guard":
       return console.log(`${tag} reply guard: ${e.reason}`);
+    case "pre_route":
+      return console.log(`${tag} routed in code: ${e.tools.join(", ")}`);
+    case "loop_guard":
+      return console.log(`${tag} loop guard: ${e.reason}${e.tool ? ` (${e.tool})` : ""}`);
+    case "citation_guard":
+      return console.log(`${tag} citation guard: ${e.reason}`);
     case "turn_replayed":
       return console.log(`${tag} replayed cached result for message ${e.messageId}`);
     case "final_response":

@@ -13,6 +13,11 @@ The registry checks role and validates inputs with Zod before calling the servic
 | `schedule_from_staff_texts` | Manager | Optional period. Builds the draft from the staff texts collected by iMessage, using the same intake and solver path as `schedule_from_messages`. |
 | `search_memory` | Manager, employee | `{query}` keywords. Returns the remembered facts (dated, with status) and past messages the actor may see. It is read-only; see [long-term memory](memory.md). |
 | `get_company_profile` | Manager, employee | Returns stored profile or selected topics. |
+| `calculate` | Manager, employee | `{expression}` numbers only (arithmetic, `%`, `pmt/fv/pv/compound/margin/markup`, `5 mi to km`). Returns `{expression, result}`; an unknown word is a validation error telling the model to ask for the number. Optional tool, see [external tools](external-tools.md). |
+| `date_time` | Manager, employee | `{op: now\|resolve\|add\|between\|until\|hours, ...}` in the company timezone. `until` reads the next saved shift or task due date (read-only). |
+| `research` | Manager, employee | `{question}`. Bounded, deterministic search → rank → read → extract; returns sources with ids and verbatim findings. No model calls inside. Registered only with a search provider. |
+| `web_search` | Manager, employee | `{query}` (privacy-filtered). Offered for follow-ups after `research`. |
+| `web_fetch` | Manager, employee | `{url}` the user sent or a search returned. Returns capped readable text marked untrusted. |
 | `update_company_profile` | Manager | Updates stated business facts in the current company profile. |
 
 ## Scheduling intent

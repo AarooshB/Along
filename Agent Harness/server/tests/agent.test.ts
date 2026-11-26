@@ -165,7 +165,7 @@ describe("AgentHarness loop", () => {
   });
 
   it("stops after maxIterations rounds and forces a final answer without tools", async () => {
-    const loop = Array.from({ length: 5 }, () => callTools(["get_weather", { city: "Loop" }]));
+    const loop = Array.from({ length: 5 }, (_, i) => callTools(["get_weather", { city: `Loop ${i}` }]));
     const { harness, llm, executed } = setup([...loop, say("Giving up: partial answer.")]);
     const r = await harness.handleMessage(turn("s1", "loop forever"));
     expect(executed).toHaveLength(5);
@@ -173,6 +173,19 @@ describe("AgentHarness loop", () => {
     expect(llm.requests[5].tools).toEqual([]);
     expect(r.trace.some((e) => e.type === "max_iterations_reached")).toBe(true);
     expect(r.reply).toBe("Giving up: partial answer.");
+  });
+
+  it("does not re-run an identical read call and stops after repeated failed rounds", async () => {
+    const loop = Array.from({ length: 5 }, () => callTools(["get_weather", { city: "Loop" }]));
+    const { harness, llm, executed } = setup([...loop.slice(0, 3), say("Partial answer.")]);
+    const r = await harness.handleMessage(turn("s1", "loop forever"));
+    expect(executed).toEqual(["get_weather:Loop"]);
+    // Round 1 runs, rounds 2-3 are duplicates (failed rounds) -> loop guard -> forced final answer.
+    expect(llm.callCount).toBe(4);
+    expect(llm.requests[3].tools).toEqual([]);
+    expect(r.trace.filter((e) => e.type === "loop_guard").map((e) => (e as { reason: string }).reason))
+      .toEqual(["duplicate call", "duplicate call", expect.stringMatching(/2 rounds in a row/)]);
+    expect(r.reply).toBe("Partial answer.");
   });
 
   it("respects a custom iteration limit", async () => {

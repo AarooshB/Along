@@ -197,6 +197,25 @@ function TraceRow({ e }: { e: TraceEvent }) {
           <div className="small muted">original: “{e.originalReply}”</div>
         </li>
       );
+    case "pre_route":
+      return (
+        <li className="ev muted">
+          <Tag kind="ok">route</Tag> ran in code before the model: {e.tools.join(", ")}
+        </li>
+      );
+    case "loop_guard":
+      return (
+        <li className="ev warn">
+          <Tag kind="warn">loop guard</Tag> {e.reason}{e.tool ? ` (${e.tool})` : ""}
+        </li>
+      );
+    case "citation_guard":
+      return (
+        <li className="ev warn">
+          <Tag kind="warn">citations</Tag> {e.reason}
+          {e.removedUrls.length > 0 && <div className="small muted">removed: {e.removedUrls.join(", ")}</div>}
+        </li>
+      );
     case "turn_replayed":
       return (
         <li className="ev muted">

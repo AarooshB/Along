@@ -81,7 +81,9 @@ describe("F model failures", () => {
   });
 
   it("stops at the tool iteration limit and forces a final answer", async () => {
-    const loop = Array.from({ length: 5 }, () => callTools(["list_tickets", {}]));
+    // Distinct arguments each round (identical read calls are stopped earlier by the loop guard).
+    const statuses = ["open", "in_progress", "done", "open", "done"];
+    const loop = statuses.map((status, i) => callTools(["list_tickets", i === 3 ? {} : { status }]));
     const llm = new MockLLMClient([...loop, say("Here is what I found.")]);
     const rt = testRuntime(llm);
     const r = await rt.chat({ userId: USERS.cafeManager, sessionId: "s", message: "loop" });

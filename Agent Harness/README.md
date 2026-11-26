@@ -102,6 +102,10 @@ npm run build:web
 
 The Python tests cover the solver and FastAPI. Vitest starts a temporary solver, uses SQLite test databases, and scripts the LLM. With the standalone solver and Ollama running, use `npm run benchmark:scheduling -- local` for the live scheduling evaluation. The broader live harness benchmarks remain available through `npm run smoke` and `npm run benchmark`.
 
+## Optional web search and utilities
+
+`calculate` and `date_time` work offline. For web research set one provider in `.env`: `TAVILY_API_KEY`, `BRAVE_API_KEY`, or `SEARXNG_URL` (self-hosted). `web_fetch` needs no key; `WEB=off` disables all web tools and `TOOLS_DISABLED=name,...` removes individual tools. Limits and the security model are in [external tools](docs/external-tools.md). Evaluate with `npx tsx scripts/benchmark-external.ts --variant after` (Ollama, fixture web).
+
 ## Documentation
 
 - [Architecture and adapters](docs/architecture.md)

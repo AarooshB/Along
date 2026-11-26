@@ -39,6 +39,39 @@ export interface ToolDefinition<TInput = any, TOutput = any> {
   resultKind?: string;
   /** Optional example inputs, offered as presets in the playground's direct tool runner. */
   examples?: { label: string; input: unknown }[];
+  /**
+   * Dynamic tool selection: return false to leave this tool out of the model's tool list for
+   * this turn (keeps small-model prompts short). Omit = always offered. Never widens permissions.
+   * `recentTools` are the tools called in the previous turn, so follow-ups keep their tools.
+   */
+  offer?: (turn: { text: string; recentTools: string[] }) => boolean;
+  /** Loop guard: executions allowed per agent turn (duplicates of an identical call never re-run). */
+  maxCallsPerTurn?: number;
+  /**
+   * The output contains third-party content (web pages, search snippets). After such a result,
+   * mutating tools are refused for the rest of the turn and replies are citation-checked.
+   */
+  untrustedOutput?: boolean;
+  /** Other names a small model tends to use for this tool ("calculator", "websearch"). */
+  aliases?: string[];
+  /**
+   * Optional repair of model-shaped arguments before validation (e.g. "3" -> 3, null -> omitted).
+   * Applied to agent calls only; direct calls must already match the schema.
+   */
+  repairArgs?: (args: unknown) => unknown;
+}
+
+/** Common small-model argument slips: null for "not given", numbers sent as strings. */
+export function repairLooseArgs(numberFields: string[] = []) {
+  return (args: unknown): unknown => {
+    if (!args || typeof args !== "object" || Array.isArray(args)) return args;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(args as Record<string, unknown>)) {
+      if (v === null || v === "") continue;
+      out[k] = numberFields.includes(k) && typeof v === "string" && /^\s*-?\d+(\.\d+)?\s*$/.test(v) ? Number(v) : v;
+    }
+    return out;
+  };
 }
 
 /**
@@ -137,6 +170,27 @@ export class ToolRegistry {
     return this.tools.get(name);
   }
 
+  /**
+   * Repair a tool name a small model got slightly wrong ("WebSearch", "web-search", "calculator").
+   * Exact name first, then a case/punctuation-insensitive match, then declared aliases.
+   * Returns undefined when nothing matches unambiguously.
+   */
+  resolveName(name: string): string | undefined {
+    if (typeof name !== "string") return undefined;
+    if (this.tools.has(name)) return name;
+    const key = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const wanted = key(name.replace(/^functions?[.:]/i, ""));
+    if (!wanted) return undefined;
+    const matches = [...this.tools.values()].filter((t) =>
+      key(t.name) === wanted || (t.aliases ?? []).some((a) => key(a) === wanted));
+    return matches.length === 1 ? matches[0].name : undefined;
+  }
+
+  /** Remove a tool (TOOLS_DISABLED). Returns true if it was registered. */
+  unregister(name: string): boolean {
+    return this.tools.delete(name);
+  }
+
   names(): string[] {
     return [...this.tools.keys()];
   }
@@ -175,6 +229,8 @@ export class ToolRegistry {
       allowedRoles: t.allowedRoles ?? null,
       mutating: !!t.mutating,
       resultKind: t.resultKind,
+      dynamic: !!t.offer,
+      untrustedOutput: !!t.untrustedOutput,
       examples: t.examples ?? [{ label: "Empty", input: {} }],
     }));
   }
@@ -186,6 +242,7 @@ export class ToolRegistry {
   async execute(name: string, rawArgs: unknown, ctx: ToolContext, authorize?: ToolAuthorization): Promise<ToolExecutionResult> {
     const started = performance.now();
     const elapsed = () => Math.round(performance.now() - started);
+    name = this.resolveName(name) ?? name;
     const tool = this.tools.get(name);
     const httpTrace: ServiceHttpExchange[] = [];
     const fail = (
@@ -218,7 +275,8 @@ export class ToolRegistry {
       );
     }
 
-    const normalized = normalizeArgs(rawArgs);
+    const loose = normalizeArgs(rawArgs);
+    const normalized = ctx.source === "agent" && tool.repairArgs ? tool.repairArgs(loose) : loose;
     const { args, ignored } = stripTrustedArgs(authorize?.prepareArgs ? authorize.prepareArgs(name, normalized, ctx) : normalized);
     const schema = ctx.source === "agent" && tool.agentInputSchema ? tool.agentInputSchema : tool.inputSchema;
     const parsed = schema.safeParse(args);

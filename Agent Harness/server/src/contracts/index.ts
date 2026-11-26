@@ -46,7 +46,7 @@ export interface ServiceContext {
 }
 
 export interface ServiceHttpExchange {
-  method: "POST";
+  method: "GET" | "POST";
   path: string;
   request: unknown;
   response?: unknown;

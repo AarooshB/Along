@@ -87,6 +87,12 @@ describe("ToolRegistry: registration", () => {
     const rt = testRuntime(new MockLLMClient([]));
     expect(rt.registry.names().sort()).toEqual(
       [
+        // Optional tools: utilities, and web tools over the offline fixture web (helpers.testRuntime).
+        "calculate",
+        "date_time",
+        "research",
+        "web_fetch",
+        "web_search",
         "create_ticket",
         "generate_schedule",
         "get_company_profile",

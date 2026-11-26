@@ -58,6 +58,8 @@ Texts sent by iMessage reach `ImessageGateway` through `POST /api/channels/imess
 
 Every text and reply, from iMessage and from the playground chat, is saved to a per-company transcript. A background consolidation job turns it into dated facts and daily digests. The context builder puts the facts the actor may see into each prompt, along with the conversation's recent messages. The agent reads memory but never writes it, and can search it with `search_memory`. See [long-term memory](memory.md).
 
+Optional outside knowledge and utilities (`research`, `web_search`, `web_fetch`, `calculate`, `date_time`) are registered by `tools/externalTools.ts` and offered per turn only when the message needs them (`tools/externalRouting.ts`). Unambiguous requests are pre-routed in code before the first model call. Web results are untrusted: after one, the turn cannot change state, fetches are limited to URLs the user sent or a search returned, and the citation guard removes links no tool returned. See [external tools](external-tools.md).
+
 Text input (a manager message or a multi-person staff thread) goes through the [schedule intake pipeline](schedule-intake.md) first. Parsing, rules, an optional temperature-0 model step and validation produce checked constraints, and only those reach `LocalSchedulingService`.
 
 ## Files
@@ -71,5 +73,6 @@ Text input (a manager message or a multi-person staff thread) goes through the [
 | Solver, data prep, validator and HTTP API | `scheduling/scheduler` |
 | iMessage channel (phone identity, staff texts, routing) | `server/src/channels`, `server/src/tools/scheduleFromStaffTextsTool.ts` |
 | Long-term memory (transcript, consolidation, recall, privacy) | `server/src/memory`, `server/src/tools/searchMemoryTool.ts` |
+| Outside knowledge and utilities (web, calculator, dates) | `server/src/external`, `server/src/utility`, `server/src/tools/externalTools.ts`, `externalRouting.ts`, `server/src/harness/citationGuard.ts` |
 | Text → constraints (intake) | `server/src/scheduling/intake`, `server/src/tools/scheduleFromMessagesTool.ts` |
 | Calendar and planner controls | `web/src/components/SchedulePlanner.tsx`, `TextScheduleIntake.tsx`, `ScheduleOutput.tsx` |

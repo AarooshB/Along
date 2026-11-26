@@ -4,6 +4,8 @@ import { config, type AppConfig } from "../src/config";
 import type { Actor, Employee, ScheduleResult, ServiceContext, Shift } from "../src/contracts";
 import type { ChatMessage, LLMClient, LLMRequest, ToolContext } from "../src/harness/types";
 import { loadCompanySeeds } from "../src/local/seeds";
+import { FixtureSearchProvider } from "../src/external/providers";
+import { CRUNCH_WEB_CORPUS, CRUNCH_WEB_PAGES, fixtureFetch, fixtureLookup } from "../src/external/fixtures/crunchTutorWeb";
 import { toMinutes, weekdayOf } from "../src/util/dates";
 
 /**
@@ -45,6 +47,13 @@ export function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     profileContextMode: "full",
     companiesDir: resolve("server/data/companies"),
     adapters: { ...config.adapters, action: "mock", memory: "mock" },
+    // Tests never touch the real web: web tools register only with a fixture provider (RuntimeOverrides.external).
+    external: {
+      ...config.external,
+      disabledTools: [],
+      search: { ...config.external.search, enabled: false, provider: "none" },
+      fetch: { ...config.external.fetch, enabled: false },
+    },
     ...overrides,
   };
 }
@@ -54,7 +63,15 @@ export function testRuntime(
   overrides: Omit<RuntimeOverrides, "llm"> & { config?: Partial<AppConfig> } = {},
 ) {
   const { config: cfg, ...rest } = overrides;
-  return createRuntime(testConfig(cfg), { llm, clock: () => FIXED_NOW, ...rest });
+  // Every suite runs with the optional web tools registered over the offline fixture web,
+  // so existing flows are tested with them present (no network is ever used).
+  const external = rest.external ?? {
+    searchProvider: new FixtureSearchProvider(CRUNCH_WEB_CORPUS),
+    fetchImpl: fixtureFetch(CRUNCH_WEB_PAGES),
+    lookup: fixtureLookup,
+    forceWeb: true,
+  };
+  return createRuntime(testConfig(cfg), { llm, clock: () => FIXED_NOW, ...rest, external });
 }
 
 export type TestRuntime = ReturnType<typeof testRuntime>;

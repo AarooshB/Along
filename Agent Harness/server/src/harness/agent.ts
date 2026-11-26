@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { ToolRegistry, type ToolAuthorization } from "./toolRegistry";
 import { guardReply, type ReplyGuardResult } from "./replyGuard";
+import { checkCitations, sameUrl, sourcesFromOutput, urlsIn } from "./citationGuard";
 import { InMemorySessionStore, type ProcessedMessageStore, type SessionStore } from "./sessionStore";
 import type {
   AgentTurnResult,
@@ -12,6 +13,7 @@ import type {
   SessionKey,
   ToolResultSummary,
   TraceEvent,
+  ToolCall,
   TraceEventData,
 } from "./types";
 
@@ -28,7 +30,15 @@ export type ContextBuilder = (input: {
   now: Date;
   allowedTools: string[];
   deniedTools: string[];
+  /** The tools actually offered to the model this turn (after focus and dynamic selection). */
+  offeredTools?: string[];
 }) => Promise<TurnContext> | TurnContext;
+
+/** A tool call the harness runs in code before the first model call. */
+export interface RoutedCall {
+  name: string;
+  arguments: unknown;
+}
 
 export interface AgentHarnessOptions {
   llm: LLMClient;
@@ -50,6 +60,17 @@ export interface AgentHarnessOptions {
    * undefined to offer every allowed tool. Never widens permissions.
    */
   focusTools?: (input: { actor: HarnessActor; text: string; allowedTools: string[] }) => string[] | undefined;
+  /**
+   * Deterministic routing: tool calls to run BEFORE the first model call when the request
+   * unambiguously needs them (a pasted URL to read, a fully numeric calculation, an explicit
+   * web research request). Saves one model round; the model only synthesizes the answer.
+   * Only offered tools run, through the same registry checks as model calls.
+   */
+  preRoute?: (input: { actor: HarnessActor; text: string; offeredTools: string[] }) => RoutedCall[] | undefined;
+  /** Stop calling tools after this many consecutive rounds in which every call failed. Default 2. */
+  maxFailedRounds?: number;
+  /** Check URLs and [n] citations in replies that used web content. Default true. */
+  citationGuard?: boolean;
   /** Project bulky user input for chat only. Tools and stored history retain the original. */
   projectUserMessage?: (text: string) => string;
   /** Approximate serialized prompt budget. The system prompt and current turn are always kept. */
@@ -97,6 +118,9 @@ export class AgentHarness {
   private readonly replyGuard: boolean;
   private readonly checkToolReply: AgentHarnessOptions["checkToolReply"];
   private readonly focusTools: AgentHarnessOptions["focusTools"];
+  private readonly preRoute: AgentHarnessOptions["preRoute"];
+  private readonly maxFailedRounds: number;
+  private readonly citationGuard: boolean;
   private readonly projectUserMessage: AgentHarnessOptions["projectUserMessage"];
   private readonly promptBudgetBytes: number;
   private readonly buildContext: AgentHarnessOptions["buildContext"];
@@ -113,6 +137,9 @@ export class AgentHarness {
     this.replyGuard = opts.replyGuard ?? true;
     this.checkToolReply = opts.checkToolReply;
     this.focusTools = opts.focusTools;
+    this.preRoute = opts.preRoute;
+    this.maxFailedRounds = opts.maxFailedRounds ?? 2;
+    this.citationGuard = opts.citationGuard ?? true;
     this.projectUserMessage = opts.projectUserMessage;
     this.promptBudgetBytes = opts.promptBudgetBytes ?? Infinity;
     this.buildContext = opts.buildContext;
@@ -173,10 +200,19 @@ export class AgentHarness {
       const { allowed, denied } = this.registry.partition(actor);
       const focus = this.focusTools?.({ actor, text: userText, allowedTools: allowed })?.filter((t) => allowed.includes(t));
       const history = this.sessions.get(key);
+      // Dynamic tool selection: optional tools (web, calculator, dates) are offered only when the
+      // message calls for them, or when the previous turn used them (follow-up questions).
+      const recentTools = lastTurnTools(history);
+      // When app routing has focused the turn (a pasted staff thread, a task text), optional tools stay out.
+      const offered = allowed.filter((t) => {
+        const offer = this.registry.get(t)?.offer;
+        if (focus && (!focus.includes(t) || offer)) return false;
+        return offer ? offer({ text: userText, recentTools }) : true;
+      });
       const ctx =
         typeof this.buildContext === "string"
           ? { systemPrompt: this.buildContext }
-          : await this.buildContext({ actor, sessionId, now, allowedTools: allowed, deniedTools: denied });
+          : await this.buildContext({ actor, sessionId, now, allowedTools: allowed, deniedTools: denied, offeredTools: offered });
       record({
         type: "context",
         actor,
@@ -185,7 +221,11 @@ export class AgentHarness {
         deniedTools: denied,
         historyMessages: history.length,
         systemPromptChars: ctx.systemPrompt.length,
-        info: { ...(ctx.info ?? {}), ...(focus ? { focusedTools: focus } : {}) },
+        info: {
+          ...(ctx.info ?? {}),
+          ...(focus ? { focusedTools: focus } : {}),
+          ...(offered.length !== allowed.length ? { offeredTools: offered } : {}),
+        },
       });
 
       const lastAssistant = [...history].reverse().find((m) => m.role === "assistant" && !m.toolCalls?.length);
@@ -194,7 +234,7 @@ export class AgentHarness {
         lastAssistantMessage: lastAssistant?.content,
         priorUserMessages: history.filter((m) => m.role === "user").map((m) => m.content),
       };
-      const tools = this.registry.toLLMTools(actor).filter((t) => !focus || focus.includes(t.name));
+      const tools = this.registry.toLLMTools(actor).filter((t) => offered.includes(t.name));
       const project = (message: ChatMessage): ChatMessage =>
         message.role === "user" && this.projectUserMessage
           ? { ...message, content: this.projectUserMessage(message.content) }
@@ -210,6 +250,145 @@ export class AgentHarness {
         return [system, ...recentTurns(modelHistory, historyBudget), ...current];
       };
 
+      // ── Tool execution with loop guards ──
+      const seenCalls = new Map<string, string>(); // signature -> model content
+      const callCounts = new Map<string, number>();
+      let tainted = false; // third-party (web) content entered this turn
+      let failedRounds = 0;
+      const refuse = (call: ToolCall, iteration: number, tool: string, reason: string, message: string) => {
+        record({ type: "loop_guard", reason, tool });
+        record({ type: "tool_error", iteration, callId: call.id, tool, errorType: "call_limit", message, input: call.arguments, durationMs: 0 });
+        toolResults.push({ callId: call.id, tool, ok: false, input: call.arguments, errorType: "call_limit", error: message });
+        turnMessages.push({ role: "tool", content: JSON.stringify({ error: "call_limit", message }), toolName: call.name, toolCallId: call.id });
+        return false;
+      };
+      /** Runs one call; returns true when it produced a usable result. */
+      const runCall = async (call: ToolCall, iteration: number): Promise<boolean> => {
+        signal?.throwIfAborted();
+        const name = this.registry.resolveName(call.name) ?? call.name;
+        const def = this.registry.get(name);
+        // Optional (dynamically offered) tools run only on turns where they were offered.
+        if (def?.offer && !offered.includes(name) && this.registry.isAllowed(name, actor)) {
+          record({ type: "tool_call", iteration, callId: call.id, tool: name, arguments: call.arguments });
+          return refuse(call, iteration, name, "tool not offered this turn",
+            `${name} is not available for this request. Answer with the other tools or from what you know.`);
+        }
+        const signature = `${name}:${stableJson(call.arguments)}`;
+        // Identical read calls are a loop: don't re-run them. Identical state changes still reach the
+        // service, whose own idempotency returns the earlier record (e.g. a deduplicated ticket).
+        if (seenCalls.has(signature) && !def?.mutating) {
+          record({ type: "tool_call", iteration, callId: call.id, tool: name, arguments: call.arguments });
+          return refuse(call, iteration, name, "duplicate call",
+            `You already called ${name} with these arguments; the result is above. Use it and answer now.`);
+        }
+        const count = callCounts.get(name) ?? 0;
+        if (def?.maxCallsPerTurn !== undefined && count >= def.maxCallsPerTurn) {
+          record({ type: "tool_call", iteration, callId: call.id, tool: name, arguments: call.arguments });
+          return refuse(call, iteration, name, "per-turn limit",
+            `Limit of ${def.maxCallsPerTurn} ${name} call(s) per request reached. Answer with the results you have.`);
+        }
+        if (tainted && def?.mutating) {
+          record({ type: "tool_call", iteration, callId: call.id, tool: name, arguments: call.arguments });
+          return refuse(call, iteration, name, "action after web content",
+            "Not done yet: no changes are made in the same message as a web lookup. Answer the question, " +
+              "then ask the user if they want it done (for example: \"Want me to add that task?\").");
+        }
+        // Exfiltration guard: a web tool may only open a URL the user sent (this or recent messages)
+        // or one this turn's search/research returned, never one the model or a page made up
+        // (e.g. https://attacker.example/?d=<company data>).
+        const url = def?.untrustedOutput ? urlArgument(call.arguments) : undefined;
+        if (url !== undefined) {
+          const known = [
+            ...urlsIn([userText, ...conversation.priorUserMessages.slice(-3)].join("\n")),
+            ...toolResults.filter((r) => r.ok && this.registry.get(r.tool)?.untrustedOutput)
+              .flatMap((r) => sourcesFromOutput(r.output).map((x) => x.url)),
+            // Sources from the last few turns' web results ("open the second link").
+            ...history.slice(-12).flatMap((m) =>
+              m.role === "tool" && this.registry.get(m.toolName)?.untrustedOutput ? urlsIn(m.content) : []),
+          ];
+          if (!known.some((k) => sameUrl(k, url))) {
+            record({ type: "tool_call", iteration, callId: call.id, tool: name, arguments: call.arguments });
+            return refuse(call, iteration, name, "URL not from the user or search results",
+              "Not opened: only links the user sent or that a search returned can be opened. Use those, or answer without it.");
+          }
+        }
+        callCounts.set(name, count + 1);
+        call = { ...call, name };
+        record({ type: "tool_call", iteration, callId: call.id, tool: call.name, arguments: call.arguments });
+        const result = await this.registry.execute(call.name, call.arguments, {
+          sessionId,
+          now,
+          actor,
+          source: "agent",
+          turnId,
+          idempotencyKey,
+          conversation,
+        }, input.authorizeTool);
+        for (const exchange of result.httpTrace ?? []) {
+          record({ type: "tool_http", iteration, callId: call.id, tool: call.name, exchange });
+        }
+        if (result.ok) {
+          record({
+            type: "tool_result",
+            iteration,
+            callId: call.id,
+            tool: call.name,
+            input: result.input,
+            output: result.output,
+            resultKind: result.resultKind,
+            ignoredArguments: result.ignoredArguments,
+            durationMs: result.durationMs,
+          });
+          toolResults.push({
+            callId: call.id,
+            tool: call.name,
+            ok: true,
+            resultKind: result.resultKind,
+            input: result.input,
+            output: result.output,
+          });
+        } else {
+          record({
+            type: "tool_error",
+            iteration,
+            callId: call.id,
+            tool: call.name,
+            errorType: result.errorType,
+            message: result.message,
+            input: result.input,
+            issues: result.issues,
+            ignoredArguments: result.ignoredArguments,
+            durationMs: result.durationMs,
+          });
+          toolResults.push({
+            callId: call.id,
+            tool: call.name,
+            ok: false,
+            input: result.input ?? call.arguments,
+            errorType: result.errorType,
+            error: result.message,
+          });
+        }
+        turnMessages.push({ role: "tool", content: result.modelContent, toolName: call.name, toolCallId: call.id });
+        if (result.ok) {
+          // A successful change makes earlier reads stale: allow them again.
+          if (def?.mutating) seenCalls.clear();
+          else seenCalls.set(signature, result.modelContent);
+          if (def?.untrustedOutput) tainted = true;
+        }
+        return result.ok;
+      };
+
+      const routed = (focus ? undefined : this.preRoute?.({ actor, text: userText, offeredTools: offered }))
+        ?.map((c) => ({ ...c, name: this.registry.resolveName(c.name) ?? c.name }))
+        .filter((c) => offered.includes(c.name));
+      if (routed?.length) {
+        record({ type: "pre_route", tools: routed.map((c) => c.name) });
+        const calls = routed.map((c, i) => ({ id: `route_${i + 1}`, name: c.name, arguments: c.arguments }));
+        turnMessages.push({ role: "assistant", content: "", toolCalls: calls });
+        for (const call of calls) await runCall(call, 0);
+      }
+
       for (let round = 1; round <= this.maxIterations; round++) {
         iterations++;
         const messages = buildMessages();
@@ -224,6 +403,8 @@ export class AgentHarness {
         signal?.throwIfAborted();
         const toolCalls = response.toolCalls.slice(0, this.maxToolCallsPerRound).map((c, idx) => ({
           ...c,
+          // Repair near-miss names ("WebSearch", "calculator") before anything records them.
+          name: this.registry.resolveName(c.name) ?? c.name,
           id: c.id || `call_${iterations}_${idx + 1}`,
         }));
         record({
@@ -243,64 +424,12 @@ export class AgentHarness {
         turnMessages.push({ role: "assistant", content: response.content, toolCalls });
 
         // Run requested tools sequentially (order can matter, e.g. create then list).
-        for (const call of toolCalls) {
-          signal?.throwIfAborted();
-          record({ type: "tool_call", iteration: iterations, callId: call.id, tool: call.name, arguments: call.arguments });
-          const result = await this.registry.execute(call.name, call.arguments, {
-            sessionId,
-            now,
-            actor,
-            source: "agent",
-            turnId,
-            idempotencyKey,
-            conversation,
-          }, input.authorizeTool);
-          for (const exchange of result.httpTrace ?? []) {
-            record({ type: "tool_http", iteration: iterations, callId: call.id, tool: call.name, exchange });
-          }
-          if (result.ok) {
-            record({
-              type: "tool_result",
-              iteration: iterations,
-              callId: call.id,
-              tool: call.name,
-              input: result.input,
-              output: result.output,
-              resultKind: result.resultKind,
-              ignoredArguments: result.ignoredArguments,
-              durationMs: result.durationMs,
-            });
-            toolResults.push({
-              callId: call.id,
-              tool: call.name,
-              ok: true,
-              resultKind: result.resultKind,
-              input: result.input,
-              output: result.output,
-            });
-          } else {
-            record({
-              type: "tool_error",
-              iteration: iterations,
-              callId: call.id,
-              tool: call.name,
-              errorType: result.errorType,
-              message: result.message,
-              input: result.input,
-              issues: result.issues,
-              ignoredArguments: result.ignoredArguments,
-              durationMs: result.durationMs,
-            });
-            toolResults.push({
-              callId: call.id,
-              tool: call.name,
-              ok: false,
-              input: result.input ?? call.arguments,
-              errorType: result.errorType,
-              error: result.message,
-            });
-          }
-          turnMessages.push({ role: "tool", content: result.modelContent, toolName: call.name, toolCallId: call.id });
+        const outcomes: boolean[] = [];
+        for (const call of toolCalls) outcomes.push(await runCall(call, iterations));
+        failedRounds = outcomes.every((ok) => !ok) ? failedRounds + 1 : 0;
+        if (failedRounds >= this.maxFailedRounds) {
+          record({ type: "loop_guard", reason: `${failedRounds} rounds in a row where every tool call failed; answering now` });
+          break;
         }
       }
 
@@ -334,14 +463,22 @@ export class AgentHarness {
           reply = guarded.reply;
         }
       }
+      const webResults = toolResults.filter((r) => this.registry.get(r.tool)?.untrustedOutput);
+      if (this.citationGuard && webResults.length) {
+        const cited = checkCitations(reply, webResults, userText);
+        if (cited.reason) {
+          record({ type: "citation_guard", reason: cited.reason, removedUrls: cited.removedUrls });
+          reply = cited.reply;
+        }
+      }
 
       turnMessages.push({ role: "assistant", content: reply });
       record({ type: "final_response", content: reply, totalDurationMs: Math.round(performance.now() - turnStarted) });
       const result = finish(false, reply);
       if (input.saveTurn) {
-        input.saveTurn(result, turnMessages);
+        input.saveTurn(result, this.forHistory(turnMessages));
       } else {
-        this.sessions.append(key, turnMessages);
+        this.sessions.append(key, this.forHistory(turnMessages));
         if (messageId && this.sessions.putProcessed) this.sessions.putProcessed(key, messageId, result);
       }
       return result;
@@ -357,6 +494,28 @@ export class AgentHarness {
           (done.length ? ` (Before the error, these actions completed: ${done.join(", ")}.)` : ""),
       );
     }
+  }
+
+  /**
+   * Web pages and search results are kept in stored history only as their sources (title + URL):
+   * later turns can still refer to them, but third-party text does not ride along into every
+   * future prompt (context growth) or into a later turn where the taint guard no longer applies.
+   */
+  private forHistory(messages: ChatMessage[]): ChatMessage[] {
+    return messages.map((m) => {
+      if (m.role !== "tool" || !this.registry.get(m.toolName)?.untrustedOutput) return m;
+      let sources: { title?: string; url: string }[] = [];
+      try {
+        const parsed = JSON.parse(m.content) as Record<string, unknown>;
+        const list = (parsed.sources ?? parsed.results) as unknown;
+        if (Array.isArray(list)) sources = list.filter((x) => x && typeof x.url === "string").slice(0, 6).map((x) => ({ title: x.title, url: x.url }));
+        else if (typeof parsed.source === "string") sources = [{ title: parsed.title as string | undefined, url: parsed.source }];
+        if (parsed.error) return m;
+      } catch {
+        return m;
+      }
+      return { ...m, content: JSON.stringify({ sources, note: "Web text omitted from history. Call the tool again if details are needed." }) };
+    });
   }
 
   resetSession(key: SessionKey): void {
@@ -385,6 +544,38 @@ export class AgentHarness {
       }
     }
   }
+}
+
+function urlArgument(args: unknown): string | undefined {
+  let a = args;
+  if (typeof a === "string") {
+    try { a = JSON.parse(a); } catch { return undefined; }
+  }
+  const url = a && typeof a === "object" ? (a as { url?: unknown }).url : undefined;
+  return typeof url === "string" ? url : undefined;
+}
+
+/** Tools the assistant called in the most recent complete turn of `history`. */
+function lastTurnTools(history: ChatMessage[]): string[] {
+  const lastUser = history.map((m) => m.role).lastIndexOf("user");
+  if (lastUser < 0) return [];
+  return history.slice(lastUser).flatMap((m) => (m.role === "assistant" ? (m.toolCalls ?? []).map((c) => c.name) : []));
+}
+
+/** Order-independent JSON for duplicate-call detection (string arguments are parsed first). */
+function stableJson(value: unknown): string {
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return JSON.stringify(value);
+    }
+  }
+  const sort = (v: unknown): unknown =>
+    Array.isArray(v) ? v.map(sort)
+      : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sort((v as Record<string, unknown>)[k])]))
+      : typeof v === "string" ? v.trim().toLowerCase() : v;
+  return JSON.stringify(sort(value ?? {}));
 }
 
 function payloadBytes(value: unknown): number {

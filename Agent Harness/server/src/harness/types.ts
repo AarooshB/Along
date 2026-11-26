@@ -116,7 +116,9 @@ export type ToolErrorType =
   | "permission_denied"
   | "not_found"
   | "conflict"
-  | "execution_error";
+  | "execution_error"
+  /** Harness loop guard: duplicate call, per-turn limit, or an action blocked after reading web content. */
+  | "call_limit";
 
 export interface ValidationIssue {
   path: string;
@@ -178,6 +180,11 @@ export type TraceEventData =
       meta?: Record<string, unknown>;
     }
   | { type: "llm_retry"; iteration: number; attempt: number; message: string }
+  /** Tools run in code before the first model call (deterministic routing). */
+  | { type: "pre_route"; tools: string[] }
+  /** Loop guard / safety stop applied by the harness. */
+  | { type: "loop_guard"; reason: string; tool?: string }
+  | { type: "citation_guard"; reason: string; removedUrls: string[] }
   | { type: "tool_call"; iteration: number; callId: string; tool: string; arguments: unknown }
   | {
       type: "tool_result";

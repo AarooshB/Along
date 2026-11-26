@@ -50,6 +50,43 @@ export const config = {
     enabled: (env.MEMORY ?? "on").toLowerCase() !== "off",
     consolidateEveryMinutes: num(env.MEMORY_CONSOLIDATE_MINUTES, 10),
   },
+  /**
+   * Optional external knowledge and utility tools (docs/external-tools.md). Everything here is
+   * optional: with no provider/key the web tools are simply not registered and the harness works
+   * offline. TOOLS_DISABLED removes any tool by name (comma-separated).
+   */
+  external: {
+    disabledTools: (env.TOOLS_DISABLED ?? "").split(",").map((s) => s.trim()).filter(Boolean),
+    /** Dynamic tool selection + deterministic pre-routing for the optional tools (EXTERNAL_ROUTING=off offers them every turn). */
+    routing: bool(env.EXTERNAL_ROUTING, true),
+    search: {
+      enabled: (env.WEB ?? "on").toLowerCase() !== "off",
+      provider: searchProvider(env.WEB_SEARCH_PROVIDER),
+      tavilyApiKey: env.TAVILY_API_KEY || undefined,
+      braveApiKey: env.BRAVE_API_KEY || undefined,
+      searxngUrl: env.SEARXNG_URL?.replace(/\/$/, "") || undefined,
+      maxResults: num(env.WEB_SEARCH_MAX_RESULTS, 5),
+      timeoutMs: num(env.WEB_SEARCH_TIMEOUT_MS, 8_000),
+      cacheTtlMs: num(env.WEB_CACHE_TTL_MINUTES, 60) * 60_000,
+      cacheMaxEntries: 200,
+    },
+    fetch: {
+      enabled: (env.WEB ?? "on").toLowerCase() !== "off" && bool(env.WEB_FETCH_ENABLED, true),
+      maxChars: num(env.WEB_FETCH_MAX_CHARS, 2_000),
+      maxBytes: num(env.WEB_FETCH_MAX_BYTES, 1_500_000),
+      timeoutMs: num(env.WEB_FETCH_TIMEOUT_MS, 8_000),
+      maxRedirects: num(env.WEB_FETCH_MAX_REDIRECTS, 3),
+      cacheTtlMs: num(env.WEB_CACHE_TTL_MINUTES, 60) * 60_000,
+      cacheMaxEntries: 100,
+    },
+    research: {
+      maxSearches: num(env.RESEARCH_MAX_SEARCHES, 2),
+      maxPages: num(env.RESEARCH_MAX_PAGES, 3),
+      maxChars: num(env.RESEARCH_MAX_CHARS, 3_000),
+      timeoutMs: num(env.RESEARCH_TIMEOUT_MS, 20_000),
+      staleAfterDays: num(env.RESEARCH_STALE_AFTER_DAYS, 730),
+    },
+  },
   dbPath: resolve(env.DB_PATH ?? "server/data/harness.db"),
   /** Seed files for the fictional demo companies (copied into SQLite on first run). */
   companiesDir: resolve(env.COMPANIES_DIR ?? "server/data/companies"),
@@ -77,3 +114,13 @@ export const config = {
 };
 
 export type AppConfig = typeof config;
+
+/** WEB_SEARCH_PROVIDER, or the first provider whose credentials are present. */
+function searchProvider(v: string | undefined): "tavily" | "brave" | "searxng" | "none" {
+  const p = v?.trim().toLowerCase();
+  if (p === "tavily" || p === "brave" || p === "searxng" || p === "none") return p;
+  if (env.TAVILY_API_KEY) return "tavily";
+  if (env.BRAVE_API_KEY) return "brave";
+  if (env.SEARXNG_URL) return "searxng";
+  return "none";
+}

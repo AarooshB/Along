@@ -21,7 +21,8 @@
     "engines:mock": "tsx scripts/mock-engines.ts",
     "benchmark:scheduling": "tsx scripts/scheduling-benchmark.ts",
     "benchmark:photon": "tsx scripts/evaluate-photon.ts",
-    "test:solver": ".venv/bin/python -m pytest scheduling/tests"
+    "test:solver": ".venv/bin/python -m pytest scheduling/tests",
+    "benchmark:external": "tsx scripts/benchmark-external.ts"
   },
   "engines": {
     "node": ">=20"

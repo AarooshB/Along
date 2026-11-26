@@ -133,6 +133,9 @@ describe("M deterministic pre-routing", () => {
     expect(offerResearch({ text: "Find information about this software and tell me whether it would help our business.", recentTools: [] })).toBe(false);
     expect(offerResearch({ text: "Find information about LessonLoop scheduling software and tell me whether it would help.", recentTools: [] })).toBe(true);
     expect(offerResearch({ text: "Is this software any good?", recentTools: ["research"] })).toBe(true);
+    // Live Photon text: "competitions" (plural) was not recognized and the model said it had no information.
+    expect(offerResearch({ text: "hey can you find other competitions and let me know how they are doing?", recentTools: [] })).toBe(true);
+    expect(routeExternal({ text: "hey can you find other competitions and let me know how they are doing?", offeredTools: all })?.[0].name).toBe("research");
     // "the website links" is not an unnamed subject (live eval A08).
     expect(offerResearch({ text: "Give me the website links for three tutoring competitors near us.", recentTools: [] })).toBe(true);
     expect(routeExternal({ text: "What is 15% of our monthly revenue?", offeredTools: all })).toBeUndefined();

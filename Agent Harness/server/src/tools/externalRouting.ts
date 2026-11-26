@@ -17,7 +17,7 @@ export const URL_IN_TEXT = /\bhttps?:\/\/[^\s<>()"']+/i;
 
 /** Unmistakably outside the company: competitors, the local area, public rules, third-party products. */
 const STRONG_EXTERNAL =
-  /\b(?:competitors?|competition|other (?:tutoring |local )?(?:businesses|companies|centers|tutors)|(?:tutoring|similar) (?:businesses|companies|centers)|near (?:us|me|by)|nearby|in (?:our|the) area|around here|local (?:events?|businesses|news|regulations?|laws?|fairs?|schools?|market)|(?:community|upcoming) events?|events? (?:near|in|around|where|to advertise)|fairs?|festivals?|regulations?|ordinances?|(?:new |business |labor |state |city )laws?|legal requirements?|minimum wage|licen[cs]ing|software|market rates?|going rates?|industry (?:average|standard|trends?))\b/i;
+  /\b(?:competitors?|competitions?|competing (?:businesses|companies|centers)|rivals?|other (?:tutoring |local )?(?:businesses|companies|centers|tutors)|(?:tutoring|similar) (?:businesses|companies|centers)|near (?:us|me|by)|nearby|in (?:our|the) area|around here|local (?:events?|businesses|news|regulations?|laws?|fairs?|schools?|market)|(?:community|upcoming) events?|events? (?:near|in|around|where|to advertise)|fairs?|festivals?|regulations?|ordinances?|(?:new |business |labor |state |city )laws?|legal requirements?|minimum wage|licen[cs]ing|software|market rates?|going rates?|industry (?:average|standard|trends?))\b/i;
 
 /** Weaker signals: only count when the message is not about the company's own records. */
 const WEAK_EXTERNAL =

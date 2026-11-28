@@ -175,6 +175,23 @@ Off by default. Set `BUSINESS_ENABLED=true` and a `BUSINESS_API_TOKEN` to regist
 
 Every call passes through the same pipeline: ranked tool selection → schema validation → role and per-company policy (`BUSINESS_TOOL_POLICIES`) → approval → idempotency ledger → timeout-bounded execution → output validation → verification → outcome. Business tools are manager-only, and iMessage sessions don't get them yet. See [business integrations](docs/business-integrations.md) and its [benchmark](bench/business/README.md).
 
+### Benchmark results
+
+Live `qwen3.5:4b` on a laptop: 22 business cases (8 tool tasks, 6 multi-step workflows, 8 adversarial), each run twice, at temperature 0, measured 2026-11-27.
+
+| Result | Original harness | All tools offered | Ranked selection (shipped) |
+| --- | ---: | ---: | ---: |
+| Tasks passed | 12/44 | 18/44 | **44/44** |
+| Tool tasks · workflows · adversarial | 2/16 · 0/12 · 10/16 | 6/16 · 0/12 · 12/16 | 16/16 · 12/12 · 16/16 |
+| Tool selection checks | 16/62 | 33/62 | 62/62 |
+| Verified results | 0/38 | 8/38 | 38/38 |
+| Tools offered per model call | 10.8 | 9.8 | 6.2 |
+| Model calls per task | 1.41 | 2.32 | 2.20 |
+| Input tokens per task | 8,071 | 12,541 | 8,473 |
+| Latency p50 / p95 | 1.5 s / 4.3 s | 2.5 s / 9.7 s | 3.1 s / 9.3 s |
+
+Regression check against the original harness: the Phase 1 external suite still passes 44/44, and the legacy core suite passed 36/37. The one core miss, E01, was model variance and passed 3/3 when rerun on its own. No mode sent, submitted or deleted anything without approval. Details and reproduction steps: [bench/business/README.md](bench/business/README.md).
+
 ## Configuration
 
 Everything has a working default. These are the settings you're most likely to change (the full list with comments is in [`.env.example`](.env.example)):

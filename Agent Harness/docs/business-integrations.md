@@ -73,6 +73,23 @@ Every turn carries a `turnId` correlation ID through trace events: `user_message
 
 Modes: `original` imports the baseline harness (`--baseline-dir`), `selected` is the improved harness with dynamic selection, `unranked` offers every allowed tool, and `staged` splits workflows into smaller requests. Mocked unit and integration tests (`business-*.test.ts`, `permissions.test.ts`, `document-file-providers.test.ts`) are kept separate from model runs. Results and reproduction steps are in [bench/business/README.md](../bench/business/README.md).
 
+### Results
+
+Live `qwen3.5:4b`, each case run twice, temperature 0, measured 2026-11-27:
+
+| Result | Original harness | All tools offered | Ranked selection (shipped) |
+| --- | ---: | ---: | ---: |
+| Tasks passed | 12/44 | 18/44 | **44/44** |
+| Tool tasks · workflows · adversarial | 2/16 · 0/12 · 10/16 | 6/16 · 0/12 · 12/16 | 16/16 · 12/12 · 16/16 |
+| Tool selection checks | 16/62 | 33/62 | 62/62 |
+| Verified results | 0/38 | 8/38 | 38/38 |
+| Tools offered per model call | 10.8 | 9.8 | 6.2 |
+| Model calls per task | 1.41 | 2.32 | 2.20 |
+| Input tokens per task | 8,071 | 12,541 | 8,473 |
+| Latency p50 / p95 | 1.5 s / 4.3 s | 2.5 s / 9.7 s | 3.1 s / 9.3 s |
+
+Regression check against the original harness: the Phase 1 external suite still passes 44/44, and the legacy core suite passed 36/37. The one core miss, E01, was model variance and passed 3/3 when rerun on its own. No mode sent, submitted or deleted anything without approval.
+
 ## Environment
 
 | Variable | Default | Meaning |

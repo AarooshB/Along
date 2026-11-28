@@ -1,3 +1,5 @@
+import { canonicalJson } from "../harness/executionLedger";
+import type { ToolContext, ToolVerification } from "../harness/types";
 import type { ScheduleResult, SchedulingService } from "../contracts";
 import { ServiceError } from "../contracts/errors";
 import { agentScheduleRequestSchema, scheduleIdSchema, scheduleRequestSchema } from "../contracts/schemas";
@@ -67,6 +69,18 @@ export function createScheduleTools(service: SchedulingService) {
       }),
     }),
   ] as const;
+}
+
+/** Saved drafts can be independently reopened through both the local and HTTP scheduling contracts. */
+export async function verifySchedule(service: SchedulingService, result: ScheduleResult, ctx: ToolContext): Promise<ToolVerification> {
+  if (result.draftId == null) return { status: "verified", evidence: { persisted: false, solverStatus: result.status } };
+  const draft = await service.getDraft(serviceCtx(ctx), result.draftId);
+  const matches = draft && draft.id === result.draftId && draft.companyId === ctx.actor.companyId &&
+    draft.result.weekStart === result.weekStart && draft.result.periodEnd === result.periodEnd &&
+    canonicalJson(draft.result.assignments) === canonicalJson(result.assignments) && draft.result.status === result.status;
+  return matches
+    ? { status: "verified", evidence: { draftId: draft.id, solverStatus: result.status, persisted: true } }
+    : { status: "uncertain", evidence: { summary: "The scheduler returned a draft ID, but the saved assignments could not be verified." } };
 }
 
 function shortage(u: ScheduleResult["unfilledShifts"][number]): string {

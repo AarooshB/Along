@@ -60,6 +60,8 @@ Every text and reply, from iMessage and from the playground chat, is saved to a 
 
 Optional outside knowledge and utilities (`research`, `web_search`, `web_fetch`, `calculate`, `date_time`) are registered by `tools/externalTools.ts` and offered per turn only when the message needs them (`tools/externalRouting.ts`). Unambiguous requests are pre-routed in code before the first model call. Web results are untrusted: after one, the turn cannot change state, fetches are limited to URLs the user sent or a search returned, and the citation guard removes links no tool returned. See [external tools](external-tools.md).
 
+Business integrations (documents, files, spreadsheets, email, a restricted browser) are registered by `server/src/business/index.ts` when `BUSINESS_ENABLED=true`. Every tool call, old or new, goes through one pipeline in `ToolRegistry.execute()`: schema validation, a permission policy (`harness/permissions.ts`), approval tokens for external or destructive actions, an idempotency ledger for writes, per-tool timeouts and read-only retries, output schemas, deterministic verification and an explicit outcome (`succeeded`, `failed`, `partial`, `uncertain`, `awaiting_approval`). `harness/toolSelection.ts` ranks which tools are offered each turn, and `harness/contextBudget.ts` keeps the request within a byte budget. See [business integrations](business-integrations.md).
+
 Text input (a manager message or a multi-person staff thread) goes through the [schedule intake pipeline](schedule-intake.md) first. Parsing, rules, an optional temperature-0 model step and validation produce checked constraints, and only those reach `LocalSchedulingService`.
 
 ## Files
@@ -74,5 +76,7 @@ Text input (a manager message or a multi-person staff thread) goes through the [
 | iMessage channel (phone identity, staff texts, routing) | `server/src/channels`, `server/src/tools/scheduleFromStaffTextsTool.ts` |
 | Long-term memory (transcript, consolidation, recall, privacy) | `server/src/memory`, `server/src/tools/searchMemoryTool.ts` |
 | Outside knowledge and utilities (web, calculator, dates) | `server/src/external`, `server/src/utility`, `server/src/tools/externalTools.ts`, `externalRouting.ts`, `server/src/harness/citationGuard.ts` |
+| Execution pipeline (selection, permissions, approvals, ledger, outcomes, budget, trace redaction) | `server/src/harness/toolSelection.ts`, `permissions.ts`, `approvalCommands.ts`, `executionLedger.ts`, `outcomes.ts`, `contextBudget.ts`, `traceRedaction.ts` |
+| Business providers and tools (documents, files, spreadsheets, email, browser, artifact workspace) | `server/src/business`, `server/src/adapters/http/businessArtifacts.ts`, `web/src/components/BusinessArtifacts.tsx` |
 | Text → constraints (intake) | `server/src/scheduling/intake`, `server/src/tools/scheduleFromMessagesTool.ts` |
 | Calendar and planner controls | `web/src/components/SchedulePlanner.tsx`, `TextScheduleIntake.tsx`, `ScheduleOutput.tsx` |

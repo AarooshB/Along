@@ -9,6 +9,8 @@
 import express, { type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
 import { UnknownUserError, type Runtime } from "./bootstrap";
+import { canReadArtifacts, sendArtifact } from "./adapters/http/businessArtifacts";
+import { MAX_ARTIFACT_BYTES } from "./business/workspace";
 import type { Actor } from "./contracts";
 import { schedulePeriodSchema } from "./contracts/schemas";
 import { isServiceError } from "./contracts/errors";
@@ -17,8 +19,10 @@ import { OllamaClient } from "./llm/ollamaClient";
 import { INLINE_CHAT_CHARS, MAX_INTAKE_CHARS } from "./scheduling/intake/limits";
 import { looksLikeThread } from "./scheduling/intake/transcript";
 import { analyzeBodySchema, generateBodySchema } from "./scheduling/intake/service";
-import { timingSafeEqual } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { imessageInboundSchema } from "./channels/imessageGateway";
+import { parseToolApprovalCommand, resolveToolApproval } from "./harness/approvalCommands";
+import type { ToolExecutionResult } from "./harness/types";
 import { canSee } from "./memory/visibility";
 
 const chatBody = z.object({
@@ -42,10 +46,38 @@ const STATUS_FOR_ERROR: Record<string, number> = {
   not_found: 404,
   execution_error: 500,
   conflict: 409,
+  provider_unavailable: 503,
+  timeout: 504,
+  cancelled: 408,
 };
+
+function toolHttpStatus(result: ToolExecutionResult): number {
+  if (result.approval) return 202;
+  if (result.ok) return 200;
+  if (result.status === "uncertain" || result.status === "partial") return 409;
+  return STATUS_FOR_ERROR[result.errorType] ?? 500;
+}
 
 export function createApp(rt: Runtime) {
   const app = express();
+  if (rt.config.business?.enabled) {
+    // A playground token grants access to its testing identities. Check it before reading
+    // bodies, resolving a user, or returning any data from the shared workspace/transcript.
+    const key = rt.config.business.apiToken?.trim();
+    app.use("/api", (req, res, next) => {
+      res.set("Cache-Control", "no-store");
+      if (!key) {
+        return void res.status(503).json({ code: "business_api_unconfigured", error: "Set BUSINESS_API_TOKEN to open the business playground." });
+      }
+      const usesChannelKey = !!rt.config.imessage.apiKey && req.method === "POST" && /^\/channels\/imessage\/inbound\/?$/i.test(req.path);
+      const supplied = usesChannelKey ? req.header("x-along-business-token")
+        : /^Bearer ([^\s]+)$/i.exec(req.header("authorization") ?? "")?.[1];
+      if (!matchesSecret(supplied, key)) {
+        return void res.status(401).json({ code: "business_api_unauthorized", error: "A playground access token is required." });
+      }
+      next();
+    });
+  }
   app.use(express.json({ limit: "1mb" }));
 
   /** Resolve the testing identity from the header (or body.userId). 401 if unknown. */
@@ -63,6 +95,7 @@ export function createApp(rt: Runtime) {
       tools: rt.registry.names(),
       profileContextMode: rt.config.profileContextMode,
       adapters: { action: rt.config.adapters.action, memory: rt.config.adapters.memory },
+      ...(rt.config.business?.enabled ? { businessEnabled: true } : {}),
     });
   });
 
@@ -147,18 +180,82 @@ export function createApp(rt: Runtime) {
     res.json(rt.registry.describe());
   });
 
+  if (rt.config.business?.enabled) app.post("/api/tools/approvals", async (req, res) => {
+    const body = z.strictObject({ command: z.string().max(80) }).safeParse(req.body);
+    const command = body.success && parseToolApprovalCommand(body.data.command);
+    if (!command) return void res.status(400).json({ error: "Use the exact APPROVE or CANCEL command shown in the proposal." });
+    const actor = await actorOf(req);
+    const outcome = await resolveToolApproval(rt.registry, command, {
+      sessionId: "direct", source: "direct", actor, now: rt.clock(), turnId: randomUUID(), signal: disconnectSignal(res),
+    });
+    const status = outcome.toolResult ? toolHttpStatus(outcome.toolResult) : (outcome.state === "missing" ? 404 : 200);
+    res.status(status).json(outcome);
+  });
+
   app.post("/api/tools/:name", async (req, res) => {
     const actor = await actorOf(req);
     const key = z.string().min(1).max(200).optional().parse(req.header("idempotency-key"));
+    const name = rt.registry.resolveName(req.params.name) ?? req.params.name;
     const result = await rt.registry.execute(req.params.name, req.body ?? {}, {
       sessionId: "direct",
       now: rt.clock(),
       actor,
       source: "direct",
+      ...(rt.registry.get(name)?.metadata.business ? { turnId: randomUUID() } : {}),
+      signal: disconnectSignal(res),
       idempotencyKey: key === undefined ? undefined : `http:${key}`,
     });
-    res.status(result.ok ? 200 : (STATUS_FOR_ERROR[result.errorType] ?? 500)).json(result);
+    res.status(toolHttpStatus(result)).json(result);
   });
+
+  const business = rt.business;
+  if (business) {
+    const authorizeRead = async (req: Request, res: Response, tool: "file_list" | "file_read") => {
+      const actor = await actorOf(req);
+      if (canReadArtifacts(rt, actor, "direct", tool)) return actor;
+      res.status(403).json({ error: "This identity cannot read business artifacts." });
+      return undefined;
+    };
+    app.get("/api/business/artifacts", async (req, res) => {
+      const actor = await authorizeRead(req, res, "file_list");
+      if (actor) res.json(business.workspace.list(actor));
+    });
+    app.get("/api/business/artifacts/:id", async (req, res) => {
+      const actor = await authorizeRead(req, res, "file_read");
+      if (actor) sendArtifact(res, business.workspace, actor, req.params.id);
+    });
+    app.post("/api/business/artifacts",
+      express.raw({ type: "application/octet-stream", limit: MAX_ARTIFACT_BYTES, inflate: false }),
+      async (req, res) => {
+        const actor = await actorOf(req);
+        const canUpload = rt.registry.allowsAccess("upload_file", {
+          access: "business_write", effect: "local_write", approval: "never",
+        }, actor);
+        if (actor.role !== "manager" || !canUpload) {
+          return void res.status(403).json({ error: "This identity cannot upload business files." });
+        }
+        if (!Buffer.isBuffer(req.body)) {
+          return void res.status(415).json({ error: "Upload the file as application/octet-stream." });
+        }
+        let name: string;
+        try {
+          name = decodeURIComponent(req.header("x-artifact-name") ?? "");
+        } catch {
+          return void res.status(400).json({ error: "The file name header is invalid." });
+        }
+        const bytes: Buffer = req.body;
+        const signal = disconnectSignal(res);
+        const prepared = await business.files.prepare(name, bytes, signal);
+        signal.throwIfAborted();
+        const ref = rt.db.transaction(() => {
+          const artifact = business.workspace.put(actor, { name, mimeType: prepared.mimeType, bytes, kind: "upload" });
+          business.files.commitIndex(actor, artifact.id, prepared);
+          return artifact;
+        }).immediate();
+        res.status(201).json(ref);
+      },
+    );
+  }
 
   // ── Read-only data for the results panel (scoped to the identity's company) ──
   app.get("/api/tickets", async (req, res) => {
@@ -338,6 +435,14 @@ export function createApp(rt: Runtime) {
       res.status(400).json({ error: err.issues.map((i) => i.message).join("; ") });
       return;
     }
+    if (rt.config.business?.enabled) {
+      const status = (err as { status?: number })?.status;
+      if (status === 400 || status === 413 || status === 415) {
+        return void res.status(status).json({ error: "Invalid or oversized request body." });
+      }
+      console.error("[http] A business playground request failed.");
+      return void res.status(500).json({ error: "The playground request failed." });
+    }
     console.error("[http] error:", message);
     res.status(500).json({ error: message });
   });
@@ -346,7 +451,17 @@ export function createApp(rt: Runtime) {
 }
 
 function bearerMatches(header: string | undefined, key: string): boolean {
-  const given = Buffer.from(header?.replace(/^Bearer\s+/i, "") ?? "");
+  return matchesSecret(header?.replace(/^Bearer\s+/i, ""), key);
+}
+
+function matchesSecret(value: string | undefined, key: string): boolean {
+  const given = Buffer.from(value ?? "");
   const expected = Buffer.from(key);
   return given.length === expected.length && timingSafeEqual(given, expected);
+}
+
+function disconnectSignal(res: Response): AbortSignal {
+  const controller = new AbortController();
+  res.once("close", () => { if (!res.writableEnded) controller.abort(); });
+  return controller.signal;
 }

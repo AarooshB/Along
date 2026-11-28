@@ -1,3 +1,5 @@
+import { serviceOutputs } from "./outputContracts";
+import { verifySchedule } from "./scheduleTool";
 import type {
   CompanyProfileService,
   EmployeeDirectory,
@@ -5,7 +7,7 @@ import type {
   SchedulingService,
   TicketService,
 } from "../contracts";
-import { ToolRegistry } from "../harness/toolRegistry";
+import { ToolRegistry, type ToolDefinition } from "../harness/toolRegistry";
 import { createCompanyProfileTools } from "./companyProfileTools";
 import type { IntakeService } from "../scheduling/intake/service";
 import { createScheduleFromMessagesTool } from "./scheduleFromMessagesTool";
@@ -48,6 +50,15 @@ export function registerDefaultTools(
   services: Services,
   opts: { profileMode?: "full" | "tool"; defaultTimezone?: string; intake?: IntakeService; staffTexts?: StaffTextStore; memory?: MemoryRecall } = {},
 ): ToolRegistry {
+  const register = (tool: ToolDefinition, category: string, keywords: string[], timeoutMs = 12_000) => {
+    const scheduleWrite = category === "schedule" && tool.mutating;
+    registry.register({
+      ...tool, outputSchema: tool.outputSchema ?? serviceOutputs[tool.name],
+      verify: scheduleWrite ? (_, out, ctx) => verifySchedule(services.scheduling, out.schedule ?? out, ctx) : tool.verify,
+      metadata: { category, keywords, timeoutMs, selectable: true, readRetries: tool.mutating ? 0 : 1,
+        ...(scheduleWrite ? { access: "draft", effect: "local_draft" } : {}), ...tool.metadata },
+    });
+  };
   const timezoneOf = async (companyId: string) => {
     try {
       const p = await services.companyProfile.getCompanyProfile({
@@ -60,19 +71,23 @@ export function registerDefaultTools(
     }
   };
   for (const tool of createCompanyProfileTools(services.companyProfile, { profileMode: opts.profileMode ?? "full" }))
-    registry.register(tool);
-  for (const tool of createScheduleTools(services.scheduling)) registry.register(tool);
-  if (opts.intake) registry.register(createScheduleFromMessagesTool(opts.intake));
+    register(tool, "profile", ["policy", "hours", "refund", "onboarding", "price", "company", "our"]);
+  for (const tool of createScheduleTools(services.scheduling)) {
+    const keywords = tool.name === "generate_schedule" ? ["make", "next", "draft", "generate", "create"]
+      : tool.name === "validate_schedule" ? ["validate", "conflict", "check", "verify"] : ["read", "who", "latest", "get", "show", "working"];
+    register(tool, "schedule", keywords, 35_000);
+  }
+  if (opts.intake) register(createScheduleFromMessagesTool(opts.intake), "schedule", ["pasted", "forwarded", "thread"], 75_000);
   if (opts.intake && opts.staffTexts) {
-    registry.register(createScheduleFromStaffTextsTool({
+    register(createScheduleFromStaffTextsTool({
       intake: opts.intake,
       staffTexts: opts.staffTexts,
       companyProfile: services.companyProfile,
       defaultTimezone: opts.defaultTimezone ?? "UTC",
-    }));
+    }), "schedule", ["texts", "staff", "availability"], 75_000);
   }
-  for (const tool of createTicketTools({ tickets: services.tickets, employees: services.employees, timezoneOf }))
-    registry.register(tool);
-  if (opts.memory) registry.register(createSearchMemoryTool(opts.memory));
+  for (const tool of createTicketTools({ tickets: services.tickets, employees: services.employees, companyProfile: services.companyProfile, timezoneOf }))
+    register(tool, "tickets", ["task", "ticket", "todo", "reminder", "order", "fix", "restock", "done", "stock"]);
+  if (opts.memory) register(createSearchMemoryTool(opts.memory), "memory", ["said", "remember", "preference", "recall", "previous"]);
   return registry;
 }

@@ -105,7 +105,7 @@ describe("F tool failures and false success claims", () => {
     },
   });
 
-  it("a tool execution error is reported as execution_error and the model is told it did NOT complete", async () => {
+  it("an ambiguous provider error prevents retrying or claiming a write was lost", async () => {
     const llm = new MockLLMClient([
       callTools(["create_ticket", { title: "Order lids", assignee: "Maya" }]),
       say("Sorry, saving the task failed. Please try again."),
@@ -114,23 +114,25 @@ describe("F tool failures and false success claims", () => {
     const r = await rt.chat({ userId: USERS.cafeManager, sessionId: "s", message: "Maya should order lids" });
     expect(r.toolResults[0]).toMatchObject({ ok: false, errorType: "execution_error" });
     expect(JSON.parse(llm.requests[1].messages.at(-1)!.content).hint).toMatch(/did NOT complete/);
-    expect(r.trace.some((e) => e.type === "reply_guard")).toBe(false);
+    expect(r.toolResults[0].status).toBe("uncertain");
+    expect(r.reply).toMatch(/may have applied/);
   });
 
-  it("if the model claims success after the tool failed, the reply guard appends a correction", async () => {
+  it("replaces a success claim after an ambiguous provider error", async () => {
     const rt = testRuntime(
       new MockLLMClient([callTools(["create_ticket", { title: "Order lids", assignee: "Maya" }]), say("Done! I've created the task for Maya.")]),
       { services: failingTickets() },
     );
     const r = await rt.chat({ userId: USERS.cafeManager, sessionId: "s", message: "Maya should order lids" });
-    expect(r.reply).toMatch(/^Done! I've created the task for Maya\.\n\n⚠️ System check: create_ticket did not complete/);
-    expect(r.trace.find((e) => e.type === "reply_guard")).toMatchObject({ reason: "unacknowledged create_ticket failure" });
+    expect(r.reply).toMatch(/may have applied/);
+    expect(r.reply).not.toContain("I've created the task");
+    expect(r.trace.find((e) => e.type === "reply_guard")).toMatchObject({ reason: "rendered unresolved changes" });
   });
 
   it("if the model claims it created something without calling a tool, the guard flags it", async () => {
     const rt = testRuntime(new MockLLMClient([say("I've created ticket #4 for Maya to order lids.")]));
     const r = await rt.chat({ userId: USERS.cafeManager, sessionId: "s", message: "Maya should order lids" });
-    expect(r.reply).toMatch(/nothing was saved/);
+    expect(r.reply).toMatch(/couldn’t verify/);
   });
 
   it("guard does not fire on honest replies", () => {

@@ -1,4 +1,5 @@
 import type { ToolResultSummary } from "./types";
+import { renderToolOutcome } from "./outcomes";
 
 /**
  * Deterministic check that the final reply doesn't claim an action succeeded
@@ -6,15 +7,14 @@ import type { ToolResultSummary } from "./types";
  * created the task" after create_ticket returned an error, or without calling
  * any tool at all.
  *
- * The guard never rewrites the model's text; it appends a factual system note
- * so the user sees the truth, and records a `reply_guard` trace event.
+ * Replace a contradicted success claim with the observed outcome.
  */
 
 const FAILURE_LANGUAGE =
   /\b(couldn'?t|could not|can'?t|cannot|unable|fail(ed|s|ure)?|error|not able|wasn'?t|was not|didn'?t|did not|isn'?t|not (allowed|permitted|found|saved|created)|no employee|permission|only (a )?managers?|requires? a manager|need|which|who|what|clarify|confirm|please provide)\b|\?/i;
 
 const SUCCESS_CLAIM =
-  /\b(i(?:'ve| have)?(?: just)? (created|added|saved|assigned|updated|generated|scheduled|made|set up|recorded)|(has|have) been (created|saved|added|assigned|updated|generated|scheduled|recorded)|(task|ticket|schedule|profile)( #?\d+)? (is|was) (created|saved|added|updated|generated))\b/i;
+  /\b(i(?:'ve| have)?(?: just)? (created|added|saved|assigned|updated|generated|scheduled|made|set up|recorded|sent|emailed|submitted|deleted)|(has|have) been (created|saved|added|assigned|updated|generated|scheduled|recorded|sent|submitted|deleted)|(task|ticket|schedule|profile|file|email|document|spreadsheet|form)( #?\d+)? (is|was) (created|saved|added|updated|generated|sent|submitted|deleted))\b|^\s*(sent|submitted|deleted)[.!]\s*$/i;
 
 export interface ReplyGuardResult {
   reply: string;
@@ -29,6 +29,8 @@ export function guardReply(
 ): ReplyGuardResult {
   const mutating = toolResults.filter((r) => isMutating(r.tool));
   const succeeded = new Set(mutating.filter((r) => r.ok).map((r) => r.tool));
+  const unresolved = mutating.filter((r) => r.status === "uncertain" || r.status === "partial" || r.status === "awaiting_approval");
+  if (unresolved.length) return { reply: [...new Set(unresolved.map(renderToolOutcome))].join("\n"), reason: "rendered unresolved changes" };
   // A failure counts if that tool never succeeded AND no other state change succeeded after it
   // (e.g. a wrong update_ticket followed by the right create_ticket is a recovered turn).
   const failedOnly = mutating.filter(
@@ -40,16 +42,13 @@ export function guardReply(
   // or doesn't admit the failure.
   if (failedOnly.length > 0 && (claimsSuccess || !FAILURE_LANGUAGE.test(reply))) {
     const first = failedOnly[0];
-    const note =
-      `⚠️ System check: ${first.tool} did not complete (${first.errorType ?? "error"}: ${truncate(first.error ?? "", 200)}). ` +
-      `Nothing was saved by that action.`;
-    return { reply: `${reply}\n\n${note}`, reason: `unacknowledged ${first.tool} failure` };
+    return { reply: `${first.tool.replaceAll("_", " ")} did not complete. ${truncate(first.error ?? "", 200)}`.trim(), reason: `unacknowledged ${first.tool} failure` };
   }
 
   // Case 2: the reply claims a change but no state-changing tool succeeded this turn.
   if (succeeded.size === 0 && claimsSuccess && !FAILURE_LANGUAGE.test(reply)) {
     return {
-      reply: `${reply}\n\n⚠️ System check: no create/update action ran successfully in this request, so nothing was saved.`,
+      reply: "I couldn’t verify that any action was completed.",
       reason: "success claimed without a successful state-changing tool call",
     };
   }

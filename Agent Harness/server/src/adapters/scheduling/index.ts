@@ -67,7 +67,7 @@ export class SchedulingApi {
           ...(this.options.apiKey ? { authorization: `Bearer ${this.options.apiKey}` } : {}),
         },
         body: JSON.stringify(request),
-        signal: AbortSignal.timeout(this.options.timeoutMs),
+        signal: AbortSignal.any([AbortSignal.timeout(this.options.timeoutMs), ...(ctx.signal ? [ctx.signal] : [])]),
       });
       status = res.status;
       response = await res.json();

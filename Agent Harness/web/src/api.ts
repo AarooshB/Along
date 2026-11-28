@@ -1,8 +1,11 @@
 // Types are imported straight from the server so the UI can't drift from the API.
 import type { AgentTurnResult, ToolExecutionResult } from "../../server/src/harness/types";
+import type { ToolApprovalResolution } from "../../server/src/harness/approvalCommands";
+import type { ArtifactRef } from "../../server/src/business/workspace";
 import type { Actor, CompanyProfile, CompanySummary, ScheduleDraft, SchedulePlan, ScheduleRequest, ScheduleResult, Ticket } from "../../server/src/contracts";
 
 export type { AgentTurnResult, ToolExecutionResult, CompanyProfile, CompanySummary, ScheduleDraft, Ticket, Actor };
+export type { ArtifactRef };
 export type { TraceEvent } from "../../server/src/harness/types";
 export type { ScheduleResult } from "../../server/src/contracts";
 import type { IntakeMessageInput, IntakeMode, IntakeResult } from "../../server/src/scheduling/intake/types";
@@ -47,6 +50,7 @@ export interface ToolInfo {
   agentParameters?: Record<string, unknown>;
   allowedRoles: string[] | null;
   mutating: boolean;
+  available?: boolean;
   resultKind?: string;
   examples: { label: string; input: unknown }[];
 }
@@ -57,6 +61,7 @@ export interface Health {
   tools: string[];
   profileContextMode: "full" | "tool";
   adapters: { action: string; memory: string };
+  businessEnabled?: boolean;
 }
 
 export interface ProfileResponse {
@@ -64,21 +69,42 @@ export interface ProfileResponse {
   missingFields: string[];
 }
 
-async function request<T>(path: string, init?: RequestInit & { userId?: string }): Promise<{ status: number; body: T }> {
-  const res = await fetch(path, {
+export class PlaygroundAccessError extends Error {
+  constructor(readonly code: "business_api_unauthorized" | "business_api_unconfigured") {
+    super(code === "business_api_unauthorized" ? "Playground access token required." : "Set BUSINESS_API_TOKEN to open the business playground.");
+  }
+}
+
+// Keep the operator token in this tab's memory. Reloading the tab clears it.
+let playgroundAccessToken = "";
+export function setPlaygroundAccessToken(token: string): void {
+  playgroundAccessToken = token.trim();
+}
+
+function playgroundFetch(path: string, init?: RequestInit & { userId?: string }): Promise<Response> {
+  return fetch(path, {
     ...init,
     headers: {
       "content-type": "application/json",
+      ...(playgroundAccessToken ? { authorization: `Bearer ${playgroundAccessToken}` } : {}),
       ...(init?.userId ? { "x-user-id": init.userId } : {}),
       ...(init?.headers ?? {}),
     },
   });
+}
+
+async function request<T>(path: string, init?: RequestInit & { userId?: string }): Promise<{ status: number; body: T }> {
+  const res = await playgroundFetch(path, init);
   const text = await res.text();
   let body: unknown;
   try {
     body = text ? JSON.parse(text) : null;
   } catch {
     throw new Error(`Server returned non-JSON (${res.status}): ${text.slice(0, 200)}`);
+  }
+  if (body && typeof body === "object" && "code" in body &&
+      (body.code === "business_api_unauthorized" || body.code === "business_api_unconfigured")) {
+    throw new PlaygroundAccessError(body.code);
   }
   return { status: res.status, body: body as T };
 }
@@ -91,6 +117,16 @@ const ok = <T>(r: { status: number; body: T }) => {
 export const api = {
   health: () => request<Health>("/api/health").then(ok),
   tools: () => request<ToolInfo[]>("/api/tools").then(ok),
+  artifacts: (userId: string) => request<ArtifactRef[]>("/api/business/artifacts", { userId }).then(ok),
+  uploadArtifact: (userId: string, file: File) => request<ArtifactRef>("/api/business/artifacts", {
+    method: "POST", userId, body: file,
+    headers: { "content-type": "application/octet-stream", "x-artifact-name": encodeURIComponent(file.name) },
+  }).then(ok),
+  downloadArtifact: async (userId: string, id: string) => {
+    const response = await playgroundFetch(`/api/business/artifacts/${encodeURIComponent(id)}`, { userId });
+    if (!response.ok) throw new Error(`The file could not be downloaded (HTTP ${response.status}).`);
+    return response.blob();
+  },
   companies: () => request<CompanySummary[]>("/api/companies").then(ok),
   identities: () => request<Actor[]>("/api/identities").then(ok),
   createCompany: (businessName: string, timezone: string) =>
@@ -147,6 +183,10 @@ export const api = {
       userId,
       body: JSON.stringify(args),
       headers: idempotencyKey ? { "idempotency-key": idempotencyKey } : undefined,
+    }),
+  decideToolApproval: (userId: string, action: "APPROVE" | "CANCEL", token: string) =>
+    request<ToolApprovalResolution & { error?: string }>("/api/tools/approvals", {
+      method: "POST", userId, body: JSON.stringify({ command: `${action} ${token}` }),
     }),
 };
 

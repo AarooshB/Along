@@ -1,3 +1,4 @@
+import { canonicalJson } from "../harness/executionLedger";
 import { z } from "zod";
 import type { CompanyProfile, CompanyProfilePatch, CompanyProfileService } from "../contracts";
 import { companyProfilePatchSchema } from "../contracts/schemas";
@@ -101,6 +102,13 @@ export function createCompanyProfileTools(service: CompanyProfileService, opts: 
       }
       const profile = await service.updateCompanyProfile(serviceCtx(ctx), patch);
       return { updatedFields: Object.keys(patch).filter((k) => patch[k as keyof CompanyProfilePatch] !== undefined), profile };
+    },
+    verify: async (_patch, r, ctx) => {
+      const saved = await service.getCompanyProfile(serviceCtx(ctx));
+      const matches = saved?.companyId === ctx.actor.companyId && r.updatedFields.every((key) =>
+        canonicalJson(saved[key as keyof CompanyProfile]) === canonicalJson(r.profile[key as keyof CompanyProfile]));
+      return matches ? { status: "verified", evidence: { fields: r.updatedFields } }
+        : { status: "uncertain", evidence: { summary: "The profile update could not be verified." } };
     },
     formatForModel: (r) =>
       JSON.stringify({

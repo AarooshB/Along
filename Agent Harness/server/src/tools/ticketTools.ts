@@ -1,8 +1,10 @@
-import type { EmployeeDirectory, ServiceContext, Ticket, TicketService } from "../contracts";
-import { createTicketSchema, listTicketsSchema, updateTicketSchema } from "../contracts/schemas";
+import { z } from "zod";
+import type { CompanyProfileService, EmployeeDirectory, ServiceContext, Ticket, TicketService } from "../contracts";
+import { createTicketResultSchema, createTicketSchema, listTicketsSchema, ticketSchema, updateTicketSchema } from "../contracts/schemas";
 import { defineTool, ToolError, ToolInputError, ToolPermissionError } from "../harness/toolRegistry";
-import type { ToolContext } from "../harness/types";
-import { dateInTimezone } from "../util/dates";
+import type { ToolContext, ToolVerification } from "../harness/types";
+import { addDays, dateInTimezone, fromMinutes, toMinutes, weekdayOf } from "../util/dates";
+import { resolveRelativeDate } from "../utility/dateTime";
 import { assertDueDateGrounded, assertTitleGrounded, serviceCtx } from "./common";
 
 export { assertTitleGrounded } from "./common";
@@ -10,9 +12,13 @@ export { assertTitleGrounded } from "./common";
 export interface TicketToolDeps {
   tickets: TicketService;
   employees: EmployeeDirectory;
+  companyProfile: CompanyProfileService;
   /** Company timezone (for "is this due date in the past?"). */
   timezoneOf: (companyId: string) => Promise<string>;
 }
+
+const ticketPreview = ticketSchema.pick({ id: true, title: true, assignee: true, dueDate: true, dueTime: true, status: true, description: true })
+  .partial({ description: true });
 
 export function createTicketTools(deps: TicketToolDeps) {
   const createTicket = defineTool({
@@ -22,8 +28,10 @@ export function createTicketTools(deps: TicketToolDeps) {
       "like 'manager'); the name is matched against the company's staff. Optional dueDate (YYYY-MM-DD) and dueTime (HH:MM). " +
       "If the user did not say WHAT the task is or WHO should do it, do not call this tool: ask instead.",
     inputSchema: createTicketSchema,
+    outputSchema: createTicketResultSchema.extend({ assigneeResolution: z.enum(["employee", "role", "unresolved"]) }),
     mutating: true,
     resultKind: "ticket",
+    onReplay: (output) => ({ ...output, deduplicated: true }),
     examples: [
       {
         label: "Valid ticket (role assignee)",
@@ -36,15 +44,19 @@ export function createTicketTools(deps: TicketToolDeps) {
       assertTitleGrounded(input.title, ctx);
       assertDueDateGrounded(input.dueDate, ctx);
       const sctx = serviceCtx(ctx);
-      await assertNotPast(deps, ctx, input.dueDate);
+      const relative = await relativeToOperatingHours(deps, input.dueDate, ctx);
+      await assertNotPast(deps, ctx, relative?.dueDate ?? input.dueDate);
       const who = await resolveAssignee(deps.employees, sctx, input.assignee);
       const result = await deps.tickets.createTicket(sctx, {
         ...input,
+        ...relative,
         assignee: who.assignee,
         assigneeEmployeeId: who.assigneeEmployeeId,
       });
       return { ...result, assigneeResolution: who.resolution };
     },
+    verify: (_input, result, ctx) => verifyTicket(deps.tickets, result.ticket, ctx,
+      result.deduplicated ? "Found existing" : "Saved"),
     formatForModel: (r) =>
       JSON.stringify({
         saved: true,
@@ -61,6 +73,7 @@ export function createTicketTools(deps: TicketToolDeps) {
     description:
       "List the current company's task tickets, newest first. Optional filters: status (open, in_progress, done) and assignee (name or role).",
     inputSchema: listTicketsSchema,
+    outputSchema: z.object({ count: z.number().int().nonnegative(), tickets: z.array(ticketSchema) }),
     resultKind: "tickets",
     examples: [
       { label: "All tickets", input: {} },
@@ -79,6 +92,7 @@ export function createTicketTools(deps: TicketToolDeps) {
       "Change an existing ticket of the current company: status (open, in_progress, done), assignee, dueDate or dueTime. " +
       "Needs the ticket number (call list_tickets first if you don't know it). Employees may only change the status of tickets assigned to them or that they reported.",
     inputSchema: updateTicketSchema,
+    outputSchema: z.object({ ticket: ticketSchema, previous: ticketPreview }),
     mutating: true,
     resultKind: "ticket",
     examples: [
@@ -115,10 +129,66 @@ export function createTicketTools(deps: TicketToolDeps) {
       if (!updated) throw new ToolError("not_found", `Ticket #${input.ticketId} does not exist for this company.`);
       return { ticket: updated, previous: pickTicket(current) };
     },
+    verify: (_input, { ticket }, ctx) => verifyTicket(deps.tickets, ticket, ctx, "Updated"),
     formatForModel: (r) => JSON.stringify({ saved: true, ticket: pickTicket(r.ticket), previous: r.previous }),
   });
 
   return [createTicket, listTickets, updateTicket];
+}
+
+async function verifyTicket(service: TicketService, expected: Ticket, ctx: ToolContext, action: string): Promise<ToolVerification> {
+  const stored = await service.getTicket(serviceCtx(ctx), expected.id);
+  const comparable: (keyof Ticket)[] = [
+    "id", "title", "description", "status", "assignee", "assigneeEmployeeId", "dueDate", "dueTime",
+  ];
+  if (expected.companyId !== ctx.actor.companyId || stored?.companyId !== ctx.actor.companyId ||
+      !comparable.every((key) => stored[key] === expected[key])) {
+    return { status: "uncertain", evidence: { summary: "The task update may have applied. I couldn't verify the saved ticket." } };
+  }
+  return { status: "verified", evidence: {
+    summary: `${action} ticket #${stored.id}.`,
+    ticketId: stored.id, dueDate: stored.dueDate, dueTime: stored.dueTime, status: stored.status,
+  } };
+}
+
+const OPENING_OFFSET = /\b(\d+(?:\.\d+)?|half an?|one|an?)\s*(minutes?|mins?|hours?|hrs?)\s+(before|after)\s+(?:(?:our |the )?(opening|closing)(?: time)?|we (open|close))\b(?!\s+(?:the|a|an)\b)/gi;
+const DATE_REFERENCE = /\b(?:(?:the )?day (?:after tomorrow|before yesterday)|today|tomorrow|tmrw|tonight|\d{4}-\d{2}-\d{2}|(?:(?:next|this coming|this|last|coming) )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b/gi;
+
+/** The requested offset is grounded in the current turn and uses the company's local hours. */
+async function relativeToOperatingHours(deps: TicketToolDeps, suggestedDate: string | null | undefined, ctx: ToolContext) {
+  if (ctx.source !== "agent" || !ctx.conversation) return undefined;
+  const text = ctx.conversation.userMessage;
+  const offsets = [...text.matchAll(OPENING_OFFSET)];
+  if (offsets.length === 0) return undefined;
+  if (offsets.length > 1) throw new ToolInputError("Which opening or closing time should this task be due relative to?");
+  const [, amount, unit, direction, event, shortEvent] = offsets[0];
+  const count = /^half/i.test(amount) ? 0.5 : /^(?:an?|one)$/i.test(amount) ? 1 : Number(amount);
+  const minutes = /^h/i.test(unit) ? count * 60 : count;
+  if (!Number.isSafeInteger(minutes) || minutes > 1440) {
+    throw new ToolInputError("Give a time offset of at most 24 hours, in whole minutes.");
+  }
+
+  const profile = await deps.companyProfile.getCompanyProfile(serviceCtx(ctx));
+  if (!profile) throw new ToolInputError("What time should the task be due? I couldn't find company operating hours.");
+  const today = dateInTimezone(ctx.now, profile.timezone);
+  const dates = new Set([...text.matchAll(DATE_REFERENCE)].flatMap(([phrase]) => {
+    const parsed = resolveRelativeDate(phrase, today);
+    return parsed ? [parsed.date] : [];
+  }));
+  if (dates.size > 1) throw new ToolInputError("Which day's opening or closing time should I use for the task?");
+  const date = dates.values().next().value ?? suggestedDate;
+  if (!date) throw new ToolInputError("Which day should the task be due?");
+  const hours = profile.operatingHours.find((entry) => entry.day === weekdayOf(date));
+  if (!hours?.open || !hours.close) {
+    throw new ToolInputError("What time should the task be due? There are no opening hours on file for that date.");
+  }
+
+  const opening = toMinutes(hours.open);
+  const closing = toMinutes(hours.close);
+  const anchor = /^open/i.test(event ?? shortEvent) ? opening : closing < opening ? closing + 1440 : closing;
+  const shifted = anchor + (direction.toLowerCase() === "before" ? -minutes : minutes);
+  const dayShift = Math.floor(shifted / 1440);
+  return { dueDate: addDays(date, dayShift), dueTime: fromMinutes(shifted - dayShift * 1440) };
 }
 
 function pickTicket(t: Ticket) {

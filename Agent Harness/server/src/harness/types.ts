@@ -1,4 +1,5 @@
 import type { ServiceHttpExchange } from "../contracts";
+import type { ApprovalRequest } from "./permissions";
 
 /**
  * Core harness types. Nothing in here knows about specific tools, business
@@ -52,6 +53,7 @@ export interface LLMRequest {
   messages: ChatMessage[];
   /** Omit or pass [] to force a plain-text answer. */
   tools?: LLMToolSpec[];
+  maxOutputTokens?: number;
   signal?: AbortSignal;
 }
 
@@ -91,6 +93,12 @@ export interface ToolContext {
   source: "agent" | "direct";
   turnId?: string;
   idempotencyKey?: string;
+  /** Unique, scoped key reserved by the executor for a mutating operation. */
+  operationKey?: string;
+  signal?: AbortSignal;
+  /** Trusted state for turns that have seen external or user-provided data. */
+  untrustedData?: boolean;
+  trustedCalculationValues?: number[];
   /** Set by an application after a human approves the exact parsed arguments. */
   confirmedProposal?: boolean;
   /** Original proposal time for interpreting relative dates in approved source text. */
@@ -116,6 +124,11 @@ export type ToolErrorType =
   | "permission_denied"
   | "not_found"
   | "conflict"
+  | "provider_unavailable"
+  | "timeout"
+  | "cancelled"
+  | "approval_required"
+  | "verification_failed"
   | "execution_error"
   /** Harness loop guard: duplicate call, per-turn limit, or an action blocked after reading web content. */
   | "call_limit";
@@ -125,8 +138,24 @@ export interface ValidationIssue {
   message: string;
 }
 
+export type ExecutionStatus = "succeeded" | "failed" | "partial" | "uncertain" | "awaiting_approval";
+
+export interface ToolVerification {
+  status: "verified" | "partial" | "uncertain" | "failed";
+  evidence: { summary?: string; [key: string]: unknown };
+}
+
+interface ExecutionEvidence {
+  status: ExecutionStatus;
+  attempts: number;
+  permission: "allowed" | "denied" | "unchecked";
+  verification?: ToolVerification;
+  approval?: ApprovalRequest;
+  replayed?: boolean;
+}
+
 export type ToolExecutionResult =
-  | {
+  ExecutionEvidence & ({
       ok: true;
       tool: string;
       /** Validated + parsed arguments actually passed to the tool. */
@@ -151,11 +180,11 @@ export type ToolExecutionResult =
       ignoredArguments?: string[];
       durationMs: number;
       httpTrace?: ServiceHttpExchange[];
-    };
+    });
 
 // ───────────── Tracing ─────────────
 
-type TraceBase = { seq: number; timestamp: string };
+type TraceBase = { seq: number; timestamp: string; correlationId?: string };
 
 export type TraceEventData =
   | { type: "user_message"; content: string }
@@ -170,7 +199,7 @@ export type TraceEventData =
       /** App-specific details (company name, profile status, ...). */
       info: Record<string, unknown>;
     }
-  | { type: "llm_request"; iteration: number; messageCount: number; tools: string[] }
+  | { type: "llm_request"; iteration: number; messageCount: number; tools: string[]; promptBytes?: number }
   | {
       type: "llm_response";
       iteration: number;
@@ -196,6 +225,10 @@ export type TraceEventData =
       resultKind?: string;
       ignoredArguments?: string[];
       durationMs: number;
+      status?: ExecutionStatus;
+      verification?: ToolVerification;
+      attempts?: number;
+      permission?: ExecutionEvidence["permission"];
     }
   | {
       type: "tool_error";
@@ -208,12 +241,16 @@ export type TraceEventData =
       issues?: ValidationIssue[];
       ignoredArguments?: string[];
       durationMs: number;
+      status?: ExecutionStatus;
+      verification?: ToolVerification;
+      attempts?: number;
+      permission?: ExecutionEvidence["permission"];
     }
   | { type: "tool_http"; iteration: number; callId: string; tool: string; exchange: ServiceHttpExchange }
   | { type: "max_iterations_reached"; iterations: number }
   | { type: "reply_guard"; reason: string; originalReply: string }
   | { type: "turn_replayed"; messageId: string }
-  | { type: "final_response"; content: string; totalDurationMs: number }
+  | { type: "final_response"; content: string; totalDurationMs: number; status?: ExecutionStatus }
   | { type: "error"; message: string };
 
 export type TraceEvent = TraceBase & TraceEventData;
@@ -227,9 +264,15 @@ export interface ToolResultSummary {
   output?: unknown;
   errorType?: ToolErrorType;
   error?: string;
+  status?: ExecutionStatus;
+  verification?: ToolVerification;
+  approval?: ApprovalRequest;
+  attempts?: number;
+  replayed?: boolean;
 }
 
 export interface AgentTurnResult {
+  requestDigest?: string;
   sessionId: string;
   turnId: string;
   /** Who the turn ran as (trusted identity). */
@@ -242,6 +285,7 @@ export interface AgentTurnResult {
   durationMs: number;
   /** True if the turn ended due to an unrecoverable error (e.g. LLM unreachable). */
   failed: boolean;
+  status?: ExecutionStatus;
   /** True when this result was returned from the idempotency cache (same messageId seen before). */
   replayed?: boolean;
 }

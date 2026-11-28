@@ -88,7 +88,7 @@ export class EngineHttpClient {
           ...extraHeaders,
         },
         body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(this.opts.timeoutMs ?? 10_000),
+        signal: AbortSignal.any([AbortSignal.timeout(this.opts.timeoutMs ?? 10_000), ...(ctx.signal ? [ctx.signal] : [])]),
       });
       text = await res.text();
     } catch (err) {

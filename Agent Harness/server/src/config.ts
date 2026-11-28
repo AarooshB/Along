@@ -91,6 +91,16 @@ export const config = {
   /** Seed files for the fictional demo companies (copied into SQLite on first run). */
   companiesDir: resolve(env.COMPANIES_DIR ?? "server/data/companies"),
   maxIterations: num(env.AGENT_MAX_ITERATIONS, 5),
+  dynamicToolSelection: bool(env.AGENT_TOOL_SELECTION, true),
+  business: {
+    enabled: bool(env.BUSINESS_ENABLED, false),
+    apiToken: env.BUSINESS_API_TOKEN || undefined,
+    companyPolicies: env.BUSINESS_TOOL_POLICIES,
+    email: env.BUSINESS_EMAIL === "mock" ? "mock" as const : "off" as const,
+    browser: env.BUSINESS_BROWSER === "playwright" ? "playwright" as const : env.BUSINESS_BROWSER === "fixture" ? "fixture" as const : "off" as const,
+    browserHosts: env.BUSINESS_BROWSER_HOSTS,
+    browserExecutable: env.BUSINESS_BROWSER_EXECUTABLE,
+  },
   /** Extra attempts for retryable LLM errors (connection refused, 5xx). */
   llmRetries: num(env.LLM_RETRIES, 1),
   /** "full": stored profile is rendered into every system prompt; "tool": model must call get_company_profile. */

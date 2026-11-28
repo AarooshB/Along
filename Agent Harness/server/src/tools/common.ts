@@ -9,6 +9,7 @@ export function serviceCtx(ctx: ToolContext): ServiceContext {
     actor: { userId: ctx.actor.userId, role: ctx.actor.role as Role, employeeId: ctx.actor.employeeId },
     requestId: ctx.turnId,
     idempotencyKey: ctx.idempotencyKey,
+    signal: ctx.signal,
     traceHttp: ctx.traceHttp,
   };
 }

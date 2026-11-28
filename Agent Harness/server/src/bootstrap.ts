@@ -9,6 +9,9 @@ import { companyIdSchema, timezoneSchema } from "./contracts/schemas";
 import { createContextBuilder } from "./context/contextBuilder";
 import { AgentHarness } from "./harness/agent";
 import { ToolRegistry } from "./harness/toolRegistry";
+import { PermissionPolicy, SqliteApprovalStore, parseCompanyPolicies } from "./harness/permissions";
+import { SqliteExecutionLedger } from "./harness/executionLedger";
+import { redactTrace } from "./harness/traceRedaction";
 import type { AgentTurnResult, LLMClient, SessionKey, TraceEvent } from "./harness/types";
 import { OllamaClient } from "./llm/ollamaClient";
 import { openDatabase, type DB } from "./local/db";
@@ -30,7 +33,8 @@ import { ImessageGateway } from "./channels/imessageGateway";
 import { SqliteStaffTextStore, type StaffTextStore } from "./channels/staffTexts";
 import { LongTermMemory } from "./memory";
 import { registerExternalTools, type ExternalOverrides } from "./tools/externalTools";
-import { routeExternal } from "./tools/externalRouting";
+import { missingBusinessOperand, routeExternal } from "./tools/externalRouting";
+import { createBusinessIntegrations, type BusinessIntegrations, type BusinessOverrides } from "./business";
 
 export interface ChatRequest {
   /** Authenticated user id (Photon: resolved from the sender's phone number; playground: a testing identity). */
@@ -61,6 +65,7 @@ export interface Runtime {
   staffTexts: StaffTextStore;
   /** Long-term memory (transcripts, consolidated facts, digests), or undefined when MEMORY=off. */
   memory?: LongTermMemory;
+  business?: BusinessIntegrations;
   /** Start the periodic consolidation timer (server only; tests call memory.consolidate()). */
   startMemoryJobs(): () => void;
   /** Present when the mock adapters are in use (playground-only features). */
@@ -82,11 +87,14 @@ export interface RuntimeOverrides {
   onTrace?: (sessionId: string, e: TraceEvent) => void;
   /** Consolidate memory automatically after each text (default: on, except under vitest). */
   memoryAutoConsolidate?: boolean;
+  /** Isolate tool selection from context compaction during evaluation. */
+  compactContext?: boolean;
   /** A dedicated manager process provisions a single explicit seed, or opens an existing DB. */
   companySeeds?: CompanySeed[];
   managerOnly?: boolean;
   /** Web provider / network fakes for tests and the offline evaluation. */
   external?: ExternalOverrides;
+  business?: BusinessOverrides;
 }
 
 export function createLocalServices(
@@ -164,7 +172,11 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
         log: config.traceLog ? (line) => console.log(`[memory] ${line}`) : undefined,
       })
     : undefined;
-  const registry = registerDefaultTools(new ToolRegistry(), services, {
+  const registry = registerDefaultTools(new ToolRegistry({
+    policy: new PermissionPolicy(parseCompanyPolicies(config.business?.companyPolicies)),
+    approvals: new SqliteApprovalStore(db),
+    ledger: new SqliteExecutionLedger(db),
+  }), services, {
     profileMode: config.profileContextMode,
     defaultTimezone: config.defaultTimezone,
     intake,
@@ -173,6 +185,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
   });
   // Optional tools: calculator, dates, and (when configured) web search / fetch / research.
   registerExternalTools(registry, services, config, overrides.external);
+  const business = config.business?.enabled ? createBusinessIntegrations(config.business, db, registry, clock, overrides.business) : undefined;
   for (const name of config.external.disabledTools) registry.unregister(name);
 
   const harness = new AgentHarness({
@@ -182,7 +195,13 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     maxIterations: config.maxIterations,
     maxToolCallsPerRound: overrides.managerOnly ? 4 : undefined,
     llmRetries: config.llmRetries,
-    checkToolReply: checkSchedulingReply,
+    checkToolReply: (reply, results, text) => {
+      const missing = missingBusinessOperand(text);
+      if (missing && !results.some((r) => r.tool === "sheet_query" && r.ok)) {
+        return { reply: `What was your ${missing}?`, reason: "requested the missing calculation operand" };
+      }
+      return checkSchedulingReply(reply, results, text);
+    },
     // Scheduling routing first (pasted threads, staff texts), then task texts (report / resolve).
     focusTools: (input) => focusScheduleTools(input) ?? focusTicketTools(input),
     // Unambiguous outside lookups (a URL, explicit research, pure arithmetic) run before the model.
@@ -190,6 +209,10 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     projectUserMessage: projectScheduleThread,
     // Budget serialized bytes conservatively and leave room for completion tokens.
     promptBudgetBytes: config.ollama.numCtx * 1.5,
+    maxOutputTokens: 1200,
+    dynamicToolSelection: config.dynamicToolSelection,
+    redactTraces: config.business?.enabled || overrides.managerOnly || config.adapters.action === "http" || config.adapters.memory === "http",
+    selectionHints: (actor) => local.profiles.selectionHints(actor.companyId),
     sessions: new SqliteSessionStore(db, 40, clock),
     buildContext: createContextBuilder({
       companyProfile: services.companyProfile,
@@ -198,6 +221,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
       employees: services.employees,
       memory,
       managerOnly: overrides.managerOnly,
+      compact: overrides.compactContext ?? config.dynamicToolSelection,
     }),
     onTrace: overrides.onTrace ?? (config.traceLog ? logTrace : undefined),
   });
@@ -231,6 +255,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     intake,
     harness,
     imessage,
+    business,
     staffTexts,
     memory,
     startMemoryJobs() {
@@ -340,7 +365,8 @@ export function applyContactOverrides(directory: LocalDirectory, spec: string): 
 
 /** Compact one-line-per-event console trace. */
 export function logTrace(sessionId: string, e: TraceEvent): void {
-  const tag = `[trace ${sessionId.slice(0, 12)} #${e.seq}]`;
+  e = redactTrace(e);
+  const tag = `[trace ${e.correlationId?.slice(0, 12) ?? "turn"} #${e.seq}]`;
   const short = (v: unknown, n = 300) => {
     const s = typeof v === "string" ? v : JSON.stringify(v);
     return s && s.length > n ? `${s.slice(0, n)}…` : s;
@@ -365,7 +391,7 @@ export function logTrace(sessionId: string, e: TraceEvent): void {
     case "llm_retry":
       return console.log(`${tag} llm retry #${e.attempt}: ${e.message}`);
     case "tool_http":
-      return console.log(`${tag} ${e.exchange.method} ${e.exchange.path} ${e.exchange.status ?? "failed"} in ${e.exchange.durationMs}ms`);
+      return console.log(`${tag} ${e.exchange.method} ${e.tool} ${e.exchange.status ?? "failed"} in ${e.exchange.durationMs}ms`);
     case "tool_call":
       return;
     case "tool_result":

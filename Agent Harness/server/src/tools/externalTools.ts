@@ -1,3 +1,4 @@
+import { serviceOutputs } from "./outputContracts";
 /**
  * Registers the optional external-knowledge and utility tools:
  *
@@ -73,7 +74,9 @@ export function registerExternalTools(
     const offer = tool.name === "web_search" && research && !ext.disabledTools.includes("research")
       ? offerWebSearchFollowUp
       : tool.offer ?? OFFER[tool.name];
-    registry.register({ ...tool, offer: ext.routing ? offer : undefined });
+    registry.register({ ...tool, outputSchema: tool.outputSchema ?? serviceOutputs[tool.name],
+      metadata: { category: tool.untrustedOutput ? "web" : "utility", access: tool.name === "date_time" ? "internal_read" : "public_read",
+        ...tool.metadata }, offer: ext.routing ? offer : undefined });
     registered.push(tool.name);
   }
   return { web: !!search || !!fetcher, registered };

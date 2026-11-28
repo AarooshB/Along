@@ -106,6 +106,10 @@ The Python tests cover the solver and FastAPI. Vitest starts a temporary solver,
 
 `calculate` and `date_time` work offline. For web research set one provider in `.env`: `TAVILY_API_KEY`, `BRAVE_API_KEY`, or `SEARXNG_URL` (self-hosted). `web_fetch` needs no key; `WEB=off` disables all web tools and `TOOLS_DISABLED=name,...` removes individual tools. Limits and the security model are in [external tools](docs/external-tools.md). Evaluate with `npx tsx scripts/benchmark-external.ts --variant after` (Ollama, fixture web).
 
+## Business integrations
+
+Set `BUSINESS_ENABLED=true` and `BUSINESS_API_TOKEN` in `.env` to add document generation (Markdown, TXT, DOCX, PDF, CSV, XLSX), file understanding, spreadsheets, and the Business panel in the playground. `BUSINESS_EMAIL=mock` adds a local mailbox. Sends wait for `APPROVE <token>`. `BUSINESS_BROWSER=fixture|playwright` adds the restricted browser. Everything stays off by default. See [business integrations](docs/business-integrations.md) and the [benchmark](bench/business/README.md) (`npx tsx scripts/benchmark-business.ts --mode selected --repeat 2`).
+
 ## Documentation
 
 - [Architecture and adapters](docs/architecture.md)
@@ -117,5 +121,6 @@ The Python tests cover the solver and FastAPI. Vitest starts a temporary solver,
 - [Manager conversation (routes, write policy, team schedules)](docs/manager-conversation.md)
 - [iMessage channel](docs/imessage-channel.md)
 - [Long-term memory](docs/memory.md)
+- [Business integrations (pipeline, permissions, providers)](docs/business-integrations.md)
 - [Live Qwen evaluation](docs/scheduling-evaluation.md)
 - [Progress and remaining limits](docs/progress.md)

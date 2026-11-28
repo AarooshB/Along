@@ -108,7 +108,7 @@ export function createWebTools(deps: WebToolDeps): ToolDefinition[] {
             throw new ToolInputError("The query only contained private details. Search with general keywords instead.");
           }
           try {
-            const r = await search.search(clean.query, { log: tracer(ctx, { query: clean.query }) });
+            const r = await search.search(clean.query, { signal: ctx.signal, log: tracer(ctx, { query: clean.query }) });
             return {
               query: clean.query,
               provider: r.provider,
@@ -154,7 +154,7 @@ export function createWebTools(deps: WebToolDeps): ToolDefinition[] {
         examples: [{ label: "Read a page", input: { url: "https://example.com/" } }],
         execute: async (input, ctx) => {
           try {
-            const page = await fetcher.fetch(input.url, { log: tracer(ctx, { url: withoutQuery(input.url) }) });
+            const page = await fetcher.fetch(input.url, { signal: ctx.signal, log: tracer(ctx, { url: withoutQuery(input.url) }) });
             return {
               url: page.url,
               finalUrl: page.finalUrl,
@@ -204,6 +204,7 @@ export function createWebTools(deps: WebToolDeps): ToolDefinition[] {
               location: company.location,
               businessType: company.businessType,
               sensitiveTerms: company.sensitiveTerms,
+              signal: ctx.signal,
               log: tracer(ctx, { question: input.question }),
             });
           } catch (err) {

@@ -47,6 +47,7 @@ export class OllamaClient implements LLMClient {
       options: {
         temperature: this.opts.temperature ?? 0.2,
         num_ctx: this.opts.numCtx ?? 16384,
+        ...(request.maxOutputTokens ? { num_predict: request.maxOutputTokens } : {}),
       },
     };
     if (request.tools && request.tools.length > 0) {
@@ -57,6 +58,7 @@ export class OllamaClient implements LLMClient {
     }
     if (this.sendThink) body.think = this.opts.think ?? false;
 
+    let providerCalls = 1;
     let res = await this.post("/api/chat", body, request.signal);
     // Older Ollama builds / non-thinking models may reject the `think` field: retry once without it.
     if (res.status === 400 && this.sendThink) {
@@ -64,6 +66,7 @@ export class OllamaClient implements LLMClient {
       if (/think/i.test(text)) {
         this.sendThink = false;
         delete body.think;
+        providerCalls++;
         res = await this.post("/api/chat", body, request.signal);
       } else {
         throw new LLMError(`Ollama returned 400: ${text}`, false);
@@ -78,6 +81,7 @@ export class OllamaClient implements LLMClient {
         const options = body.options as Record<string, unknown>;
         options.temperature = Math.min(1, ((options.temperature as number) ?? 0.2) + 0.5);
         options.seed = Date.now() % 100000;
+        providerCalls++;
         res = await this.post("/api/chat", body, request.signal);
         if (res.status === 500) {
           const again = await res.text();
@@ -105,20 +109,34 @@ export class OllamaClient implements LLMClient {
     } catch {
       throw new LLMError("Ollama returned a response that is not valid JSON", true);
     }
-    const content = stripThinking(data.message?.content ?? "");
-    let toolCalls: ToolCall[] = (data.message?.tool_calls ?? []).map((c, i) => ({
-      id: c.id ?? "",
-      name: c.function?.name ?? "",
-      arguments: c.function?.arguments ?? {},
+    if (!data?.message || typeof data.message.content !== "string") throw new LLMError("Ollama returned a malformed message.", true);
+    const content = stripThinking(data.message.content);
+    const native = data.message.tool_calls ?? [];
+    if (!Array.isArray(native) || native.some((call) => !call || typeof call.function?.name !== "string" || !call.function.name.trim())) {
+      throw new LLMError("Ollama returned a malformed tool call batch. Generate one named tool call.", true);
+    }
+    let toolCalls: ToolCall[] = native.map((call) => ({
+      id: typeof call.id === "string" ? call.id : "", name: call.function.name, arguments: call.function.arguments ?? {},
     }));
-    // Fallback: some small models emit Qwen-style <tool_call>{...}</tool_call> text
-    // that Ollama's parser didn't catch.
     let finalContent = content;
-    if (toolCalls.length === 0) {
+    if (!toolCalls.length) {
       const parsed = parseInlineToolCalls(content);
-      if (parsed.calls.length > 0) {
+      if (/<\/?tool_call>/i.test(parsed.rest)) throw new LLMError("Incomplete tool call. Generate a complete JSON call.", true);
+      if (parsed.calls.length) {
         toolCalls = parsed.calls;
         finalContent = parsed.rest;
+      } else if (request.tools?.length) {
+        // A bare JSON call is accepted only when it names a tool offered on this request.
+        const json = content.replace(/^\x60{3}(?:json)?\s*([\s\S]*?)\s*\x60{3}$/i, "$1");
+        if (json.startsWith("{") && json.endsWith("}")) {
+          try {
+            const call = JSON.parse(json);
+            if (Object.hasOwn(call, "arguments") && request.tools.some((tool) => tool.name === call.name)) {
+              toolCalls = [{ id: "", name: call.name, arguments: call.arguments }];
+              finalContent = "";
+            }
+          } catch { /* A plain-text response can contain JSON examples. */ }
+        }
       }
     }
 
@@ -127,6 +145,7 @@ export class OllamaClient implements LLMClient {
       toolCalls,
       meta: {
         model: data.model,
+        providerCalls,
         promptTokens: data.prompt_eval_count,
         outputTokens: data.eval_count,
         totalDurationMs: data.total_duration ? Math.round(data.total_duration / 1e6) : undefined,

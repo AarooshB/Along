@@ -128,7 +128,8 @@ export function managerActions(rt: Runtime, profile: CompanyProfile, text: strin
   let selfId: string | undefined;
   const authorize: ToolAuthorization = async (tool, input, ctx) => {
     selfId = ctx.actor.employeeId;
-    if (!tool.mutating) return;
+    // Business tools use the registry's tenant policy, user-text grounding, and approval checks.
+    if (!tool.mutating || tool.metadata?.business) return;
     if (!PROPOSABLE_TOOLS.has(tool.name) && !TASK_TOOLS.has(tool.name)) {
       throw new ToolPermissionError("This action is unavailable in the manager conversation.");
     }

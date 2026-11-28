@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
 import type { Runtime } from "../bootstrap";
+import { canReadArtifacts, sendArtifact } from "../adapters/http/businessArtifacts";
 import type { Actor } from "../contracts";
 import type { AgentTurnResult, ChatMessage, ToolExecutionResult } from "../harness/types";
 import { PHOTON_MANAGER_CHANNEL } from "../memory";
@@ -109,6 +110,24 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
     res.json({ conversationId: store.conversationId(), messages });
   });
 
+  const business = rt.business;
+  if (business) {
+    app.get("/api/manager/artifacts", async (_req, res) => {
+      const { actor } = await resolveManager();
+      if (!canReadArtifacts(rt, actor, SESSION_ID, "file_list")) {
+        return void res.status(403).json({ error: "This identity cannot read business artifacts." });
+      }
+      res.json(business.workspace.list(actor));
+    });
+    app.get("/api/manager/artifacts/:id", async (req, res) => {
+      const { actor } = await resolveManager();
+      if (!canReadArtifacts(rt, actor, SESSION_ID, "file_read")) {
+        return void res.status(403).json({ error: "This identity cannot read business artifacts." });
+      }
+      sendArtifact(res, business.workspace, actor, req.params.id);
+    });
+  }
+
   app.post("/api/manager/messages", async (req, res) => {
     const parsed = messageSchema.safeParse(req.body);
     if (!parsed.success) return void res.status(400).json({ code: "invalid_message", error: "Invalid manager message." });
@@ -170,8 +189,7 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
         // Old refusals in history teach the model to refuse again; it never sees them.
         viewHistory: (message) => message.role === "assistant" && REFUSAL.test(message.content) ? undefined : message,
         saveTurn: (raw, messages) => {
-          // Last step for every model reply: the same voice as the code routes (voice.ts).
-          const reply = speak(raw.reply);
+          const reply = managerReply(rt, raw);
           const result = { ...raw, reply };
           const last = messages.map((message) => message.role).lastIndexOf("assistant");
           const spoken = last < 0 ? messages : messages.map((message, i) => i === last ? { ...message, content: reply } : message);
@@ -182,7 +200,7 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
         const safeResult = { ...result, reply: FAILED };
         return void res.json(finish(actor, input, id, "failed", FAILED, { result: safeResult }));
       }
-      return void res.json({ reply: speak(result.reply), status: "completed", executionId: id, replayed: false });
+      return void res.json({ reply: managerReply(rt, result), status: "completed", executionId: id, replayed: false });
     } finally {
       activeExecutions.delete(id);
     }
@@ -201,8 +219,10 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
 }
 
 
-function speak(reply: string): string {
-  return humanize(friendlyTimes(reply));
+function managerReply(rt: Runtime, result: AgentTurnResult): string {
+  // Preserve the exact business preview and the evidence rendered by the execution pipeline.
+  if (result.toolResults.some(({ tool }) => rt.registry.get(tool)?.metadata.business)) return result.reply;
+  return humanize(friendlyTimes(result.reply));
 }
 
 function isRunning(receipt: Receipt): boolean {

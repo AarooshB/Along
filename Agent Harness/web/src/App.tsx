@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { redactTrace } from "../../server/src/harness/traceRedaction";
 import {
   api,
+  PlaygroundAccessError,
+  setPlaygroundAccessToken,
   type Actor,
   type CompanySummary,
   type Health,
@@ -43,16 +46,21 @@ export function App() {
   const [turns, setTurns] = useState<TraceTurn[]>([]);
   const [busy, setBusy] = useState(false);
   const [health, setHealth] = useState<Health | null>(null);
+  const [accessIssue, setAccessIssue] = useState<PlaygroundAccessError | null>(null);
+  const [accessRevision, setAccessRevision] = useState(0);
   const [tools, setTools] = useState<ToolInfo[]>([]);
   const [schedule, setSchedule] = useState<ScheduleResult | null>(null);
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [profile, setProfile] = useState<ProfileResponse | null>(null);
   const [middleTab, setMiddleTab] = useState<"trace" | "runner" | "scenarios">("trace");
   const [flash, setFlash] = useState<string | null>(null);
+  const [artifactRefresh, setArtifactRefresh] = useState(0);
   const [scenarioRuns, setScenarioRuns] = useState<Record<string, ScenarioRun>>({});
 
   const actor = identities.find((i) => i.userId === userId) ?? null;
   const company = companies.find((c) => c.companyId === actor?.companyId) ?? null;
+  const connected = health !== null;
+  const protectTrace = health?.businessEnabled === true;
   const scopedSchedule = schedule?.companyId === actor?.companyId ? schedule : null;
   const scopedTurns = turns.filter((turn) => turn.userId === userId);
   const companyIdentities = useMemo(
@@ -79,15 +87,18 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    api.health().then(setHealth).catch(() => setHealth(null));
-    api.tools().then(setTools).catch(() => {});
-    loadDirectory()
-      .then((ids) => {
-        if (!ids.some((i) => i.userId === userId) && ids[0]) setUserId(ids[0].userId);
-      })
-      .catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    api.health().then((result) => {
+      setHealth(result);
+      setAccessIssue(null);
+      api.tools().then(setTools).catch(() => {});
+      loadDirectory().then((ids) => {
+        if (!ids.some((i) => i.userId === activeUser.current) && ids[0]) setUserId(ids[0].userId);
+      }).catch(() => {});
+    }).catch((err: unknown) => {
+      setHealth(null);
+      setAccessIssue(err instanceof PlaygroundAccessError ? err : null);
+    });
+  }, [accessRevision, loadDirectory]);
 
   // Switching identity (and therefore possibly company) starts a fresh conversation
   // and reloads every panel for that identity's company.
@@ -102,13 +113,13 @@ export function App() {
     setSchedule(null);
     setTickets([]);
     setProfile(null);
-    refreshData(userId);
-  }, [userId, refreshData]);
+    if (connected) refreshData(userId);
+  }, [userId, refreshData, connected]);
 
   // Texts (iMessage studio or a real phone) change tickets and drafts on the server: reload on every view switch.
   useEffect(() => {
-    refreshData(activeUser.current);
-  }, [view, refreshData]);
+    if (connected) refreshData(activeUser.current);
+  }, [view, refreshData, connected]);
 
   function switchCompany(companyId: string) {
     const ids = identities.filter((i) => i.companyId === companyId);
@@ -159,8 +170,8 @@ export function App() {
           id: crypto.randomUUID(),
           source: "chat",
           userId: asUser,
-          label: text,
-          who: `${result.actor.displayName} @ ${company?.businessName ?? result.actor.companyId}`,
+          label: protectTrace ? `Request ${result.turnId.slice(0, 8)}` : text,
+          who: protectTrace ? result.actor.role : `${result.actor.displayName} @ ${company?.businessName ?? result.actor.companyId}`,
           events: result.trace ?? [],
           at: new Date(),
           durationMs: result.durationMs,
@@ -214,8 +225,8 @@ export function App() {
           id: crypto.randomUUID(),
           source: "chat",
           userId,
-          label: `iMessage: ${text}`,
-          who: `${turn.actor.displayName} @ ${company?.businessName ?? turn.actor.companyId} (by text)`,
+          label: protectTrace ? `iMessage request ${turn.turnId.slice(0, 8)}` : `iMessage: ${text}`,
+          who: protectTrace ? turn.actor.role : `${turn.actor.displayName} @ ${company?.businessName ?? turn.actor.companyId} (by text)`,
           events: turn.trace ?? [],
           at: new Date(),
           durationMs: turn.durationMs,
@@ -247,6 +258,10 @@ export function App() {
             resultKind: result.resultKind,
             ignoredArguments: result.ignoredArguments,
             durationMs: result.durationMs,
+            status: result.status,
+            verification: result.verification,
+            attempts: result.attempts,
+            permission: result.permission,
           }
         : {
             seq: (result.httpTrace?.length ?? 0) + 2,
@@ -260,6 +275,10 @@ export function App() {
             input: result.input,
             issues: result.issues,
             durationMs: result.durationMs,
+            status: result.status,
+            verification: result.verification,
+            attempts: result.attempts,
+            permission: result.permission,
           },
     ];
     setTurns((t) => [
@@ -268,8 +287,8 @@ export function App() {
         source: "direct",
         userId,
         label: `${tool} → HTTP ${status}`,
-        who: `${actor?.displayName ?? userId} @ ${company?.businessName ?? ""}`,
-        events,
+        who: protectTrace ? actor?.role ?? "operator" : `${actor?.displayName ?? userId} @ ${company?.businessName ?? ""}`,
+        events: protectTrace ? events.map(redactTrace) : events,
         at: new Date(),
         durationMs: result.durationMs,
       },
@@ -291,6 +310,11 @@ export function App() {
       alert(String(err));
     }
   }
+
+  if (accessIssue) return <PlaygroundAccess issue={accessIssue} onAccess={(value) => {
+    setPlaygroundAccessToken(value);
+    setAccessRevision((attempt) => attempt + 1);
+  }} />;
 
   return (
     <div className="app">
@@ -411,7 +435,11 @@ export function App() {
             tickets={tickets}
             profile={profile}
             flash={flash}
-            onRefresh={() => refreshData(userId)}
+            artifactRevision={protectTrace ? `${scopedTurns[0]?.id ?? ""}:${artifactRefresh}` : undefined}
+            onRefresh={() => {
+              refreshData(userId);
+              if (protectTrace) setArtifactRefresh((revision) => revision + 1);
+            }}
             onSaveProfile={async (p) => {
               const saved = await api.saveProfile(userId, p);
               setProfile(saved);
@@ -422,6 +450,28 @@ export function App() {
         </section>
       </main>}
     </div>
+  );
+}
+
+function PlaygroundAccess({ issue, onAccess }: { issue: PlaygroundAccessError; onAccess: (token: string) => void }) {
+  const [token, setToken] = useState("");
+  return (
+    <main className="access-gate panel">
+      <h1>Agent Harness Playground</h1>
+      {issue.code === "business_api_unconfigured" ? <p>{issue.message}</p> : (
+        <form onSubmit={(event) => {
+          event.preventDefault();
+          if (token.trim()) onAccess(token);
+          setToken("");
+        }}>
+          <label className="field">
+            <span>Playground access token</span>
+            <input type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} required />
+          </label>
+          <button type="submit" disabled={!token.trim()}>Open playground</button>
+        </form>
+      )}
+    </main>
   );
 }
 

@@ -10,9 +10,9 @@ import { callTools, MockLLMClient, say } from "../src/llm/mockLlmClient";
 import { COMPANIES, lastTool, NEXT_MONDAY, testRuntime, USERS } from "./helpers";
 
 describe("B tools offered to the model depend on the identity's role", () => {
-  it("managers see all business tools; employees do not see schedule generation or profile editing", async () => {
+  it("the unranked mode still excludes tools unavailable to the actor", async () => {
     const llm = new MockLLMClient([say("hi"), say("hi")]);
-    const rt = testRuntime(llm);
+    const rt = testRuntime(llm, { config: { dynamicToolSelection: false } });
     await rt.chat({ userId: USERS.cafeManager, sessionId: "m", message: "hi" });
     await rt.chat({ userId: USERS.cafeEmployee, sessionId: "e", message: "hi" });
     expect(llm.requests[0].tools?.map((t) => t.name).sort()).toEqual(
@@ -21,6 +21,16 @@ describe("B tools offered to the model depend on the identity's role", () => {
     expect(llm.requests[1].tools?.map((t) => t.name).sort()).toEqual(
       ["create_ticket", "get_company_profile", "get_schedule", "list_tickets", "search_memory", "update_ticket"],
     );
+  });
+
+  it("keeps unrelated tools out of acknowledgements and schedule questions", async () => {
+    const llm = new MockLLMClient([say("Hi"), say("I can check the schedule")]);
+    const rt = testRuntime(llm);
+    await rt.chat({ userId: USERS.cafeManager, sessionId: "s", message: "Hey!" });
+    await rt.chat({ userId: USERS.cafeManager, sessionId: "s", message: "Who is working the weekend shift?" });
+    expect(llm.requests[0].tools).toEqual([]);
+    expect(llm.requests[1].tools?.map((t) => t.name)).toContain("get_schedule");
+    expect(llm.requests[1].tools?.map((t) => t.name)).not.toContain("create_ticket");
   });
 });
 

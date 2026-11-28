@@ -1,7 +1,7 @@
 /**
  * Code routes for the manager conversation, tried in order before the model.
  *
- *   1. confirmation   "CONFIRM 1A2B3C4D" / "CANCEL …" for a pending profile edit
+ *   1. confirmation   "APPROVE …" for a business action or "CONFIRM …" for a profile edit
  *   2. preference     "Remember that we prioritize weekend sessions"
  *   3. taskRead       "What tasks do I have?"                    (reads.ts)
  *   4. scheduleRead   "What's the schedule?" "Who's working Sat?" (reads.ts)
@@ -16,6 +16,7 @@
  */
 import type { Runtime } from "../bootstrap";
 import type { Actor, CompanyProfile, ScheduleResult, Ticket } from "../contracts";
+import { parseToolApprovalCommand, resolveToolApproval } from "../harness/approvalCommands";
 import type { ToolExecutionResult } from "../harness/types";
 import { extractManagerPreference, PHOTON_MANAGER_CHANNEL } from "../memory";
 import { dateInTimezone } from "../util/dates";
@@ -60,6 +61,13 @@ export function sourceId(messageId: string): string {
 const directContext = (turn: Turn) => ({
   actor: turn.actor, sessionId: SESSION_ID, source: "direct" as const, now: turn.rt.clock(), turnId: turn.id,
 });
+
+const businessApproval: Route = async (turn) => {
+  const command = parseToolApprovalCommand(turn.text);
+  if (!command || !turn.rt.config.business?.enabled) return undefined;
+  const outcome = await resolveToolApproval(turn.rt.registry, command, directContext(turn));
+  return { reply: outcome.reply, status: outcome.state === "failed" ? "failed" : "completed", toolResult: outcome.toolResult };
+};
 
 const confirmation: Route = async (turn) => {
   const { rt, store, actor, id, text } = turn;
@@ -223,13 +231,24 @@ const acknowledgement: Route = async ({ text, lastAssistantText }) => {
   return undefined;
 };
 
-const ROUTES: Route[] = [confirmation, preference, taskRead, scheduleRead, taskWrite, teamSchedule, appointment, acknowledgement];
+const EXACT_ROUTES: Route[] = [businessApproval, confirmation, preference];
+const LEGACY_ROUTES: Route[] = [taskRead, scheduleRead, taskWrite, teamSchedule, appointment, acknowledgement];
+const EXPLICIT_TASK = /^(?:(?:please|hey|also)[,\s]+)*(?:(?:can|could|would|will) you\s+)?(?:remind me\b|(?:add|create|make|set|put)\s+(?:(?:a|an|another|new)\s+)*(?:task|ticket|reminder|to-?do)\b|(?:task|ticket|reminder|to-?do)\s*[:\-–])/i;
+
+function requestsBusinessWorkflow({ rt, text }: Turn): boolean {
+  if (!rt.config.business?.enabled || EXPLICIT_TASK.test(text.trim())) return false;
+  return rt.registry.names().some((name) => {
+    const tool = rt.registry.get(name);
+    return tool?.metadata.business && tool.intent?.(text);
+  });
+}
 
 /** The first code route that answers this turn, or undefined to use the model. */
 export async function routeInCode(turn: Turn): Promise<RouteResult | undefined> {
-  for (const route of ROUTES) {
+  const routes = requestsBusinessWorkflow(turn) ? EXACT_ROUTES : [...EXACT_ROUTES, ...LEGACY_ROUTES];
+  for (const route of routes) {
     const result = await route(turn);
-    if (result) return { ...result, reply: humanize(friendlyTimes(result.reply)) };
+    if (result) return route === businessApproval ? result : { ...result, reply: humanize(friendlyTimes(result.reply)) };
   }
   return undefined;
 }

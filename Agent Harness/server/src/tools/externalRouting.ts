@@ -63,6 +63,9 @@ export const offerWebSearchFollowUp = ({ recentTools, text }: { text: string; re
 export const offerWebSearch = offerResearch;
 export const offerWebFetch = ({ text, recentTools }: { text: string; recentTools: string[] }) =>
   URL_IN_TEXT.test(text) || (usedWeb(recentTools) && !INTERNAL.test(text));
+export function missingBusinessOperand(text: string): string | undefined {
+  return /\b\d[\d.,]*\s*(?:%|percent)\s+of\s+(?:our|my|the company'?s)\s+((?:(?:monthly|weekly|annual|quarterly|yearly|net|gross)\s+)*(?:revenue|sales|profit|expenses))\s*[?.!]*$/i.exec(text)?.[1];
+}
 export const offerCalculator = ({ text, recentTools }: { text: string; recentTools: string[] }) =>
   MATH.test(text) || recentTools.includes("calculate");
 export const offerDateTime = ({ text, recentTools }: { text: string; recentTools: string[] }) =>
@@ -80,6 +83,7 @@ export const OFFER: Record<string, (turn: { text: string; recentTools: string[] 
 /** Pre-route at most one call for an unambiguous request. */
 export function routeExternal({ text, offeredTools }: { text: string; offeredTools: string[] }): RoutedCall[] | undefined {
   const offered = (t: string) => offeredTools.includes(t);
+  if (offered("browser_open") && /\b(?:browser|form|interactive elements)\b/i.test(text)) return undefined;
   const url = URL_IN_TEXT.exec(text)?.[0].replace(/[.,;:!?)\]]+$/, "");
   const onlyLink = !!url && text.replace(URL_IN_TEXT, "").trim().length < 15;
   if (url && offered("web_fetch") && (onlyLink || READ_VERB.test(text))) return [{ name: "web_fetch", arguments: { url } }];

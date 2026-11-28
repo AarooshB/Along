@@ -11,10 +11,12 @@ export function ToolRunner(props: {
   const [name, setName] = useState("");
   const [text, setText] = useState("{}");
   const [parseError, setParseError] = useState<string | null>(null);
+  const [approvalNotice, setApprovalNotice] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const [last, setLast] = useState<{ status: number; result: ToolExecutionResult } | null>(null);
 
   const tool = props.tools.find((t) => t.name === name);
+  const approval = last?.result.approval;
 
   useEffect(() => {
     if (!name && props.tools[0]) selectTool(props.tools[0]);
@@ -25,10 +27,12 @@ export function ToolRunner(props: {
     setName(t.name);
     setText(JSON.stringify(t.examples[0]?.input ?? {}, null, 2));
     setParseError(null);
+    setApprovalNotice(null);
     setLast(null);
   }
 
   async function run() {
+    if (running || tool?.available === false) return;
     let args: unknown;
     try {
       args = JSON.parse(text || "{}");
@@ -38,11 +42,30 @@ export function ToolRunner(props: {
       return;
     }
     setRunning(true);
+    setApprovalNotice(null);
     try {
       if (!props.actor) throw new Error("Choose a testing identity first");
       const { status, body } = await api.callTool(props.actor.userId, name, args);
       setLast({ status, result: body });
       props.onResult(name, args, status, body);
+    } catch (err) {
+      setParseError(String(err));
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  async function decideApproval(action: "APPROVE" | "CANCEL") {
+    if (!approval || !props.actor || running) return;
+    setRunning(true);
+    setParseError(null);
+    try {
+      const { status, body } = await api.decideToolApproval(props.actor.userId, action, approval.token);
+      if (!body.reply) throw new Error(body.error ?? `HTTP ${status}`);
+      setApprovalNotice(body.reply);
+      const result = body.toolResult;
+      setLast(result ? { status, result } : null);
+      if (result) props.onResult(result.tool, result.input, status, result);
     } catch (err) {
       setParseError(String(err));
     } finally {
@@ -71,6 +94,7 @@ export function ToolRunner(props: {
             <span className="bad-text"> · this identity will be denied</span>
           )}
           {tool.mutating && <span className="muted"> · changes data</span>}
+          {tool.available === false && <span className="bad-text"> · provider unavailable</span>}
         </p>
       )}
 
@@ -106,18 +130,27 @@ export function ToolRunner(props: {
       </label>
       {parseError && <div className="error-box">{parseError}</div>}
       <div className="row">
-        <button onClick={run} disabled={!name || running}>
+        <button onClick={run} disabled={!name || running || tool?.available === false}>
           {running ? "Running…" : "Run tool"}
         </button>
         <span className="muted small">⌘/Ctrl + Enter · POST /api/tools/{name}</span>
       </div>
 
+      {approvalNotice && <div role="status">{approvalNotice}</div>}
       {last && (
-        <div className={`runner-result ${last.result.ok ? "ok" : "bad"}`}>
+        <div className={`runner-result ${approval ? "" : last.result.ok ? "ok" : "bad"}`}>
           <div>
             <b>HTTP {last.status}</b> ·{" "}
-            {last.result.ok ? "ok" : `${last.result.errorType}: ${last.result.message}`}
+            {approval ? "Awaiting approval" : last.result.ok ? "ok" : `${last.result.errorType}: ${last.result.message}`}
           </div>
+          {approval && <>
+            <p>{approval.summary}</p>
+            <p className="small muted">Expires at {new Date(approval.expiresAt).toLocaleTimeString()}</p>
+            <div className="row">
+              <button onClick={() => void decideApproval("APPROVE")} disabled={running}>Approve</button>
+              <button className="link" onClick={() => void decideApproval("CANCEL")} disabled={running}>Cancel</button>
+            </div>
+          </>}
           {last.result.ok && <Json label="output" value={last.result.output} open />}
           {!last.result.ok && last.result.issues && <Json label="issues" value={last.result.issues} open />}
         </div>

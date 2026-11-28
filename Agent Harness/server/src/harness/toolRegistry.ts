@@ -1,13 +1,36 @@
+import { requestedWrite } from "./toolSelection";
+import { randomUUID } from "node:crypto";
 import type { ServiceHttpExchange } from "../contracts";
 import { z } from "zod";
+import { MemoryExecutionLedger, operationDigest, type ExecutionLedger } from "./executionLedger";
+import { PermissionPolicy, type ApprovalStore, type ToolPolicy } from "./permissions";
 import type {
+  ExecutionStatus,
   HarnessActor,
   LLMToolSpec,
   ToolContext,
   ToolErrorType,
   ToolExecutionResult,
+  ToolVerification,
   ValidationIssue,
 } from "./types";
+
+export type ToolSource = "web" | "browser" | "file" | "email" | "spreadsheet";
+
+export interface ToolMetadata extends ToolPolicy {
+  category: string;
+  timeoutMs: number;
+  /** Additional attempts after a transient read failure. */
+  readRetries: number;
+  /** Relative execution budget units. Network and intensive tools cost more. */
+  cost: number;
+  business: boolean;
+  source?: ToolSource;
+  /** Natural-language synonyms for ranking. */
+  keywords?: readonly string[];
+  /** Include in deterministic selection. Legacy extension tools opt in. */
+  selectable: boolean;
+}
 
 /**
  * A tool the agent can call. Register new ones with `registry.register(defineTool({...}))`;
@@ -25,7 +48,20 @@ export interface ToolDefinition<TInput = any, TOutput = any> {
    */
   agentInputSchema?: z.ZodType<Partial<TInput>>;
   outputSchema?: z.ZodType<TOutput>;
+  metadata?: Partial<ToolMetadata>;
+  available?(): boolean;
+  /** Trusted user text only. Strong match for selection and authorization of business writes. */
+  intent?(text: string): boolean;
   execute(input: TInput, ctx: ToolContext): Promise<TOutput> | TOutput;
+  /** Deterministic numeric operands available to subsequent calculation tools. */
+  calculationValues?(output: TOutput): number[];
+  verify?(input: TInput, output: TOutput, ctx: ToolContext): ToolVerification | Promise<ToolVerification>;
+  /** Look up an earlier write by its operation key. This hook may only read. */
+  recover?(input: TInput, ctx: ToolContext): TOutput | undefined | Promise<TOutput | undefined>;
+  /** Optional provider-scoped stable operation identity, such as an immutable email draft ID. */
+  idempotencyKey?(input: TInput): string;
+  onReplay?(output: TOutput): TOutput;
+  approvalSummary?(input: TInput, ctx: ToolContext): string | Promise<string>;
   /**
    * Optional: what the model sees as the tool result. Defaults to JSON.stringify(output).
    * Use it to give a small model a compact summary while the UI/trace keeps the full output.
@@ -60,6 +96,8 @@ export interface ToolDefinition<TInput = any, TOutput = any> {
    */
   repairArgs?: (args: unknown) => unknown;
 }
+
+export type RegisteredTool = ToolDefinition & { metadata: ToolMetadata; outputSchema: z.ZodType };
 
 /** Common small-model argument slips: null for "not given", numbers sent as strings. */
 export function repairLooseArgs(numberFields: string[] = []) {
@@ -140,10 +178,21 @@ const ERROR_CODE_MAP: Record<string, ToolErrorType> = {
   conflict: "conflict",
   permission_denied: "permission_denied",
   not_found: "not_found",
+  unavailable: "provider_unavailable",
 };
 
 export class ToolRegistry {
-  private readonly tools = new Map<string, ToolDefinition>();
+  private readonly tools = new Map<string, RegisteredTool>();
+  private readonly modelSpecs = new Map<string, LLMToolSpec>();
+  private readonly policy: PermissionPolicy;
+  private readonly approvals: ApprovalStore | undefined;
+  private readonly ledger: ExecutionLedger;
+
+  constructor(options: { policy?: PermissionPolicy; approvals?: ApprovalStore; ledger?: ExecutionLedger } = {}) {
+    this.policy = options.policy ?? new PermissionPolicy();
+    this.approvals = options.approvals;
+    this.ledger = options.ledger ?? new MemoryExecutionLedger();
+  }
 
   register(tool: ToolDefinition): this {
     if (!TOOL_NAME.test(tool.name)) {
@@ -152,13 +201,41 @@ export class ToolRegistry {
     if (this.tools.has(tool.name)) {
       throw new Error(`Tool "${tool.name}" is already registered.`);
     }
-    this.tools.set(tool.name, tool);
+    const metadata: ToolMetadata = {
+      category: "general",
+      access: tool.mutating ? "business_write" : tool.untrustedOutput ? "public_read" : "internal_read",
+      effect: tool.mutating ? "local_write" : "none",
+      approval: "never",
+      timeoutMs: 30_000,
+      readRetries: 0,
+      cost: 1,
+      business: false,
+      selectable: false,
+      ...(tool.untrustedOutput ? { source: "web" as const } : {}),
+      ...tool.metadata,
+    };
+    const outputSchema = tool.outputSchema ?? z.unknown();
+    if (metadata.business && (!tool.outputSchema || (metadata.effect !== "none" && (!tool.verify || !tool.intent)))) {
+      throw new Error(`Business tool ${tool.name} needs an output schema and every write needs intent and verification.`);
+    }
+    if (!Number.isFinite(metadata.timeoutMs) || metadata.timeoutMs <= 0 || metadata.timeoutMs > 120_000 ||
+        !Number.isInteger(metadata.readRetries) || metadata.readRetries < 0 || metadata.readRetries > 2 ||
+        !Number.isFinite(metadata.cost) || metadata.cost <= 0) {
+      throw new Error(`Invalid execution limits for ${tool.name}.`);
+    }
+    const registered = { ...tool, outputSchema, mutating: metadata.effect !== "none", metadata };
+    this.modelSpecs.set(tool.name, {
+      name: tool.name,
+      description: tool.description,
+      parameters: toJsonSchema(tool.agentInputSchema ?? tool.inputSchema),
+    });
+    this.tools.set(tool.name, registered);
     return this;
   }
 
   /** Replace an existing registration (useful when swapping in a real engine at runtime). */
   replace(tool: ToolDefinition): this {
-    this.tools.delete(tool.name);
+    this.unregister(tool.name);
     return this.register(tool);
   }
 
@@ -166,7 +243,7 @@ export class ToolRegistry {
     return this.tools.has(name);
   }
 
-  get(name: string): ToolDefinition | undefined {
+  get(name: string): RegisteredTool | undefined {
     return this.tools.get(name);
   }
 
@@ -188,6 +265,7 @@ export class ToolRegistry {
 
   /** Remove a tool (TOOLS_DISABLED). Returns true if it was registered. */
   unregister(name: string): boolean {
+    this.modelSpecs.delete(name);
     return this.tools.delete(name);
   }
 
@@ -195,28 +273,43 @@ export class ToolRegistry {
     return [...this.tools.keys()];
   }
 
-  isAllowed(name: string, actor: Pick<HarnessActor, "role">): boolean {
+  isAllowed(name: string, actor: Pick<HarnessActor, "role"> & Partial<HarnessActor>, sessionId?: string): boolean {
     const tool = this.tools.get(name);
-    return !!tool && (!tool.allowedRoles || tool.allowedRoles.includes(actor.role));
+    return !!tool && (!tool.allowedRoles || tool.allowedRoles.includes(actor.role)) &&
+      (!tool.metadata.business || !sessionId?.startsWith("imessage:")) && this.policy.allows(name, tool.metadata, actor);
+  }
+
+  allowsAccess(name: string, policy: ToolPolicy, actor: HarnessActor): boolean {
+    return this.policy.allows(name, policy, actor);
+  }
+
+  canFollowUntrusted(name: string, actor: HarnessActor, text: string): boolean {
+    const tool = this.tools.get(name);
+    if (!tool?.metadata.business || !requestedWrite(text, tool.intent)) return false;
+    return tool.metadata.effect === "local_draft" || this.policy.requiresApproval(name, tool.metadata, actor);
   }
 
   /** Names of the tools this actor may use (and the ones they may not). */
-  partition(actor: Pick<HarnessActor, "role">): { allowed: string[]; denied: string[] } {
+  partition(actor: Pick<HarnessActor, "role"> & Partial<HarnessActor>, sessionId?: string): { allowed: string[]; denied: string[] } {
     const allowed: string[] = [];
     const denied: string[] = [];
-    for (const name of this.tools.keys()) (this.isAllowed(name, actor) ? allowed : denied).push(name);
+    for (const name of this.tools.keys()) (this.isAllowed(name, actor, sessionId) ? allowed : denied).push(name);
     return { allowed, denied };
   }
 
   /** Tool descriptions for the LLM, limited to what `actor` may use (all tools if no actor). */
-  toLLMTools(actor?: Pick<HarnessActor, "role">): LLMToolSpec[] {
-    return [...this.tools.values()]
-      .filter((t) => !actor || this.isAllowed(t.name, actor))
-      .map((t) => ({
-        name: t.name,
-        description: t.description,
-        parameters: toJsonSchema(t.agentInputSchema ?? t.inputSchema),
-      }));
+  toLLMTools(actor?: Pick<HarnessActor, "role"> & Partial<HarnessActor>, selected?: readonly string[]): LLMToolSpec[] {
+    return (selected ?? this.names()).filter((name) => (!actor || this.isAllowed(name, actor)) && this.isAvailable(name))
+      .map((name) => this.modelSpecs.get(name)!);
+  }
+
+  isAvailable(name: string): boolean {
+    try {
+      const tool = this.tools.get(name);
+      return !!tool && (tool.available?.() ?? true);
+    } catch {
+      return false;
+    }
   }
 
   /** Tool metadata for the playground UI. */
@@ -226,122 +319,246 @@ export class ToolRegistry {
       description: t.description,
       parameters: toJsonSchema(t.inputSchema),
       agentParameters: t.agentInputSchema ? toJsonSchema(t.agentInputSchema) : undefined,
+      output: toJsonSchema(t.outputSchema, "output"),
+      metadata: t.metadata,
+      verifies: !!t.verify,
+      available: this.isAvailable(t.name),
       allowedRoles: t.allowedRoles ?? null,
       mutating: !!t.mutating,
       resultKind: t.resultKind,
-      dynamic: !!t.offer,
+      dynamic: !!t.offer || t.metadata.selectable || t.metadata.business,
       untrustedOutput: !!t.untrustedOutput,
       examples: t.examples ?? [{ label: "Empty", input: {} }],
     }));
   }
 
-  /**
-   * Authorize, validate and run a tool. Never throws: every failure becomes a
-   * structured error result that can be fed back to the model and shown in the trace.
-   */
-  async execute(name: string, rawArgs: unknown, ctx: ToolContext, authorize?: ToolAuthorization): Promise<ToolExecutionResult> {
+  execute(name: string, rawArgs: unknown, ctx: ToolContext, authorize?: ToolAuthorization): Promise<ToolExecutionResult> {
+    return this.dispatch(name, rawArgs, ctx, authorize, false);
+  }
+
+  /** Only an authenticated interaction adapter may interpret an explicit approval command. */
+  async confirm(token: string, ctx: ToolContext): Promise<ToolExecutionResult | undefined> {
+    if (ctx.signal?.aborted) return undefined;
+    const proposal = this.approvals?.take(token, ctx);
+    if (!proposal) return undefined;
+    return this.dispatch(proposal.tool, proposal.input, {
+      ...ctx,
+      source: proposal.source,
+      conversation: proposal.conversation,
+      idempotencyKey: `approval:${operationDigest(token.toUpperCase())}`,
+    }, undefined, true);
+  }
+
+  cancel(token: string, ctx: ToolContext): boolean {
+    return this.approvals?.cancel(token, ctx) ?? false;
+  }
+
+  private async dispatch(name: string, rawArgs: unknown, ctx: ToolContext, authorize: ToolAuthorization | undefined, approved: boolean): Promise<ToolExecutionResult> {
     const started = performance.now();
     const elapsed = () => Math.round(performance.now() - started);
     name = this.resolveName(name) ?? name;
     const tool = this.tools.get(name);
     const httpTrace: ServiceHttpExchange[] = [];
+    let permission: ToolExecutionResult["permission"] = "unchecked";
+    let attempts = 0;
+    let input: unknown;
+    let ignored: string[] = [];
+    let reservation: string | undefined;
+    let invoked = false;
+    let executionReturned = false;
+    let signal = ctx.signal;
+    const base = () => ({
+      tool: name, durationMs: elapsed(), permission, attempts,
+      ...(input === undefined ? {} : { input }),
+      ...(ignored.length ? { ignoredArguments: ignored } : {}),
+      ...(httpTrace.length ? { httpTrace } : {}),
+    });
     const fail = (
       errorType: ToolErrorType,
       message: string,
-      extra: { issues?: ValidationIssue[]; hint?: string; ignoredArguments?: string[]; input?: unknown } = {},
-    ): ToolExecutionResult => ({
-      ok: false,
-      tool: name,
-      errorType,
-      message,
-      ...(extra.input === undefined ? {} : { input: extra.input }),
-      ...(httpTrace.length ? { httpTrace } : {}),
-      ...(extra.issues ? { issues: extra.issues } : {}),
-      ...(extra.ignoredArguments?.length ? { ignoredArguments: extra.ignoredArguments } : {}),
-      modelContent: JSON.stringify({ error: errorType, message, ...(extra.hint ? { hint: extra.hint } : {}) }),
-      durationMs: elapsed(),
-    });
-
-    if (!tool) {
-      return fail("unknown_tool", `Unknown tool "${name}". Available tools: ${this.names().join(", ") || "(none)"}.`);
-    }
-
-    if (!this.isAllowed(name, ctx.actor)) {
-      return fail(
-        "permission_denied",
-        `The current user (role: ${ctx.actor.role}) is not allowed to use "${name}". ` +
-          `Allowed roles: ${tool.allowedRoles!.join(", ")}.`,
-        { hint: "Do not retry. Tell the user this action requires a manager." },
-      );
-    }
-
-    const loose = normalizeArgs(rawArgs);
-    const normalized = ctx.source === "agent" && tool.repairArgs ? tool.repairArgs(loose) : loose;
-    const { args, ignored } = stripTrustedArgs(authorize?.prepareArgs ? authorize.prepareArgs(name, normalized, ctx) : normalized);
-    const schema = ctx.source === "agent" && tool.agentInputSchema ? tool.agentInputSchema : tool.inputSchema;
-    const parsed = schema.safeParse(args);
-    if (!parsed.success) {
-      const issues: ValidationIssue[] = parsed.error.issues.map((i) => ({
-        path: i.path.length ? i.path.join(".") : "(root)",
-        message: i.message,
-      }));
-      return fail(
-        "validation_error",
-        `Invalid arguments for "${name}": ${issues.map((i) => `${i.path}: ${i.message}`).join("; ")}`,
-        {
-          issues,
-          ignoredArguments: ignored,
-          hint: "Fix the arguments and call the tool again, or ask the user for the missing information.",
-        },
-      );
-    }
+      extra: { status?: ExecutionStatus; issues?: ValidationIssue[]; hint?: string; verification?: ToolVerification; approval?: ToolExecutionResult["approval"] } = {},
+    ): ToolExecutionResult => {
+      const status = extra.status ?? "failed";
+      return {
+        ...base(), ok: false, status, errorType, message,
+        issues: extra.issues, verification: extra.verification, approval: extra.approval,
+        modelContent: JSON.stringify({ error: errorType, status, message, hint: extra.hint,
+          ...(extra.approval ? { expiry: extra.approval.expiresAt } : {}) }),
+      };
+    };
 
     try {
-      const authorized = authorize ? await authorize(tool, parsed.data, ctx) : undefined;
-      const input = authorized ? authorized.input : parsed.data;
-      const rawOutput = await tool.execute(input, {
-        ...ctx,
+      ctx.signal?.throwIfAborted();
+      if (!tool) {
+        const allowed = this.partition(ctx.actor, ctx.sessionId).allowed.filter((t) => this.isAvailable(t));
+        return fail("unknown_tool", `Unknown tool "${name}". Available tools: ${allowed.join(", ") || "(none)"}.`);
+      }
+      if (!this.isAllowed(name, ctx.actor, ctx.sessionId)) {
+        permission = "denied";
+        return fail("permission_denied", `The current user (role: ${ctx.actor.role}) is not allowed to use "${name}".`,
+          { hint: "Do not retry. Explain the permission restriction." });
+      }
+      permission = "allowed";
+      if (!this.isAvailable(name)) return fail("provider_unavailable", `The provider for ${name} is unavailable.`);
+
+      const deadline = AbortSignal.timeout(tool.metadata.timeoutMs);
+      signal = ctx.signal ? AbortSignal.any([ctx.signal, deadline]) : deadline;
+      const schema = ctx.source === "agent" && tool.agentInputSchema ? tool.agentInputSchema : tool.inputSchema;
+      const loose = normalizeArgs(rawArgs);
+      const normalized = !approved && ctx.source === "agent" && tool.repairArgs ? tool.repairArgs(loose) : loose;
+      const clean = stripTrustedArgs(authorize?.prepareArgs ? authorize.prepareArgs(name, normalized, ctx) : normalized);
+      ignored = clean.ignored;
+      const parsed = schema.safeParse(clean.args);
+      if (!parsed.success) {
+        const issues = parsed.error.issues.slice(0, 12).map((issue) => ({
+          path: issue.path.length ? issue.path.join(".") : "(root)", message: issue.message,
+        }));
+        return fail("validation_error", `Invalid arguments for "${name}": ${issues.map((i) => `${i.path}: ${i.message}`).join("; ")}`, {
+          issues, hint: "Correct the fields once using supplied information, or ask for what's missing.",
+        });
+      }
+      input = parsed.data;
+      if (tool.mutating && tool.metadata.business && !approved &&
+          ctx.source === "agent" && !requestedWrite(ctx.conversation?.userMessage ?? "", tool.intent)) {
+        permission = "denied";
+        return fail("permission_denied", "This operation needs a request from the user in their current message.");
+      }
+      if (ctx.untrustedData && tool.mutating && !this.canFollowUntrusted(name, ctx.actor, ctx.conversation?.userMessage ?? "")) {
+        permission = "denied";
+        return fail("permission_denied", "Request this action in a separate message after reviewing the retrieved content.");
+      }
+      const authorized = authorize ? await abortable(signal, () => authorize(tool, input, { ...ctx, signal })) : undefined;
+      if (authorized) {
+        // Previously approved legacy routes may supply trusted fields resolved by the application.
+        input = (authorized.verified ? tool.inputSchema : schema).parse(authorized.input);
+      }
+
+      const execution: ToolContext = {
+        ...ctx, signal,
         ...(authorized?.conversation ? { conversation: authorized.conversation } : {}),
         ...(authorized?.verified ? { confirmedProposal: true, proposalTime: ctx.now } : {}),
         traceHttp: (event) => {
-          httpTrace.push(event);
+          if (httpTrace.length < 8) httpTrace.push(event);
           ctx.traceHttp?.(event);
         },
-      });
-      const output = tool.outputSchema ? tool.outputSchema.parse(rawOutput) : rawOutput;
-      const modelContent = tool.formatForModel ? tool.formatForModel(output) : JSON.stringify(output);
-      return {
-        ok: true,
-        tool: name,
-        input,
-        output,
-        modelContent,
-        ...(httpTrace.length ? { httpTrace } : {}),
-        resultKind: tool.resultKind,
-        ...(ignored.length ? { ignoredArguments: ignored } : {}),
-        durationMs: elapsed(),
       };
+      if (!approved && this.policy.requiresApproval(name, tool.metadata, ctx.actor)) {
+        if (!this.approvals) return fail("permission_denied", "No approval service is configured for this action.");
+        const summary = tool.approvalSummary
+          ? await abortable(signal, () => tool.approvalSummary!(input, execution))
+          : `Run ${name} with ${JSON.stringify(input).slice(0, 500)}`;
+        signal.throwIfAborted();
+        const approval = this.approvals.request({ tool: name, input, ctx, summary });
+        return fail("approval_required", "The operation is awaiting explicit approval.", { status: "awaiting_approval", approval });
+      }
+
+      const complete = async (rawOutput: unknown, verificationContext: ToolContext): Promise<ToolExecutionResult> => {
+        const output = tool.outputSchema.parse(rawOutput);
+        const verification = tool.verify
+          ? await abortable(verificationContext.signal!, () => tool.verify!(input, output, verificationContext))
+          : undefined;
+        if (verification && verification.status !== "verified") {
+          const status = verification.status === "failed" ? "failed" : verification.status;
+          return fail("verification_failed", verification.evidence.summary ?? "The action outcome could not be verified.", { status, verification });
+        }
+        return {
+          ...base(), ok: true, status: "succeeded", input, output, verification,
+          modelContent: (tool.formatForModel?.(output) ?? JSON.stringify(output)) || "null",
+          resultKind: tool.resultKind,
+        };
+      };
+
+      if (tool.mutating) {
+        const digest = operationDigest(input);
+        const providerKey = tool.idempotencyKey?.(input);
+        const requestKey = providerKey
+          ? ["provider", providerKey]
+          : ctx.source === "direct" && ctx.idempotencyKey
+            ? ["direct", ctx.idempotencyKey]
+            : ["turn", ctx.sessionId, ctx.idempotencyKey ?? ctx.turnId ?? randomUUID(), digest];
+        const key = operationDigest([ctx.actor.companyId, providerKey ? null : ctx.actor.userId, name, requestKey]);
+        execution.operationKey = key;
+        const prior = this.ledger.reserve(key, digest);
+        if (prior.state === "conflict") return fail("conflict", "The request key was used with different arguments.");
+        if (prior.state === "replay" && prior.result.status !== "uncertain") {
+          const replay = { ...prior.result, replayed: true, attempts: 0, durationMs: elapsed() };
+          if (!replay.ok || !tool.onReplay) return replay;
+          const output = tool.onReplay(replay.output);
+          return { ...replay, output, modelContent: tool.formatForModel?.(output) ?? JSON.stringify(output) };
+        }
+        if (prior.state !== "new") {
+          if (tool.recover) {
+            try {
+              const raw = await abortable(signal, () => tool.recover!(input, execution));
+              if (raw !== undefined) {
+                const recovered = await complete(raw, execution);
+                if (recovered.ok) {
+                  this.ledger.finish(key, recovered);
+                  return { ...recovered, replayed: true };
+                }
+              }
+            } catch { /* Keep the earlier state uncertain if the lookup fails. */ }
+          }
+          return fail("verification_failed", "The earlier execution may have applied. Check the current state before requesting another change.",
+            { status: "uncertain" });
+        }
+        reservation = key;
+      }
+
+      let rawOutput: unknown;
+      for (;;) {
+        try {
+          signal.throwIfAborted();
+          attempts += 1;
+          invoked = true;
+          rawOutput = await abortable(signal, () => tool.execute(input, execution));
+          executionReturned = true;
+          break;
+        } catch (err) {
+          if (signal.aborted || tool.mutating || (err as { code?: unknown })?.code !== "unavailable" ||
+              attempts > tool.metadata.readRetries) throw err;
+        }
+      }
+      const result = await complete(rawOutput, execution);
+      if (reservation) this.ledger.finish(reservation, result);
+      return result;
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
       const code = (err as { code?: unknown })?.code;
       const mapped = typeof code === "string" ? ERROR_CODE_MAP[code] : undefined;
-      if (mapped) {
-        return fail(mapped, mapped === "validation_error" ? `Invalid arguments for "${name}": ${message}` : message, {
-          ignoredArguments: ignored,
-          input: parsed.data,
-          hint:
-            mapped === "permission_denied"
-              ? "Do not retry. Explain to the user that they are not allowed to do this."
-              : "Do not guess. Fix the call only with information the user gave, or ask the user.",
-        });
-      }
-      return fail("execution_error", `Tool "${name}" failed: ${message}`, {
-        ignoredArguments: ignored,
-        input: parsed.data,
-        hint: "The action did NOT complete. Tell the user it failed; do not claim success.",
+      if (mapped === "permission_denied") permission = "denied";
+      const preflight = !invoked || (!executionReturned && !!mapped && mapped !== "provider_unavailable");
+      const status = tool?.mutating && !preflight ? "uncertain" : "failed";
+      const errorType = signal?.aborted ? ctx.signal?.aborted ? "cancelled" : "timeout"
+        : mapped === "provider_unavailable" && !tool?.metadata.business ? "execution_error" : mapped ?? "execution_error";
+      const reason = err instanceof Error ? err.message : "Unexpected provider error";
+      const message = status === "uncertain" ? "The request failed before the write could be verified. The write may have applied."
+        : errorType === "timeout" ? `Tool "${name}" timed out.`
+        : errorType === "cancelled" ? "The request was cancelled."
+        : mapped === "validation_error" ? `Invalid arguments for "${name}": ${reason}`
+        : mapped ? reason : `Tool "${name}" failed: ${tool?.metadata.business ? "unexpected provider error" : reason}`;
+      const result = fail(errorType, message, {
+        status, hint: status === "uncertain" ? "The action did NOT complete verification. Do not claim success or retry the write."
+          : "The action did NOT complete. Report the outcome accurately.",
       });
+      // A ledger error must not convert an unresolved write into another execution.
+      if (reservation) {
+        try { this.ledger.finish(reservation, result); } catch { /* The reserved key remains blocked. */ }
+      }
+      return result;
     }
   }
+}
+
+function abortable<T>(signal: AbortSignal, run: () => T | Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return run();
+    }).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
 }
 
 /** Models sometimes send arguments as a JSON string, or null for "no arguments". */
@@ -365,9 +582,9 @@ function stripTrustedArgs(args: unknown): { args: unknown; ignored: string[] } {
   return { args: copy, ignored };
 }
 
-export function toJsonSchema(schema: z.ZodType): Record<string, unknown> {
+export function toJsonSchema(schema: z.ZodType, io: "input" | "output" = "input"): Record<string, unknown> {
   // io: "input" => fields with defaults are not marked required.
-  const json = z.toJSONSchema(schema, { io: "input", unrepresentable: "any" }) as Record<string, unknown>;
+  const json = z.toJSONSchema(schema, { io, unrepresentable: "any" }) as Record<string, unknown>;
   delete json.$schema;
   return json;
 }

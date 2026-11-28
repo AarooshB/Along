@@ -138,7 +138,7 @@ const ROBOTIC: Array<[RegExp, string]> = [
 /** Remove filler and robotic phrasing; keep the content. Code-rendered replies pass through unchanged in substance. */
 export function humanize(reply: string): string {
   if (REFUSAL.test(reply)) return ASK_FOR_TASK;
-  const failed = SYSTEM_CHECK.exec(reply);
+  const failed = SYSTEM_CHECK.exec(reply) ?? /^(.*?) did not complete\. (?:Invalid arguments for "[^"]+": )?([\s\S]+)$/i.exec(reply);
   if (failed) {
     // A write failed: the model's text around it is unverified, keep only a question it asked.
     const before = reply.slice(0, failed.index).trim();

@@ -33,6 +33,11 @@ export class SqliteCompanyProfileService implements CompanyProfileService {
     return this.readProfile(ctx.companyId);
   }
 
+  selectionHints(companyId: string): string | undefined {
+    const profile = this.readProfile(companyId);
+    return profile ? `${profile.businessName} ${profile.businessType ?? ""}` : undefined;
+  }
+
   private readProfile(companyId: string): CompanyProfile | null {
     const row = this.db
       .prepare(`SELECT profile_json FROM company_profiles WHERE company_id = ?`)

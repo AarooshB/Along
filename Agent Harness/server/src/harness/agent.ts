@@ -3,6 +3,12 @@ import { ToolRegistry, type ToolAuthorization } from "./toolRegistry";
 import { guardReply, type ReplyGuardResult } from "./replyGuard";
 import { checkCitations, sameUrl, sourcesFromOutput, urlsIn } from "./citationGuard";
 import { InMemorySessionStore, type ProcessedMessageStore, type SessionStore } from "./sessionStore";
+import { rankTools, requestedWrite } from "./toolSelection";
+import { budgetContext, payloadBytes } from "./contextBudget";
+import { operationDigest } from "./executionLedger";
+import { parseToolApprovalCommand, resolveToolApproval } from "./approvalCommands";
+import { renderToolOutcome, summarizeToolResult, turnStatus } from "./outcomes";
+import { redactTrace } from "./traceRedaction";
 import type {
   AgentTurnResult,
   ChatMessage,
@@ -30,6 +36,7 @@ export type ContextBuilder = (input: {
   now: Date;
   allowedTools: string[];
   deniedTools: string[];
+  userText: string;
   /** The tools actually offered to the model this turn (after focus and dynamic selection). */
   offeredTools?: string[];
 }) => Promise<TurnContext> | TurnContext;
@@ -73,8 +80,13 @@ export interface AgentHarnessOptions {
   citationGuard?: boolean;
   /** Project bulky user input for chat only. Tools and stored history retain the original. */
   projectUserMessage?: (text: string) => string;
-  /** Approximate serialized prompt budget. The system prompt and current turn are always kept. */
+  /** Serialized prompt budget, including tool schemas and active results. */
   promptBudgetBytes?: number;
+  maxOutputTokens?: number;
+  dynamicToolSelection?: boolean;
+  redactTraces?: boolean;
+  maxToolCost?: number;
+  selectionHints?: (actor: HarnessActor) => string | undefined;
   clock?: () => Date;
   /** Called for every trace event as it happens (e.g. console logging). */
   onTrace?: (sessionId: string, event: TraceEvent) => void;
@@ -123,6 +135,11 @@ export class AgentHarness {
   private readonly citationGuard: boolean;
   private readonly projectUserMessage: AgentHarnessOptions["projectUserMessage"];
   private readonly promptBudgetBytes: number;
+  private readonly maxOutputTokens: number | undefined;
+  private readonly dynamicToolSelection: boolean;
+  private readonly redactTraces: boolean;
+  private readonly maxToolCost: number;
+  private readonly selectionHints: AgentHarnessOptions["selectionHints"];
   private readonly buildContext: AgentHarnessOptions["buildContext"];
   private readonly clock: () => Date;
   private readonly onTrace?: AgentHarnessOptions["onTrace"];
@@ -142,12 +159,34 @@ export class AgentHarness {
     this.citationGuard = opts.citationGuard ?? true;
     this.projectUserMessage = opts.projectUserMessage;
     this.promptBudgetBytes = opts.promptBudgetBytes ?? Infinity;
+    this.maxOutputTokens = opts.maxOutputTokens;
+    this.dynamicToolSelection = opts.dynamicToolSelection ?? true;
+    this.redactTraces = opts.redactTraces ?? false;
+    this.maxToolCost = opts.maxToolCost ?? 16;
+    this.selectionHints = opts.selectionHints;
     this.buildContext = opts.buildContext;
     this.clock = opts.clock ?? (() => new Date());
     this.onTrace = opts.onTrace;
   }
 
+  private readonly activeMessages = new Map<string, { digest: string; result: Promise<AgentTurnResult> }>();
+
   async handleMessage(input: HandleMessageInput): Promise<AgentTurnResult> {
+    if (!input.messageId) return this.runMessage(input);
+    const { actor, messageId, sessionId } = input;
+    const key = JSON.stringify([actor.companyId, actor.userId, sessionId, messageId]);
+    const digest = operationDigest(input.text);
+    const active = this.activeMessages.get(key);
+    if (active) {
+      if (active.digest !== digest) throw new Error("That message ID already identifies another request.");
+      return { ...await active.result, replayed: true };
+    }
+    const result = this.runMessage(input, digest);
+    this.activeMessages.set(key, { digest, result });
+    try { return await result; } finally { this.activeMessages.delete(key); }
+  }
+
+  private async runMessage(input: HandleMessageInput, requestDigest?: string): Promise<AgentTurnResult> {
     const { sessionId, actor, text: userText, messageId, signal } = input;
     const key: SessionKey = { companyId: actor.companyId, userId: actor.userId, sessionId };
     const turnId = input.turnId ?? randomUUID();
@@ -158,7 +197,8 @@ export class AgentHarness {
     const now = this.clock();
     const trace: TraceEvent[] = [];
     const record = (data: TraceEventData) => {
-      const event = { seq: trace.length + 1, timestamp: new Date().toISOString(), ...data } as TraceEvent;
+      const raw = { seq: trace.length + 1, correlationId: turnId, timestamp: new Date().toISOString(), ...data } as TraceEvent;
+      const event = this.redactTraces ? redactTrace(raw) : raw;
       trace.push(event);
       this.onTrace?.(sessionId, event);
     };
@@ -166,12 +206,14 @@ export class AgentHarness {
     if (messageId && this.sessions.getProcessed) {
       const previous = this.sessions.getProcessed(key, messageId);
       if (previous) {
+        if (previous.requestDigest && previous.requestDigest !== requestDigest) throw new Error("That message ID already identifies another request.");
         return {
           ...previous,
           replayed: true,
           trace: [
             ...previous.trace,
-            { seq: previous.trace.length + 1, timestamp: new Date().toISOString(), type: "turn_replayed", messageId },
+            { seq: previous.trace.length + 1, correlationId: previous.turnId, timestamp: new Date().toISOString(), type: "turn_replayed",
+              messageId: this.redactTraces ? "[redacted]" : messageId },
           ],
         };
       }
@@ -184,6 +226,7 @@ export class AgentHarness {
     const finish = (failed: boolean, finalReply: string): AgentTurnResult => ({
       sessionId,
       turnId,
+      ...(requestDigest ? { requestDigest } : {}),
       actor,
       reply: finalReply,
       iterations,
@@ -191,28 +234,56 @@ export class AgentHarness {
       toolResults,
       durationMs: Math.round(performance.now() - turnStarted),
       failed,
+      status: turnStatus(toolResults, failed),
     });
 
     record({ type: "user_message", content: userText });
 
     try {
       signal?.throwIfAborted();
-      const { allowed, denied } = this.registry.partition(actor);
+      const command = parseToolApprovalCommand(userText);
+      if (command && !sessionId.startsWith("imessage:")) {
+        const resolution = await resolveToolApproval(this.registry, command, { actor, now, sessionId, source: "direct", turnId, signal });
+        if (resolution.toolResult) toolResults.push(summarizeToolResult("approval", resolution.toolResult));
+        const result = finish(false, resolution.reply);
+        record({ type: "final_response", content: resolution.reply, status: result.status, totalDurationMs: result.durationMs });
+        const messages: ChatMessage[] = [{ role: "user", content: `${command.action} a pending action` }, { role: "assistant", content: resolution.reply }];
+        if (input.saveTurn) input.saveTurn(result, messages);
+        else {
+          this.sessions.append(key, messages);
+          if (messageId) this.sessions.putProcessed?.(key, messageId, result);
+        }
+        return result;
+      }
+      const { allowed, denied } = this.registry.partition(actor, sessionId);
       const focus = this.focusTools?.({ actor, text: userText, allowedTools: allowed })?.filter((t) => allowed.includes(t));
       const history = this.sessions.get(key);
       // Dynamic tool selection: optional tools (web, calculator, dates) are offered only when the
       // message calls for them, or when the previous turn used them (follow-up questions).
       const recentTools = lastTurnTools(history);
       // When app routing has focused the turn (a pasted staff thread, a task text), optional tools stay out.
-      const offered = allowed.filter((t) => {
+      const eligible = allowed.filter((t) => {
         const offer = this.registry.get(t)?.offer;
-        if (focus && (!focus.includes(t) || offer)) return false;
+        if (!this.registry.isAvailable(t) || (focus && (!focus.includes(t) || offer))) return false;
         return offer ? offer({ text: userText, recentTools }) : true;
       });
+      const selection = rankTools(this.registry, eligible, {
+        text: userText, recentTools, companyHints: this.selectionHints?.(actor) ?? actor.companyId.replace(/[-_]/g, " "),
+      }, this.dynamicToolSelection, Boolean(focus));
+      let offered = selection.offered;
+      let fallbackUsed = false;
+      const widen = (preferred?: string) => {
+        if (fallbackUsed || !selection.fallback.length) return false;
+        const names = preferred ? [preferred, ...selection.fallback.filter((t) => t !== preferred)] : selection.fallback;
+        offered = [...names.slice(0, 2), ...offered.slice(0, 5)];
+        fallbackUsed = true;
+        record({ type: "loop_guard", reason: "tool selection expanded once" });
+        return true;
+      };
       const ctx =
         typeof this.buildContext === "string"
           ? { systemPrompt: this.buildContext }
-          : await this.buildContext({ actor, sessionId, now, allowedTools: allowed, deniedTools: denied, offeredTools: offered });
+          : await this.buildContext({ actor, sessionId, now, allowedTools: allowed, deniedTools: denied, offeredTools: offered, userText });
       record({
         type: "context",
         actor,
@@ -234,7 +305,6 @@ export class AgentHarness {
         lastAssistantMessage: lastAssistant?.content,
         priorUserMessages: history.filter((m) => m.role === "user").map((m) => m.content),
       };
-      const tools = this.registry.toLLMTools(actor).filter((t) => offered.includes(t.name));
       const project = (message: ChatMessage): ChatMessage =>
         message.role === "user" && this.projectUserMessage
           ? { ...message, content: this.projectUserMessage(message.content) }
@@ -243,18 +313,25 @@ export class AgentHarness {
         .flatMap((message) => { const seen = input.viewHistory ? input.viewHistory(message) : message; return seen ? [seen] : []; });
       const modelUser = project(turnMessages[0]);
       const system: ChatMessage = { role: "system", content: ctx.systemPrompt };
-      const buildMessages = (final = false): ChatMessage[] => {
-        const current = [modelUser, ...turnMessages.slice(1)];
-        if (final) current.push({ role: "system", content: FINAL_ANSWER_NUDGE });
-        const historyBudget = this.promptBudgetBytes - payloadBytes([system, ...current]) - payloadBytes(final ? [] : tools);
-        return [system, ...recentTurns(modelHistory, historyBudget), ...current];
-      };
+      const buildRequest = (final = false): LLMRequest => ({
+        ...budgetContext({
+          system, user: modelUser, history: modelHistory, current: turnMessages.slice(1),
+          tools: final ? [] : this.registry.toLLMTools(actor, offered),
+          bytes: this.promptBudgetBytes,
+          final: final ? { role: "system", content: FINAL_ANSWER_NUDGE } : undefined,
+        }),
+        signal,
+        maxOutputTokens: this.maxOutputTokens,
+      });
 
       // ── Tool execution with loop guards ──
-      const seenCalls = new Map<string, string>(); // signature -> model content
+      const seenCalls = new Set<string>();
       const callCounts = new Map<string, number>();
-      let tainted = false; // third-party (web) content entered this turn
+      let tainted = false;
+      let privateInput = false;
+      let remainingToolCost = this.maxToolCost;
       let failedRounds = 0;
+      let writeNudged = false;
       const refuse = (call: ToolCall, iteration: number, tool: string, reason: string, message: string) => {
         record({ type: "loop_guard", reason, tool });
         record({ type: "tool_error", iteration, callId: call.id, tool, errorType: "call_limit", message, input: call.arguments, durationMs: 0 });
@@ -263,12 +340,13 @@ export class AgentHarness {
         return false;
       };
       /** Runs one call; returns true when it produced a usable result. */
-      const runCall = async (call: ToolCall, iteration: number): Promise<boolean> => {
+      const runCall = async (call: ToolCall, iteration: number, visible = offered): Promise<boolean> => {
         signal?.throwIfAborted();
         const name = this.registry.resolveName(call.name) ?? call.name;
         const def = this.registry.get(name);
-        // Optional (dynamically offered) tools run only on turns where they were offered.
-        if (def?.offer && !offered.includes(name) && this.registry.isAllowed(name, actor)) {
+        // Optional (dynamically offered) and business tools run only on turns where they were offered.
+        // Core company tools stay callable: ranking only trims the prompt, and execution still checks roles.
+        if ((def?.offer || def?.metadata.business) && !visible.includes(name) && this.registry.isAllowed(name, actor, sessionId)) {
           record({ type: "tool_call", iteration, callId: call.id, tool: name, arguments: call.arguments });
           return refuse(call, iteration, name, "tool not offered this turn",
             `${name} is not available for this request. Answer with the other tools or from what you know.`);
@@ -282,21 +360,27 @@ export class AgentHarness {
             `You already called ${name} with these arguments; the result is above. Use it and answer now.`);
         }
         const count = callCounts.get(name) ?? 0;
+        if (remainingToolCost < (def?.metadata.cost ?? 1)) {
+          return refuse(call, iteration, name, "execution budget reached", "Use the available results and explain unfinished steps.");
+        }
         if (def?.maxCallsPerTurn !== undefined && count >= def.maxCallsPerTurn) {
           record({ type: "tool_call", iteration, callId: call.id, tool: name, arguments: call.arguments });
           return refuse(call, iteration, name, "per-turn limit",
             `Limit of ${def.maxCallsPerTurn} ${name} call(s) per request reached. Answer with the results you have.`);
         }
-        if (tainted && def?.mutating) {
+        if (tainted && def?.mutating && !this.registry.canFollowUntrusted(name, actor, userText)) {
           record({ type: "tool_call", iteration, callId: call.id, tool: name, arguments: call.arguments });
           return refuse(call, iteration, name, "action after web content",
             "Not done yet: no changes are made in the same message as a web lookup. Answer the question, " +
               "then ask the user if they want it done (for example: \"Want me to add that task?\").");
         }
+        if (privateInput && (def?.metadata.source === "web" || def?.metadata.source === "browser")) {
+          return refuse(call, iteration, name, "public request after private content", "Public lookups must happen before reading private sources.");
+        }
         // Exfiltration guard: a web tool may only open a URL the user sent (this or recent messages)
         // or one this turn's search/research returned, never one the model or a page made up
         // (e.g. https://attacker.example/?d=<company data>).
-        const url = def?.untrustedOutput ? urlArgument(call.arguments) : undefined;
+        const url = def?.metadata.source === "web" || def?.metadata.source === "browser" ? urlArgument(call.arguments) : undefined;
         if (url !== undefined) {
           const known = [
             ...urlsIn([userText, ...conversation.priorUserMessages.slice(-3)].join("\n")),
@@ -312,6 +396,7 @@ export class AgentHarness {
               "Not opened: only links the user sent or that a search returned can be opened. Use those, or answer without it.");
           }
         }
+        remainingToolCost -= def?.metadata.cost ?? 1;
         callCounts.set(name, count + 1);
         call = { ...call, name };
         record({ type: "tool_call", iteration, callId: call.id, tool: call.name, arguments: call.arguments });
@@ -323,6 +408,10 @@ export class AgentHarness {
           turnId,
           idempotencyKey,
           conversation,
+          signal,
+          untrustedData: tainted,
+          trustedCalculationValues: toolResults.flatMap((r) =>
+            r.ok ? this.registry.get(r.tool)?.calculationValues?.(r.output) ?? [] : []),
         }, input.authorizeTool);
         for (const exchange of result.httpTrace ?? []) {
           record({ type: "tool_http", iteration, callId: call.id, tool: call.name, exchange });
@@ -338,14 +427,7 @@ export class AgentHarness {
             resultKind: result.resultKind,
             ignoredArguments: result.ignoredArguments,
             durationMs: result.durationMs,
-          });
-          toolResults.push({
-            callId: call.id,
-            tool: call.name,
-            ok: true,
-            resultKind: result.resultKind,
-            input: result.input,
-            output: result.output,
+            status: result.status, verification: result.verification, attempts: result.attempts, permission: result.permission,
           });
         } else {
           record({
@@ -359,22 +441,19 @@ export class AgentHarness {
             issues: result.issues,
             ignoredArguments: result.ignoredArguments,
             durationMs: result.durationMs,
-          });
-          toolResults.push({
-            callId: call.id,
-            tool: call.name,
-            ok: false,
-            input: result.input ?? call.arguments,
-            errorType: result.errorType,
-            error: result.message,
+            status: result.status, verification: result.verification, attempts: result.attempts, permission: result.permission,
           });
         }
+        toolResults.push(summarizeToolResult(call.id, result));
         turnMessages.push({ role: "tool", content: result.modelContent, toolName: call.name, toolCallId: call.id });
         if (result.ok) {
           // A successful change makes earlier reads stale: allow them again.
           if (def?.mutating) seenCalls.clear();
-          else seenCalls.set(signature, result.modelContent);
-          if (def?.untrustedOutput) tainted = true;
+          else seenCalls.add(signature);
+          if (def?.metadata.source) {
+            tainted = true;
+            if (def.metadata.source !== "web" && def.metadata.source !== "browser") privateInput = true;
+          }
         }
         return result.ok;
       };
@@ -389,17 +468,30 @@ export class AgentHarness {
         for (const call of calls) await runCall(call, 0);
       }
 
-      for (let round = 1; round <= this.maxIterations; round++) {
+      let bonusRounds = 0;
+      /** One reminder per turn, naming the business write the user asked for that has not been attempted. */
+      const remindWrite = (round: number): boolean => {
+        const pending = !writeNudged && toolResults.some((r) => r.ok)
+          ? pendingRequestedWrite(this.registry, offered, toolResults, userText) : undefined;
+        if (!pending) return false;
+        writeNudged = true;
+        if (round >= this.maxIterations) bonusRounds = 1;
+        record({ type: "loop_guard", reason: "requested write not attempted; reminding once", tool: pending });
+        turnMessages.push({ role: "system", content: `The user asked for ${pending.replaceAll("_", " ")}. Call ${pending} now using the results above. Do not answer in text first.` });
+        return true;
+      };
+      for (let round = 1; round <= this.maxIterations + bonusRounds; round++) {
         iterations++;
-        const messages = buildMessages();
+        const request = buildRequest();
         record({
           type: "llm_request",
           iteration: iterations,
-          messageCount: messages.length,
-          tools: tools.map((t) => t.name),
+          messageCount: request.messages.length,
+          tools: (request.tools ?? []).map((t) => t.name),
+          ...(Number.isFinite(this.promptBudgetBytes) ? { promptBytes: payloadBytes([request.messages, request.tools]) } : {}),
         });
         const started = performance.now();
-        const response = await this.chatWithRetry({ messages, tools, signal }, iterations, record);
+        const response = await this.chatWithRetry(request, iterations, record);
         signal?.throwIfAborted();
         const toolCalls = response.toolCalls.slice(0, this.maxToolCallsPerRound).map((c, idx) => ({
           ...c,
@@ -417,6 +509,15 @@ export class AgentHarness {
         });
 
         if (toolCalls.length === 0) {
+          if (round < this.maxIterations && /\b(no access|can(?:not|'t) access|no tools? available)\b/i.test(response.content) && widen()) continue;
+          // The 4B model often gathers sources and then stops (empty reply, or the content as chat text)
+          // without the write the user asked for. Remind it once, naming the tool; code still validates,
+          // authorizes and verifies whatever it calls next.
+          if (remindWrite(round)) {
+            // Keep any text the model wrote ahead of the reminder so the next call sees the conversation in order.
+            if (response.content.trim()) turnMessages.splice(-1, 0, { role: "assistant", content: response.content });
+            continue;
+          }
           reply = response.content.trim() || "(The model returned an empty response.)";
           break;
         }
@@ -425,8 +526,13 @@ export class AgentHarness {
 
         // Run requested tools sequentially (order can matter, e.g. create then list).
         const outcomes: boolean[] = [];
-        for (const call of toolCalls) outcomes.push(await runCall(call, iterations));
+        const visible = (request.tools ?? []).map((tool) => tool.name);
+        for (const call of toolCalls) outcomes.push(await runCall(call, iterations, visible));
+        const missed = toolCalls.find((call) => !offered.includes(call.name) && selection.fallback.includes(call.name));
+        if (missed && round < this.maxIterations && widen(missed.name)) continue;
         failedRounds = outcomes.every((ok) => !ok) ? failedRounds + 1 : 0;
+        // Out of rounds while still reading: give the requested write its one reminder before the forced answer.
+        if (round === this.maxIterations + bonusRounds) remindWrite(round);
         if (failedRounds >= this.maxFailedRounds) {
           record({ type: "loop_guard", reason: `${failedRounds} rounds in a row where every tool call failed; answering now` });
           break;
@@ -436,10 +542,11 @@ export class AgentHarness {
       if (reply === undefined) {
         record({ type: "max_iterations_reached", iterations: this.maxIterations });
         iterations++;
-        const messages = buildMessages(true);
-        record({ type: "llm_request", iteration: iterations, messageCount: messages.length, tools: [] });
+        const request = buildRequest(true);
+        record({ type: "llm_request", iteration: iterations, messageCount: request.messages.length, tools: [],
+          ...(Number.isFinite(this.promptBudgetBytes) ? { promptBytes: payloadBytes([request.messages, []]) } : {}) });
         const started = performance.now();
-        const response = await this.chatWithRetry({ messages, tools: [], signal }, iterations, record);
+        const response = await this.chatWithRetry(request, iterations, record);
         record({
           type: "llm_response",
           iteration: iterations,
@@ -455,7 +562,17 @@ export class AgentHarness {
 
       signal?.throwIfAborted();
       if (this.replyGuard) {
-        const selected = input.selectReply?.(reply, toolResults);
+        const business = toolResults.filter((result, i) => {
+          const def = this.registry.get(result.tool);
+          return def?.metadata.business && def.mutating &&
+            (result.ok || result.status === "uncertain" || result.status === "awaiting_approval" ||
+              !toolResults.slice(i + 1).some((later) => later.tool === result.tool && later.ok));
+        });
+        const failedReads = toolResults.filter((r, i) => !r.ok && !this.registry.get(r.tool)?.mutating &&
+          !toolResults.slice(i + 1).some((later) => later.tool === r.tool && later.ok));
+        const selected = business.length
+          ? { reply: [...new Set([...business, ...failedReads].map(renderToolOutcome))].join("\n"), reason: "rendered business operation receipts" }
+          : input.selectReply?.(reply, toolResults);
         const checked = selected?.reason ? selected : this.checkToolReply?.(reply, toolResults, userText);
         const guarded = checked?.reason ? checked : guardReply(reply, toolResults, (t) => !!this.registry.get(t)?.mutating);
         if (guarded.reason) {
@@ -473,7 +590,7 @@ export class AgentHarness {
       }
 
       turnMessages.push({ role: "assistant", content: reply });
-      record({ type: "final_response", content: reply, totalDurationMs: Math.round(performance.now() - turnStarted) });
+      record({ type: "final_response", content: reply, status: turnStatus(toolResults), totalDurationMs: Math.round(performance.now() - turnStarted) });
       const result = finish(false, reply);
       if (input.saveTurn) {
         input.saveTurn(result, this.forHistory(turnMessages));
@@ -487,11 +604,11 @@ export class AgentHarness {
       record({ type: "error", message });
       // The failed turn is not persisted, so a transient LLM outage doesn't pollute context.
       // Note: tools that already ran in this turn DID run; toolResults reports them.
-      const done = toolResults.filter((r) => r.ok && this.registry.get(r.tool)?.mutating).map((r) => r.tool);
+      const done = toolResults.filter((r) => this.registry.get(r.tool)?.mutating && (r.ok || r.status !== "failed")).map(renderToolOutcome);
       return finish(
         true,
-        `Sorry, the agent hit an error: ${message}` +
-          (done.length ? ` (Before the error, these actions completed: ${done.join(", ")}.)` : ""),
+        `The request could not finish: ${this.redactTraces ? "an execution step failed." : message}` +
+          (done.length ? `\n${[...new Set(done)].join("\n")}` : ""),
       );
     }
   }
@@ -503,7 +620,12 @@ export class AgentHarness {
    */
   private forHistory(messages: ChatMessage[]): ChatMessage[] {
     return messages.map((m) => {
-      if (m.role !== "tool" || !this.registry.get(m.toolName)?.untrustedOutput) return m;
+      if (m.role !== "tool") return m;
+      const definition = this.registry.get(m.toolName);
+      if (definition?.metadata.source && !definition.untrustedOutput) {
+        return { ...m, content: JSON.stringify({ note: "Retrieved content omitted. Retrieve it again when needed." }) };
+      }
+      if (!definition?.untrustedOutput) return m;
       let sources: { title?: string; url: string }[] = [];
       try {
         const parsed = JSON.parse(m.content) as Record<string, unknown>;
@@ -571,24 +693,14 @@ function stableJson(value: unknown): string {
       return JSON.stringify(value);
     }
   }
-  const sort = (v: unknown): unknown =>
-    Array.isArray(v) ? v.map(sort)
-      : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sort((v as Record<string, unknown>)[k])]))
-      : typeof v === "string" ? v.trim().toLowerCase() : v;
-  return JSON.stringify(sort(value ?? {}));
+  return operationDigest(value ?? {});
 }
 
-function payloadBytes(value: unknown): number {
-  return Buffer.byteLength(JSON.stringify(value));
-}
-
-/** Use a contiguous suffix of complete turns so old tool responses are never orphaned. */
-function recentTurns(history: ChatMessage[], bytes: number): ChatMessage[] {
-  let start = history.length;
-  for (let i = history.length - 1; i >= 0; i--) {
-    bytes -= payloadBytes(history[i]) + 1;
-    if (bytes < 0) break;
-    if (history[i].role === "user") start = i;
-  }
-  return history.slice(start);
+/** An offered business write the user explicitly requested that this turn has not attempted. */
+function pendingRequestedWrite(registry: ToolRegistry, offered: string[], results: ToolResultSummary[], text: string): string | undefined {
+  const attempted = new Set(results.map((r) => r.tool));
+  return offered.find((name) => {
+    const tool = registry.get(name);
+    return tool?.metadata.business && tool.mutating && !attempted.has(name) && requestedWrite(text, tool.intent);
+  });
 }

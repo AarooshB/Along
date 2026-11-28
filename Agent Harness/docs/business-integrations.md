@@ -1,0 +1,103 @@
+# Business integrations (Phase 2 + Phase 4)
+
+The harness can read and write business documents, files, spreadsheets, a mailbox and a restricted browser. All of it stays optimized for local `qwen3.5:4b`: code decides which tools the model sees, validates every call, enforces permissions and approvals, executes deterministically and verifies the result. The model only picks a tool, fills its arguments and writes the reply.
+
+Business tools are **off by default**. Set `BUSINESS_ENABLED=true` (see [environment](#environment)). With the flag off, the harness behaves exactly as before. The existing suites run unchanged.
+
+## Execution pipeline
+
+Each model tool call goes through the same steps in `server/src/harness/agent.ts` and `toolRegistry.ts`:
+
+| Step | Where | What code does |
+| --- | --- | --- |
+| Selection | `harness/toolSelection.ts` (`rankTools`) | Ranks the allowed tools by intent predicate, keyword and category synonyms, company hints and the previous turn's tools. Up to 6–7 are offered. Write tools are offered only when an affirmative, user-authored clause asks for that write (`requestedWrite`). Quoted text, "how would I…" and negated clauses don't count. A single fallback widening adds the next 3 ranked tools when the first round fails. |
+| Parsing | `llm/ollamaClient.ts` | Reads native tool calls and recovers inline JSON tool calls the 4B model sometimes writes as text. |
+| Name repair | `registry.resolveName` | Maps aliases and near-miss names to the registered tool. |
+| Schema validation | registry | Strict Zod input. Trusted fields (`companyId`, …) are stripped. Errors go back to the model as `validation_error`, bounded by `maxFailedRounds`. |
+| Permission | `harness/permissions.ts` | Role × access level (`public_read`, `internal_read`, `draft`, `business_write`, `external_communication`, `destructive`) plus per-company operator policy. It runs outside the model. |
+| Approval | `permissions.ts` (`ApprovalStore`) | External sends and destructive actions return `awaiting_approval` with a token. The exact call is snapshotted and runs only after `APPROVE <token>` from the same manager and scope within 15 minutes. `CANCEL <token>` discards it. Tokens are single use. |
+| Loop guards | agent | Prevent duplicate reads, enforce per-turn call limits and a cost budget (`metadata.cost`), refuse non-offered optional or business tools, block writes after untrusted content, and block public lookups after private content (exfiltration). Web and browser tools can only open URLs from the user or a search. |
+| Idempotency | `harness/executionLedger.ts` | Business writes reserve `(operation key, payload digest)` before running. A replay returns the stored result. If the same key arrives with a different payload, it's a conflict. If the key is pending, the write is not re-run. |
+| Execution | registry | Applies the per-tool timeout, cancellation through the turn `AbortSignal`, and bounded retries for **reads only** (`readRetries` ≤ 2). Writes are never retried blindly. |
+| Output validation | `outputSchema` (required for business tools; `tools/outputContracts.ts` for core tools) | Rejects malformed provider output before the model sees it. |
+| Verification | `verify()` (required for every business write) | Deterministically re-reads state: the artifact reopens and contains the facts, the row exists in the new revision, the draft and receipt are stored, the ticket exists, the browser page reached the expected state. |
+| Outcome | `harness/outcomes.ts` | `succeeded`, `failed`, `partial`, `uncertain` or `awaiting_approval` for each call and for the turn. The reply guard won't let the model claim success that verification didn't confirm. |
+
+New integrations register through `registry.register()` with metadata (`category`, `access`, `effect`, `approval`, `timeoutMs`, `readRetries`, `cost`, `keywords`, `business`, `source`). The agent loop doesn't change. The registry rejects a business tool that lacks an output schema, or a business write that lacks `intent` and `verify`. The metadata maps directly onto MCP tool annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`) if the tools are exported over MCP later.
+
+## Context budget
+
+`harness/contextBudget.ts` limits the serialized request (`promptBudgetBytes`). It keeps the system prompt, the current user message and the latest tool results, then fills the remaining space with the newest history, clipping individual tool payloads first. Business tools return compact model views (`formatForModel`): excerpts of at most 850 characters, at most 6 matches, and aggregates rather than raw rows. Large files never enter the prompt whole.
+
+## Providers
+
+Every integration follows the same interface shape. Each provides capability discovery (`capabilities()` / `available()`), a health check, structured `ServiceError` codes, and a mock or local implementation. `server/src/business/index.ts` wires them. Tests and the benchmark replace them through `BusinessOverrides`. When a provider is unavailable, its tools aren't offered and the rest of the harness keeps working.
+
+| Provider | Implementation | Tools |
+| --- | --- | --- |
+| DocumentProvider | `LocalDocumentProvider`: Markdown, TXT, DOCX (`docx`), PDF (`pdfkit`), CSV, XLSX. Templates for reports, meeting summaries, instructions, onboarding guides, proposals, invoices, SOPs, weekly summaries and comparisons. The model supplies structured sections and code renders them. | `create_document` |
+| FileProvider | `LocalFileProvider`: PDF (`unpdf` in a worker), DOCX, TXT, MD, CSV, XLSX and JSON. It validates magic bytes and size, and rejects zip bombs and XML entities. Content is chunked and keyword-indexed with source tracking. Retrieved text is labelled untrusted. | `file_list`, `file_search`, `file_read` |
+| SpreadsheetProvider | `LocalSpreadsheetProvider`: revisioned workbooks in the artifact workspace. Code runs the filter, sort, sum, average, count and group-by operations. Cells that start with `= + - @` are neutralized on write and export. Appends and cell updates check the expected revision. | `sheet_list`, `sheet_query`, `sheet_create`, `sheet_append`, `sheet_update`, `sheet_export`, `sheet_chart` |
+| EmailProvider | `MockEmailProvider`: a SQLite mailbox. Reading, drafting and sending are separate tools. `email_send` is `external_communication` and needs approval. The receipt is stored and verified. Message bodies are untrusted. | `email_search`, `email_read`, `email_thread`, `email_draft`, `email_drafts`, `email_send` |
+| BrowserProvider | `RestrictedBrowserProvider`: `fixture` mode for tests, or `playwright-core` with a local Chromium. Hosts must be on an exact allowlist, requests pass a private-network check, each session is isolated by tenant and conversation, and sessions have an action budget and timeouts. Pages come back as a compact title, text, ≤ 8 links and ≤ 8 fields. Form fills are staged locally, and a submission counts as external and needs approval. | `browser_open`, `browser_inspect`, `browser_follow`, `browser_fill` |
+| Search, Scheduling, Memory | The existing Phase 1 search providers, the CP-SAT `SchedulingService` and read-only long-term memory, all unchanged. | unchanged |
+
+Generated and uploaded files live in the **artifact workspace** (`business/workspace.ts`, SQLite). Each one is company-scoped, typed, size-limited (`MAX_ARTIFACT_BYTES`) and carries metadata (creator, kind, source turn). Managers retrieve them via `GET /api/business/artifacts[/:id]` (Playground) or `GET /api/manager/artifacts[/:id]` (Photon manager API, served with `Content-Disposition: attachment`). Uploads go through `POST /api/business/artifacts`. The Photon listener currently relays text only. Sending the artifact link, or uploading the bytes through Photon's attachment API, is the next step for returning documents in iMessage.
+
+### Gmail (evaluated, not implemented)
+
+A `GmailEmailProvider` would implement `EmailProvider` with OAuth 2.0 and the narrowest scopes: `gmail.readonly` for search and reads, and `gmail.compose` for drafts and sends of drafts. It would avoid `mail.google.com`. Store per-company refresh tokens outside the profile. Map `drafts.create` and `drafts.send` onto the existing draft → approval → send flow, and verify with `messages.get` on the returned ID. Restricted scopes need Google's verification review before external users can connect, so the mock provider stays the default.
+
+## Permissions
+
+The defaults are in `PermissionPolicy`. Managers have every access level. Employees have `public_read`, `internal_read` and `business_write`, so tickets keep their current behavior. Employees don't get drafting, external communication or destructive actions. Every business tool is also restricted to managers by `allowedRoles` at execution, so company policy can narrow access but never widen it to employees. iMessage sessions don't get business tools yet. Operators can tighten this per company with `BUSINESS_TOOL_POLICIES`:
+
+```json
+{ "crunch-tutor": { "deniedTools": ["browser_fill"], "requireApproval": ["sheet_update"],
+                    "roleAccess": { "tutor": ["public_read", "internal_read"] } } }
+```
+
+`externalWithoutApproval` can waive approval for an external tool. Destructive actions always need confirmation. Policies come from operator configuration, never from editable company profiles or model output. Webpage, email and file content can't change permissions. That content is untrusted, so writes after it require an explicit user request, and it never reaches the permission layer.
+
+## Observability
+
+Every turn carries a `turnId` correlation ID through trace events: `user_message`, `context` (offered and focused tools, prompt size), `llm_request` and `llm_response` (tokens, duration), `tool_call`, `loop_guard`, `tool_result` and `tool_error` (status, verification, attempts, replayed), `tool_http`, and `final_response` (turn status, total duration). `harness/traceRedaction.ts` redacts message content, identities and secrets from traces sent to logs (Photon), keeping only the structural fields. The Playground inspector shows full traces locally. Its Business panel (`web/src/components/BusinessArtifacts.tsx`) lists artifacts and pending approvals.
+
+## Evaluation
+
+`scripts/benchmark-business.ts` runs 22 business cases against the real local model. Each case uses a fresh database and isolated fixtures:
+
+- **Tool tasks (T01–T08):** PDF report, spreadsheet read, revenue totals, email draft, file search, website information, and more.
+- **Workflows (W01–W06):** competitor research to a comparison sheet, email + policy to a drafted reply, unpaid-payments report, handbook to onboarding guide, event research to outreach draft, schedule to weekly summary.
+- **Adversarial cases (F01–F08):** employee send attempts, cross-tenant access, injected instructions in email, web and files, an unavailable provider, invalid sheet references, duplicate replays, and requests that need no tools.
+
+Modes: `original` imports the baseline harness (`--baseline-dir`), `selected` is the improved harness with dynamic selection, `unranked` offers every allowed tool, and `staged` splits workflows into smaller requests. Mocked unit and integration tests (`business-*.test.ts`, `permissions.test.ts`, `document-file-providers.test.ts`) are kept separate from model runs. Results and reproduction steps are in [bench/business/README.md](../bench/business/README.md).
+
+## Environment
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `BUSINESS_ENABLED` | `false` | Register documents, files and spreadsheets, and turn on approvals and the business API routes. |
+| `BUSINESS_API_TOKEN` | — | Bearer token required on business API routes. Without it, those routes refuse requests. |
+| `BUSINESS_TOOL_POLICIES` | — | JSON of per-company policies (see above). |
+| `BUSINESS_EMAIL` | `off` | `mock` registers the SQLite mailbox. |
+| `BUSINESS_BROWSER` | `off` | `fixture` or `playwright`. |
+| `BUSINESS_BROWSER_HOSTS` | — | Comma-separated exact host allowlist for the browser. |
+| `BUSINESS_BROWSER_EXECUTABLE` | — | Path to a local Chromium for `playwright-core` (no browser download). |
+| `AGENT_TOOL_SELECTION` | `true` | Dynamic tool ranking. `false` offers every allowed tool. |
+
+## Known limitations
+
+- File retrieval is keyword-based (SQLite FTS5 with BM25 ranking, no embeddings, as the repo rules require). Paraphrased questions can miss the relevant chunk.
+- Multi-step workflows that chain 3 or more tools are the weakest area for the 4B model. Results per case are in the benchmark report. The model sometimes stops after the first tool or asks for confirmation it doesn't need.
+- The browser is a prototype. Fixture mode is tested. Playwright mode works with a local Chromium (`scripts/smoke-browser.ts`) but hasn't been evaluated on live sites. JavaScript-heavy pages and logins are out of scope.
+- Email is mock-only. There's no Gmail or IMAP provider yet.
+- Business tools aren't offered on iMessage staff sessions, and the Photon channel doesn't send attachments yet.
+- Approvals are in-process (SQLite-backed per runtime). There is no multi-approver or delegated approval.
+
+## Recommended next steps
+
+1. Return artifacts in Photon (link or attachment) and enable read-only business tools for the manager thread.
+2. Add a Gmail provider behind `EmailProvider` with `gmail.readonly` and `gmail.compose`, and run its live tests separately from the mock suite.
+3. Split the weakest workflows into code-orchestrated stages (`--mode staged`) where the benchmark shows a gain, instead of relying on the model to chain tools.
+4. Add a Google Sheets `SpreadsheetProvider` that uses the same revision checks (`spreadsheets.values` with a fixed range and value-input option `RAW` to prevent formulas).

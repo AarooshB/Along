@@ -20,6 +20,23 @@ The registry checks role and validates inputs with Zod before calling the servic
 | `web_fetch` | Manager, employee | `{url}` the user sent or a search returned. Returns capped readable text marked untrusted. |
 | `update_company_profile` | Manager | Updates stated business facts in the current company profile. |
 
+### Business tools
+
+Registered only with `BUSINESS_ENABLED=true` (email with `BUSINESS_EMAIL=mock`, browser with `BUSINESS_BROWSER`). All of them are manager-only (`allowedRoles`, checked at execution). A company policy can restrict them further but can't widen them. Every write is verified, and its outcome is `succeeded`, `failed`, `partial`, `uncertain` or `awaiting_approval`. See [business integrations](business-integrations.md).
+
+| Tool | Access / effect | Input and result |
+| --- | --- | --- |
+| `create_document` | draft / local draft | `{title, format: md\|txt\|docx\|pdf\|csv\|xlsx, template?, sections[]}`. Code renders and stores the file in the artifact workspace and reopens it to verify. Returns the artifact ref. |
+| `file_list`, `file_search`, `file_read` | internal read | Uploaded or authorized company files. Search returns at most 6 cited excerpts (file, section, line). Content is untrusted. |
+| `sheet_list`, `sheet_query` | internal read | Workbooks by name or ID. Query takes filters `{column, op, value}`, sort, limit and aggregates (sum, average, count, group-by) computed in code. |
+| `sheet_create`, `sheet_append`, `sheet_update` | business write | Revision-checked writes. Formula-like cells are neutralized. Verification rereads the new revision. |
+| `sheet_export`, `sheet_chart` | draft | Exports CSV or XLSX, or renders a basic chart, as an artifact. |
+| `email_search`, `email_read`, `email_thread`, `email_drafts` | internal read | Mailbox reads. Bodies are untrusted. |
+| `email_draft` | draft / local draft | New email or reply (`replyTo`). Never sends. |
+| `email_send` | external communication | `{draftId}`. Always returns `awaiting_approval` first. The send runs after `APPROVE <token>`, and the stored receipt verifies it. |
+| `browser_open`, `browser_inspect`, `browser_follow` | public read | Allowlisted hosts only. Returns a compact page (title, text, ≤ 8 links, ≤ 8 fields). |
+| `browser_fill` | external communication | Stages form values locally. Submitting needs approval. |
+
 ## Scheduling intent
 
 ```json

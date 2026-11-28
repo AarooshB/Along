@@ -42,6 +42,7 @@ export interface ServiceContext {
   requestId?: string;
   /** Stable for retries, supplied by the caller or interaction channel. */
   idempotencyKey?: string;
+  signal?: AbortSignal;
   traceHttp?: (event: ServiceHttpExchange) => void;
 }
 

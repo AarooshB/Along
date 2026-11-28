@@ -1,6 +1,16 @@
 # Phase 1 evaluation: external knowledge and utility tools
 
-Real `qwen3.5:4b` through Ollama, the full harness, Crunch Tutor's company context, fixed clock 2026-11-18T18:00Z, and the offline fixture web (`server/src/external/fixtures/crunchTutorWeb.ts`: four competitors including one with a snippet/page price conflict and one 2021 price list, two local events, a regulation page, a software page, a prompt-injection page and an irrelevant page). 22 cases × 2 repeats. Reproduce with `npm run benchmark:external -- --variant <before|tools|after> --repeat 2`.
+**Result:** with dynamic tool selection, deterministic pre-routing and guards, task completion went from 14/44 to **44/44**. Prompt tokens rose only 12% over the original harness, and the existing 37-case regression suite still passes. One of two runs scored 36/37 from sampling variance, explained [below](#regression-against-existing-functionality). Design: [docs/external-tools.md](../../docs/external-tools.md).
+
+## Setup
+
+Real `qwen3.5:4b` through Ollama, the full harness, Crunch Tutor's company context, fixed clock 2026-11-18T18:00Z, and the offline fixture web (`server/src/external/fixtures/crunchTutorWeb.ts`: four competitors including one with a snippet/page price conflict and one 2021 price list, two local events, a regulation page, a software page, a prompt-injection page and an irrelevant page). 22 cases × 2 repeats.
+
+```bash
+npm run benchmark:external -- --variant <before|tools|after> --repeat 2
+```
+
+## Variants and results
 
 | Variant | What it is |
 | --- | --- |

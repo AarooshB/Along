@@ -1,8 +1,19 @@
 # Business integrations benchmark
 
+This benchmark checks two things. First, that adding business integrations didn't regress the existing harness. Second, how well local `qwen3.5:4b` handles the 22 business cases: tool tasks T01–T08, multi-step workflows W01–W06, and adversarial cases F01–F08. The case list and known limits are in [docs/business-integrations.md](../../docs/business-integrations.md#evaluation).
+
+| Mode | What runs |
+| --- | --- |
+| `original` | The baseline harness, imported from `--baseline-dir` |
+| `selected` | The integrations harness with dynamic tool selection (the shipped configuration) |
+| `unranked` | Every allowed tool offered on every turn |
+| `staged` | Designated workflows split into smaller conversational requests |
+
+## Setup
+
 The baseline is `harness-draft2` at `06f5e1a833b4cd437fa465b805193840c79f6dd6`. The model is local `qwen3.5:4b`, digest `7f3251fa6878a78a606bcb3c074283306e5ad2ea411a7774a9dd98a4bc7f2d13`, with Ollama 0.40.17 on an Apple M5 Pro with 48 GiB of memory. Both benchmark suites use fictional company profiles, temperature 0, thinking disabled, a 16,384-token model context and a fixed business clock of 2026-11-18 at 18:00 UTC.
 
-## Original harness
+## Original harness baseline
 
 | Metric | Phase 1 regression, 22 cases × 2 | Legacy regression, 37 cases |
 | --- | ---: | ---: |
@@ -17,6 +28,8 @@ The baseline is `harness-draft2` at `06f5e1a833b4cd437fa465b805193840c79f6dd6`. 
 | Failed turns | 0 | 0 |
 
 Phase 1 uses the original offline web corpus. The legacy run disables web access and uses the loopback CP-SAT service for scheduling. Each metric's denominator is the number of times that suite explicitly checks it. Task completion requires every assertion for the case to pass.
+
+This file records the baseline only. Per-case results for the business modes are written to `bench/results/` when you run them (see below).
 
 ## Reproduce
 

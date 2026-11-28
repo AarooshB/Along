@@ -1,59 +1,80 @@
-# along-evals
+# Router Evals (`along-evals`)
 
-## What is this?
+**Which AI model should read Along's staff texts?** When an hourly worker texts "sick, can't come in today" or "running 15 min late", a model has to classify the message and pull out its details. This project runs several candidate models on the same labeled texts and reports which is the most accurate, fastest and cheapest.
 
-Along is a text-message assistant for small businesses with hourly staff. Workers text it things like "sick, can't come in today" or "running 15 min late."
+It only evaluates models. It doesn't build the Along app.
 
-When a text comes in, an AI model has to work out two things:
+## The task
 
-1. **What kind of message it is.** There are six kinds: calling out sick (`call_out`), asking for time off (`time_off`), running late (`late`), sharing when they can work (`availability`), asking a question (`question`), or none of these (`unknown`).
-2. **What the details are.** That means dates, times, how many minutes late, which shift, which coworker.
+For every message, a model returns `{ intent, entities, confidence }`:
 
-Many AI models can do this job. This project tests several of them on the same messages and shows which one is the most accurate, fastest and cheapest. It doesn't build the Along app itself.
+| Intent | Example |
+| --- | --- |
+| `call_out` | "hey i cant make it in today, been throwing up all night" |
+| `time_off` | "can I have the 14th off? doctors appt" |
+| `late` | "gonna be like 15 min late sorry traffic" |
+| `availability` | "i can only work mornings now bc of school" |
+| `question` | "whos closing saturday" |
+| `unknown` | "thanks!!" |
 
-## How it works
+Entities include dates, start and end times, minutes late, the shift and the coworker. All dates are resolved in the business's timezone (`America/Los_Angeles` in the test data).
 
-1. **Test messages.** `data/messages.jsonl` holds 152 realistic texts, each saved with the correct answer. Some are deliberately tricky. Every answer starts out marked "unreviewed" until a person checks it by hand.
-2. **Same instructions for every model.** `prompts/router.md` explains the job to the model. Every model gets exactly the same instructions.
-3. **Same answer format.** `src/schema.ts` defines the shape every answer must have. The real app can copy this file and the prompt as they are.
-4. **The models.** `models.json` lists the models being compared: Kimi K2.6, Claude Haiku 5.5, Gemini 3.1 Flash Lite, GPT-5.4 Nano and Ministral 8B. They're all called through OpenRouter, one service that reaches many AI providers.
-5. **Run and score.** Each model answers every message, and its answers are compared with the correct ones.
-6. **Report.** A summary is written to `reports/<date>.md`, with a recommendation for which model to use.
-
-## What gets measured
-
-- **Accuracy:** how often the model picked the right kind of message, including on the tricky ones.
-- **Mix-ups:** which kinds of message get confused with each other (for example "late" mistaken for "call out").
-- **Dates and times:** whether the model got the dates and times exactly right.
-- **Valid answers:** how often the model returned an answer in the correct format.
-- **Speed:** a typical response time, and the slowest 5%.
-- **Cost:** what 1,000 messages would cost, based on live prices.
-
-## Money safety
-
-- **Saved answers.** Every model answer is saved in `cache/`. Running the test again reuses saved answers and costs nothing.
-- **Spend cap.** By default the spend cap is **$0**, so only saved answers and free models run. To spend real money, set a limit, for example `--max-spend 2`. The tool won't send a request that could push spending past that limit.
-- **Practice mode.** `--mock` runs everything against fake models, with no internet and no cost.
-
-## Getting started
+## Quick start
 
 ```sh
 pnpm install
-cp .env.example .env    # then paste your OpenRouter API key into .env
+cp .env.example .env     # paste your OpenRouter API key
+pnpm eval --mock         # free practice run with fake models, no network
 ```
+
+## How it works
+
+| Step | Where | Notes |
+| --- | --- | --- |
+| **1. Dataset** | `data/messages.jsonl` | 152 realistic texts with expected answers, some of them deliberately tricky. Every label starts as `unreviewed` until a person checks it. |
+| **2. Prompt** | `prompts/router.md` | Every model gets exactly the same instructions. |
+| **3. Schema** | `src/schema.ts` | The Zod output shape. Portable: the real app can copy it and the prompt as-is. |
+| **4. Models** | `models.json` | Kimi K2.6 (non-thinking), Claude Haiku 5.5, Gemini 3.1 Flash Lite, GPT-5.4 Nano and Ministral 3 8B, all called through [OpenRouter](https://openrouter.ai) with the Vercel AI SDK |
+| **5. Score** | `src/score.ts` | Compares every answer with the label |
+| **6. Report** | `reports/<date>.md` | Summary tables and a recommendation |
+
+## What gets measured
+
+- **Intent accuracy:** overall, and on the tricky messages
+- **Confusions:** which intents get mixed up (for example `late` mistaken for `call_out`)
+- **Entity accuracy:** exact dates and times
+- **Valid output:** how often the answer matches the schema
+- **Latency:** median and p95
+- **Cost:** per 1,000 messages, from live OpenRouter prices
+
+## Spending safety
+
+- **Spend cap, $0 by default.** Only cached answers and free models run unless you pass `--max-spend`. No request is sent that could push spending past the cap.
+- **Response cache.** Every answer is saved in `cache/`, so re-running costs nothing.
+- **Mock mode.** `--mock` uses fake models, with no network and no cost.
 
 ## Commands
 
 | Command | What it does |
-|---|---|
-| `pnpm review` | Go through the test messages one at a time and approve, fix or skip each correct answer. |
-| `pnpm validate` | Check the test messages for format errors and show how many have been reviewed. |
-| `pnpm eval --mock` | Practice run with fake models. Free. |
-| `pnpm eval` | Real run against all the models, writing a report. |
+| --- | --- |
+| `pnpm review` | Step through messages and approve, fix or skip each label |
+| `pnpm validate` | Check the dataset format and count reviewed labels |
+| `pnpm eval --mock` | Practice run with fake models (free) |
+| `pnpm eval` | Real run against every model in `models.json`, and writes a report |
+| `pnpm typecheck` · `pnpm lint` | Code quality |
 
-Useful options for `pnpm eval`:
+`pnpm eval` options:
 
-- `--max-spend 2`: allow up to $2 of spending.
-- `--limit 20`: only use the first 20 messages.
-- `--models kimi,haiku`: only test models whose names contain these words.
-- `--reviewed`: only use messages a person has approved.
+| Option | Effect |
+| --- | --- |
+| `--max-spend 2` | Allow up to $2 of paid calls |
+| `--limit 20` | Use only the first 20 messages |
+| `--models kimi,haiku` | Only models whose names contain these words |
+| `--reviewed` | Only human-approved messages |
+| `--concurrency 4` | Parallel requests (default from `models.json`) |
+| `--offline` | Use cached model prices instead of fetching live ones |
+| `--config other.json` | Use a different model list |
+
+## Adding a model
+
+Add an entry to `models.json` with its OpenRouter `id`, a `label`, and optional `temperature` and `providerOptions`. Then run `pnpm eval --models <name> --max-spend 1`.

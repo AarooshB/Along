@@ -1,105 +1,152 @@
-# Along Interaction Engine
+# Interaction Interface
 
-Text a Photon Spectrum Cloud number from an allowlisted iPhone. Along replies in the same conversation. `MODE=manager` connects one manager's direct conversation to the full Agent Harness. Echo, local AI, and the staff-oriented relay are also available.
+**The iMessage bridge for Along.** You text a Photon Spectrum Cloud number from an allowlisted iPhone, and this listener replies in the same Messages thread. It can echo, answer with a local Ollama model, or hand the conversation to the [Agent Harness](../Agent%20Harness/README.md).
 
-## Install
+```mermaid
+flowchart LR
+    phone["iPhone"] <--> photon["Photon Spectrum"] <--> listener["Interaction Interface<br/>(this folder)"]
+    listener -- "MODE=ai" --> ollama["Ollama"]
+    listener -- "MODE=manager / harness" --> harness["Agent Harness"]
+```
 
-Run the commands from `Interaction Interface`. For a fresh macOS setup with Homebrew, install Node.js 24 LTS and put it on your shell's `PATH`.
+## Modes
+
+| `MODE` | Who can text | What answers | Use it to |
+| --- | --- | --- | --- |
+| `echo` (default) | Allowlisted numbers | `Echo: <your text>` | Check that Photon is wired up |
+| `ai` | Allowlisted numbers | Local Ollama (`qwen3.5:4b`), with saved history | Try a plain chat model over iMessage |
+| `manager` | One manager phone, one direct thread | The Agent Harness [Photon manager API](../Agent%20Harness/README.md#photon-manager-api) | Run the full manager assistant: tasks, schedules, company facts, memory |
+| `harness` | Every mapped staff phone, DMs and group chats | The Agent Harness [iMessage channel](../Agent%20Harness/docs/imessage-channel.md) | Collect availability, file tasks from group chats, build schedules from staff texts |
+
+`agenttest1` still works as an older name for `manager`.
+
+## Requirements
+
+- **Node.js 24 LTS** (`>=24.15 <25`). It uses Node's built-in SQLite and runs TypeScript directly.
+- A **Photon** project with iMessage enabled (the Free plan works)
+- **Ollama** for `MODE=ai`, or a running Agent Harness for `manager` and `harness`
+
+## 1. Install
+
+Run everything from this folder (`Interaction Interface`).
 
 ```sh
-brew install node@24
+brew install node@24                          # fresh macOS setup
 export PATH="$(brew --prefix node@24)/bin:$PATH"
-```
+node --version                                # v24.x
 
-If Node was installed in this checkout, use `export PATH="$PWD/.data/node/bin:$PATH"` in each terminal that runs Node or npm.
-
-```sh
-node --version
 npm ci --ignore-scripts
-umask 077
-cp -n .env.example .env
+umask 077 && cp -n .env.example .env          # keep secrets private
 ```
 
-## Set up Photon Free
+If Node was installed inside this checkout, run `export PATH="$PWD/.data/node/bin:$PATH"` in each terminal instead.
 
-1. Sign in to Photon Stable and create a Free project with iMessage enabled. [Photon Stable dashboard](https://app.photon.codes)
-2. Open the project's **Settings** and put the project ID and secret into `SPECTRUM_PROJECT_ID` and `SPECTRUM_PROJECT_SECRET` in your local `.env`. The Stable dashboard supplies a project secret. A `pho_prj_` project ID identifies the separate Photon 2.0 Beta setup. [Spectrum getting started](https://photon.codes/docs/spectrum-ts/getting-started)
-3. In the project's **Users** tab, add the phone number that your iPhone uses for iMessage. Leave the onboarding invitation off so you can send the first text yourself. Copy the Photon number assigned to that user from the dashboard. The Free plan uses a shared pool and supports up to ten registered users. [Photon pricing](https://photon.codes/pricing) · [Photon setup reference](https://github.com/photon-hq/skills/blob/main/skills/photon-cli/spectrum.md)
-4. Replace the example `ALLOWED_PHONE_NUMBERS` value in `.env` with your actual iPhone number in E.164 format, such as `+14155550123`. Use commas between numbers if you register more testers.
+## 2. Set up Photon
 
-## Verify echo first
+1. Sign in to the [Photon Stable dashboard](https://app.photon.codes) and create a **Free** project with iMessage enabled.
+2. From **Settings**, copy the project ID and secret into `SPECTRUM_PROJECT_ID` and `SPECTRUM_PROJECT_SECRET` in `.env`. A `pho_prj_` ID belongs to the separate Photon 2.0 Beta, so use the Stable dashboard. ([getting started](https://photon.codes/docs/spectrum-ts/getting-started))
+3. Under **Users**, add the phone number your iPhone uses for iMessage. Leave the onboarding invitation off so you can send the first text yourself. Note the Photon number assigned to that user. The Free plan supports up to ten registered users. ([pricing](https://photon.codes/pricing) · [setup reference](https://github.com/photon-hq/skills/blob/main/skills/photon-cli/spectrum.md))
+4. Set `ALLOWED_PHONE_NUMBERS` in `.env` to your iPhone number in E.164 format, such as `+14155550123`. Separate several numbers with commas.
 
-Keep `MODE=echo` in `.env` and start the listener.
+## 3. Check it with echo
 
 ```sh
-npm start
+npm start            # MODE=echo by default
 ```
 
-Once the Spectrum project authenticates, send `Hello` from Messages on your registered iPhone to its assigned Photon number. Expect `Echo: Hello` in that thread. Press Ctrl-C to stop the listener when switching modes.
+Once the project authenticates, text `Hello` to your assigned Photon number. You should get `Echo: Hello`. Press Ctrl-C before switching modes.
 
-## Run local AI
+## 4. Try local AI (`MODE=ai`)
 
-For a fresh install, run `brew install ollama`, then start Ollama in a dedicated terminal.
+Start Ollama in local-only mode in its own terminal (`brew install ollama` first if needed):
 
 ```sh
 OLLAMA_NO_CLOUD=1 OLLAMA_HOST=127.0.0.1:11434 ollama serve
 ```
 
-If this checkout already has Ollama at `.data/ollama/runtime/ollama`, use the command below to start it with the workspace model cache.
+If this checkout has a workspace Ollama at `.data/ollama/runtime/ollama`, start that one instead with `OLLAMA_MODELS="$PWD/.data/ollama/models"`.
 
 ```sh
-export OLLAMA_MODELS="$PWD/.data/ollama/models"
-OLLAMA_NO_CLOUD=1 OLLAMA_HOST=127.0.0.1:11434 .data/ollama/runtime/ollama serve
-```
-
-In a second terminal, pull the model once. Use `.data/ollama/runtime/ollama pull qwen3.5:4b` for a workspace install. The default model is `qwen3.5:4b`, and `OLLAMA_MODEL` selects a different locally installed model. [Ollama model page](https://ollama.com/library/qwen3.5:4b) · [Ollama local-only mode](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features)
-
-```sh
-ollama pull qwen3.5:4b
+ollama pull qwen3.5:4b       # once; OLLAMA_MODEL picks another local model
 MODE=ai npm start
 ```
 
-Text the same Photon number with `My demo word is maple.` After the AI replies, ask `What is my demo word?` Stop and restart the listener with `MODE=ai npm start`, then ask again in the same thread. The follow-up exercises history saved in `.data/<project-id>.sqlite`.
+Text `My demo word is maple.`, then `What is my demo word?`. Restart the listener and ask again. The answer survives because history is saved in `.data/<project-id>.sqlite`. Cloud models are rejected. ([model page](https://ollama.com/library/qwen3.5:4b) · [local-only mode](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features))
 
-## Connect to the Agent Harness
+## 5. Connect to the Agent Harness
 
 ### One manager (`MODE=manager`)
 
-1. Start the [dedicated manager API and scheduler](../Agent%20Harness/README.md#run-the-photon-manager-api).
-2. Set `SPECTRUM_PROJECT_ID` and `SPECTRUM_PROJECT_SECRET` in this folder's `.env`. Set `ALLOWED_PHONE_NUMBERS` to the one registered manager's E.164 number. It must match `PHOTON_MANAGER_PHONE` in the Harness.
-3. Set `MODE=manager` (the older name `agenttest1` still works), `HARNESS_URL=http://127.0.0.1:3001`, and the same `PHOTON_AGENT_API_KEY` as the manager API. Run `npm start` under Node 24 from this folder.
-4. Open the existing direct thread with the project's assigned Photon number in Messages. For the Crunch Tutor run (`npm run start:crunch` in the Harness), try “Add a task to follow up on unpaid invoices by Friday”, “What tasks do I have?”, “Make next week's schedule” (then the `CONFIRM` code), “Who's working Saturday?” and “How much is test prep?”.
+1. In the Harness, start the solver and the [manager API](../Agent%20Harness/README.md#photon-manager-api). For the Crunch Tutor demo, run `npm run start:crunch`.
+2. In this folder's `.env`, set:
 
-The first authenticated direct thread binds to the configured manager and company. Subsequent turns use the same thread and persisted history. Tasks are added and updated right away. For a staffing draft or a company profile change, review the details and reply with the displayed `CONFIRM` code. A confirmation applies once. To withdraw a pending change, send `CANCEL` and the same code.
+   ```dotenv
+   MODE=manager
+   HARNESS_URL=http://127.0.0.1:3001
+   PHOTON_AGENT_API_KEY=<same secret as the Harness>
+   ALLOWED_PHONE_NUMBERS=<the manager's number, same as PHOTON_MANAGER_PHONE>
+   ```
 
-The Harness keeps conversation history, company facts and action results. This listener stores transport receipts in `.data/agenttest1/<project-id>.sqlite`. If a send might have reached the phone, it is kept as uncertain. If a business operation was interrupted, check the current ticket or draft before making a new request. Messages handles the chat display and delivery indicators.
+3. Run `npm start`, open your direct thread with the Photon number, and try:
+   - "Add a task to follow up on unpaid invoices by Friday"
+   - "What tasks do I have?"
+   - "Make next week's schedule"
+   - "Who's working Saturday?"
+   - "How much is test prep?"
 
-If the Harness reports that a turn is busy, the listener retries the original receipt within its existing deadline. If the connection closes before a send starts, a redelivery of the same Spectrum event can deliver the saved reply on the replacement connection. The receipt distinguishes a send that never started from an uncertain provider acknowledgment.
+**How confirmations work.** Tasks and staffing drafts are saved right away. A company profile change shows a preview and waits for `CONFIRM <code>` (valid for 15 minutes, usable once). Send `CANCEL <code>` to drop it.
 
-### Staff-oriented Harness relay
+**Binding and continuity.** The first authenticated direct thread is bound to the configured manager and company, and later turns reuse it. The Harness stores conversation history, company facts and results. This listener stores only transport receipts, in `.data/agenttest1/<project-id>.sqlite`.
 
-`MODE=harness` relays every text, including group-chat texts, to the [Agent Harness](../Agent%20Harness/docs/imessage-channel.md) instead of answering with Ollama directly. The harness identifies the sender by phone number. It files tickets, stores availability texts for the manager, and builds schedules with the solver.
+**Delivery guarantees.** Each inbound message is deduplicated, including across restarts. If the Harness reports a turn as busy, the listener retries within the original deadline. If the connection drops before a send starts, a redelivered Spectrum event sends the saved reply on the new connection. A send that might have reached the phone is recorded as *uncertain*, not retried. If a business action was interrupted, check the current task or draft before asking again.
 
-1. In the harness `.env`, set `CHANNEL_API_KEY` and map each tester's number with `IMESSAGE_CONTACTS`, for example `+14155550123=cafe-manager`. Start the harness with `npm run dev`.
-2. In this `.env`, set `MODE=harness`, `HARNESS_URL=http://127.0.0.1:3001` and `HARNESS_API_KEY` to the same key. List every tester's number in `ALLOWED_PHONE_NUMBERS`.
-3. Run `npm start`. Text `I can't work Saturday` from a staff number. Then text `make next week's schedule from the staff texts` from the manager's number.
+### Staff channel (`MODE=harness`)
 
-In a group chat, the assistant answers when a text starts with `Along`, reports a problem, or says a task is done. It saves every group text, so it keeps the conversation's context. It stores availability texts silently. The harness [remembers conversations](../Agent%20Harness/docs/memory.md) across days and restarts. If the harness is unreachable, a DM gets a short retry message and a group chat gets no reply.
+This mode relays every text, including group-chat texts, to the Harness. The Harness identifies the sender by phone number.
 
-## Troubleshoot
+1. In the **Harness** `.env`, set `CHANNEL_API_KEY` and map each tester with `IMESSAGE_CONTACTS`, for example `+14155550123=cafe-manager,+14155550124=cafe-employee`. Start it with `npm run dev`.
+2. In **this** `.env`, set `MODE=harness`, `HARNESS_URL=http://127.0.0.1:3001`, `HARNESS_API_KEY=<same key>`, and list every tester in `ALLOWED_PHONE_NUMBERS`.
+3. Run `npm start`. Text `I can't work Saturday` from a staff phone, then `make next week's schedule from the staff texts` from the manager's phone.
 
-- **Photon rejects the connection.** Check the Stable project ID and secret in `.env` and confirm that iMessage is enabled on that project. For connection errors or repeated reconnects, check the Mac's network and [Photon service status](https://status.photon.codes/).
-- **The listener starts but a text gets no reply.** Check that the sender is registered in the Photon project and listed in `ALLOWED_PHONE_NUMBERS`. On the iPhone, go to **Settings → Apps → Messages → Send & Receive** and choose the registered phone number under **Start New Conversations From**. Confirm you texted the number assigned to that sender. [Apple Messages settings](https://support.apple.com/en-us/101744) · [Photon sender troubleshooting](https://photon.codes/docs/spectrum-ts/troubleshooting/imessage)
-- **A send is accepted, failed, or uncertain.** An accepted send means the provider acknowledged submission. Confirm delivery on the iPhone. For failures, check user registration and the Photon line. An uncertain send may have reached the phone. Check Messages before sending a fresh test text. The original turn is deduplicated, including after a restart. [Photon delivery troubleshooting](https://photon.codes/docs/spectrum-ts/troubleshooting/imessage)
-- **The AI sends the retry message.** Run `curl --fail http://127.0.0.1:11434/api/tags` and check for the configured model. Start Ollama if the connection fails and pull the model if it is missing. The first generation may be slower while Ollama loads the model. Echo mode is available while you diagnose the model connection.
+In a group chat, Along replies when a text starts with `Along`, reports a problem, or says a task is done. It keeps every group text as context and stores availability texts silently. The Harness [remembers conversations](../Agent%20Harness/docs/memory.md) across days and restarts. If the Harness is unreachable, a DM gets a short retry message and a group chat gets nothing.
+
+## Configuration
+
+| Variable | Used by | Purpose |
+| --- | --- | --- |
+| `SPECTRUM_PROJECT_ID`, `SPECTRUM_PROJECT_SECRET` | all | Photon Stable project credentials |
+| `ALLOWED_PHONE_NUMBERS` | all | Comma-separated E.164 allowlist |
+| `MODE` | all | `echo`, `ai`, `manager` or `harness` |
+| `OLLAMA_MODEL` | `ai` | Local model (default `qwen3.5:4b`) |
+| `HARNESS_URL` | `manager`, `harness` | Agent Harness base URL |
+| `PHOTON_AGENT_API_KEY` | `manager` | Bearer secret shared with the manager API |
+| `HARNESS_API_KEY` | `harness` | Must match the Harness `CHANNEL_API_KEY` |
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| **Photon rejects the connection** | The Stable project ID and secret, and that iMessage is enabled. For repeated reconnects, check the network and [Photon status](https://status.photon.codes/). |
+| **Listener runs but no reply** | The sender is registered in Photon *and* listed in `ALLOWED_PHONE_NUMBERS`. On the iPhone, **Settings → Apps → Messages → Send & Receive → Start New Conversations From** is the registered number, and you texted the number assigned to that sender. ([Apple](https://support.apple.com/en-us/101744) · [Photon](https://photon.codes/docs/spectrum-ts/troubleshooting/imessage)) |
+| **Send accepted / failed / uncertain** | *Accepted* means the provider took it, so confirm on the phone. *Failed* usually means user registration or the Photon line. *Uncertain* may have arrived, so look in Messages before resending. |
+| **AI sends the retry message** | `curl --fail http://127.0.0.1:11434/api/tags` should list your model. Start Ollama or pull the model. The first reply is slower while the model loads. |
+| **Harness modes don't answer** | The Harness is running on `HARNESS_URL`, and the keys and phone numbers match on both sides. |
 
 ## Development
 
 ```sh
 npm run typecheck
-npm test
+npm test             # node:test with mocked Photon, mocked Ollama and SQLite
 ```
 
-The tests use mocked Photon events, mocked Ollama responses, and SQLite. `MessagingProvider.onMessage()` delivers normalized inbound messages with a `send()` function bound to the originating conversation. `InteractionEngine.recentContext()` returns the recent message history by provider and conversation ID. The AI adapter implements `AiProvider.generate()`.
+| File | Role |
+| --- | --- |
+| `src/main.ts` | Entry point: loads config and starts the provider and engine |
+| `src/config.ts` | Validates `.env` and the mode rules |
+| `src/photon.ts` | Spectrum adapter. `MessagingProvider.onMessage()` yields normalized messages with a bound `send()`. |
+| `src/engine.ts` | Turn queue and routing. `InteractionEngine.recentContext()` returns recent history per conversation. |
+| `src/ollama.ts` | `AiProvider.generate()` for `MODE=ai` |
+| `src/harness.ts` | Clients for the manager API and the staff channel |
+| `src/store.ts` | SQLite history (the last 16 messages per conversation) and delivery receipts |
 
-Run one listener per test project. While the listener is running, Spectrum handles subscription reconnects and Along reopens a closed stream with backoff. Use a fresh test text after an offline period. Receipts keep message IDs and send outcomes after message bodies roll out of the 16-message history. Ollama inference and SQLite stay local, and Photon processes texts for delivery. The `.env` file, database, and workspace runtimes are gitignored.
+Run one listener per Photon project. Spectrum reconnects subscriptions itself, and the listener reopens a closed stream with backoff. After an offline period, send a fresh test text. Inference and storage stay local, and Photon only carries the messages. `.env`, databases and workspace runtimes are gitignored.

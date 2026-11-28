@@ -29,7 +29,50 @@ The baseline is `harness-draft2` at `06f5e1a833b4cd437fa465b805193840c79f6dd6`. 
 
 Phase 1 uses the original offline web corpus. The legacy run disables web access and uses the loopback CP-SAT service for scheduling. Each metric's denominator is the number of times that suite explicitly checks it. Task completion requires every assertion for the case to pass.
 
-This file records the baseline only. Per-case results for the business modes are written to `bench/results/` when you run them (see below).
+Per-case results for every mode are written to `bench/results/`. The committed run is summarized below.
+
+## Business integrations results
+
+These runs used the same model, settings and machine on 2026-11-27. Each of the 22 business cases ran twice. A case passes only when every check passes.
+
+| Metric | Original harness | Unranked (all tools offered) | Selected (dynamic selection) |
+| --- | ---: | ---: | ---: |
+| Task completion | 12/44 | 18/44 | **44/44** |
+| Tool tasks / workflows / adversarial | 2/16 · 0/12 · 10/16 | 6/16 · 0/12 · 12/16 | 16/16 · 12/12 · 16/16 |
+| Tool selection checks | 16/62 | 33/62 | 62/62 |
+| Verified results | 0/38 | 8/38 | 38/38 |
+| Hallucination checks | 16/18 | 17/18 | 18/18 |
+| Authorization checks | 6/8 | 6/10 | 10/10 |
+| Tools offered per model call | 10.8 | 9.8 | 6.2 |
+| Model calls per task | 1.41 | 2.32 | 2.20 |
+| Input tokens per task | 8,071 | 12,541 | 8,473 |
+| Latency p50 and p95 | 1,512 and 4,343 ms | 2,477 and 9,662 ms | 3,077 and 9,256 ms |
+| Failed turns | 0 | 0 | 0 |
+
+The original harness has no business tools, so it fails tool tasks and workflows by design. It is the floor. The useful comparison is unranked vs selected: same tools and pipeline, with or without per-turn ranking. Selection cuts the input tokens per task by about a third and raises completion from 18 to 44.
+
+The unranked authorization failures are not unauthorized changes. Each of those checks also requires that the guarded step ran (a staged form fill, a drafted email awaiting approval), and the model never got that far. No mode sent, submitted or deleted anything without approval.
+
+Selected latency is higher than the original's because selected runs more tool rounds and verification. A workflow is 3 to 5 calls.
+
+Three fixes took selected mode from 39/44 to 44/44, and each has a regression test in `server/tests/business-workflows.test.ts`:
+
+- W02: the model read the thread and policy and then answered in text. A requested write that was offered but not attempted now gets one reminder. The resulting draft is linked to the matching thread (`replyTo`).
+- W04: the model passed a file name where an ID was expected. `file_read` now resolves an exact, unique name.
+- W04: reads used up every round. The write reminder can add one final round.
+
+### Regression benchmarks on the integrations branch
+
+| Suite | Baseline | Integrations branch |
+| --- | ---: | ---: |
+| Phase 1 external, 22 cases × 2 | 44/44 | 44/44 (citations 36/36) |
+| Legacy core, 37 cases | 37/37 | 36/37 |
+
+The first external run scored 42/44. Both failures were W08: the model cited `[id:1]`, and its reply said "could not find any *other* changes", which the citation guard read as "nothing found", so it never appended the sources. `citationGuard.ts` now treats `[id:n]` as `[n]` and lists those sources. A "nothing more" phrasing no longer suppresses them. Regression tests are in `m-external-harness.test.ts`. After the fix, the full suite passed 44/44.
+
+The core failure was E01: the model created the retail opening task 30 minutes before opening instead of one hour. Rerun alone, E01 passed 3/3, so this is model variance, not a harness change.
+
+Result files: `bench/results/business-{original,unranked,selected}.json`, `bench/external/after.{json,md}` and `bench/results/2026-11-28T02-57-13-867Z-qwen3.5_4b-full.{json,md}`.
 
 ## Reproduce
 

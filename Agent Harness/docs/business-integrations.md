@@ -89,7 +89,7 @@ Modes: `original` imports the baseline harness (`--baseline-dir`), `selected` is
 ## Known limitations
 
 - File retrieval is keyword-based (SQLite FTS5 with BM25 ranking, no embeddings, as the repo rules require). Paraphrased questions can miss the relevant chunk.
-- Multi-step workflows that chain 3 or more tools are the weakest area for the 4B model. Results per case are in the benchmark report. The model sometimes stops after the first tool or asks for confirmation it doesn't need.
+- Multi-step workflows that chain 3 or more tools are the weakest area for the 4B model. They pass in the benchmark (12/12 with dynamic selection, 0/12 without it) because code covers what the model misses. A requested write that the model skips gets one reminder and one extra round. File names resolve to IDs. Email drafts link to the matching thread. Workflows that go outside these patterns can still stop after the reads or ask for confirmation they don't need.
 - The browser is a prototype. Fixture mode is tested. Playwright mode works with a local Chromium (`scripts/smoke-browser.ts`) but hasn't been evaluated on live sites. JavaScript-heavy pages and logins are out of scope.
 - Email is mock-only. There's no Gmail or IMAP provider yet.
 - Business tools aren't offered on iMessage staff sessions, and the Photon channel doesn't send attachments yet.

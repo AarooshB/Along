@@ -124,6 +124,8 @@ export function checkCitations(
   const ids = new Set(sources.map((s) => s.id).filter((n): n is number => typeof n === "number"));
   let removedMarkers = 0;
   if (ids.size) {
+    // Qwen often echoes the tool's field name: "[id:1]" means "[1]".
+    out = out.replace(/\[id:\s*(\d{1,2})\]/gi, "[$1]");
     out = out.replace(/\[(\d{1,2})\]/g, (m, n: string) => {
       if (ids.has(Number(n))) return m;
       removedMarkers++;
@@ -140,7 +142,9 @@ export function checkCitations(
     (ids.size > 0 && /\[\d{1,2}\]/.test(out));
   const max = opts.appendSources ?? 2;
   // "I couldn't find anything" needs no source list.
-  const notFound = /\b(?:couldn'?t|could not|didn'?t|did not|unable to|can'?t)\b[^.]{0,40}\b(?:find|found|open|look)|\bno (?:relevant )?(?:results|information)\b/i.test(out);
+  // "...couldn't find any other changes" still reports findings, so it keeps its sources.
+  const notFound = /\b(?:couldn'?t|could not|didn'?t|did not|unable to|can'?t)\b[^.]{0,40}\b(?:find|found|open|look)|\bno (?:relevant )?(?:results|information)\b/i.test(out) &&
+    !/\b(?:any|anything|no)\s+(?:other|else|more|additional|further)\b/i.test(out);
   if (!citesSomething && sources.length && max > 0 && !notFound) {
     // Prefer sources the model referenced by [n]; else the first ones (rank order).
     const unique = new Map<string, CitedSource>();

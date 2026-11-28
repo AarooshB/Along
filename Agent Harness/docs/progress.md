@@ -51,3 +51,14 @@ The harness gained optional web research (`research`, `web_search`, `web_fetch`)
 | Offering the new tools on every turn doubled prompt tokens (7.2k → 13.9k) and model calls (1.25 → 1.95), and the model preferred raw `web_search` snippets over `research`. | Per-turn `offer` predicates and pre-routing: 8.0k tokens, 1.32 calls, 44/44 vs 39/44 tasks. |
 | Review: company questions ("look up our refund policy", "search for Maya's tasks") reached the search provider; a staff thread with a link was routed to `web_fetch`, blocking its schedule; reads after a write were refused as duplicates. | Internal-noun guard, focused turns get no optional tools, duplicate memo cleared after writes. Regression tests in `m-` and `n-external`. |
 | Security: hostile HTML froze extraction for 44 s; the model could open an attacker URL carrying company data; bare-domain links bypassed the citation guard; zero-width/homoglyph injections passed. | Linear-time extraction (< 50 ms), URL grounding for web tools, scheme-less link checks, normalized injection matching. `o-external-security`. |
+
+## Phase 2 and 4: harness reliability and business integrations
+
+The harness gained documents, files, spreadsheets, a mock mailbox and a restricted browser behind provider interfaces, all off unless `BUSINESS_ENABLED=true`. Every tool call goes through the same pipeline: per-turn tool ranking, schema validation, execution-time permissions, `APPROVE <token>` for external sends and destructive actions, an idempotency ledger, retries for reads only, deterministic verification and loop guards. [Business integrations](business-integrations.md) · [Evaluation](../bench/business/README.md)
+
+| Finding (live Qwen, fixtures) | Change and verification |
+| --- | --- |
+| Offering every allowed tool: 18/44 tasks, 0/12 workflows, 12.5k input tokens per task. | Dynamic selection (`toolSelection.ts`): 6.2 tools per call, 8.5k tokens, 44/44 tasks, 12/12 workflows. |
+| W02/W04: after reading, the model answered in text instead of making the requested draft or document; it passed file names as IDs; reads used every round. | One reminder for a requested, unattempted write (plus one extra round), file name resolution and email thread linking. `business-workflows.test.ts`. |
+| Phase 1 regression: W08 lost its source list when the model wrote `[id:1]` and "could not find any other …". | The citation guard reads `[id:n]` and ignores "nothing more" phrasing. `m-external-harness.test.ts`; external 44/44. |
+

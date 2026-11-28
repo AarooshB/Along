@@ -225,6 +225,17 @@ describe("M citation guard", () => {
     expect(r.reply).toMatch(/Sources: https:\/\/brightminds\.example\/prices , https:\/\/tutorhub\.example\/rates$/);
   });
 
+  it("treats [id:n] markers as citations and lists them (W08 live failure)", () => {
+    const r = checkCitations("Fees rose to $45 [id:1]. I could not find any other specific changes.", web, "q");
+    expect(r.reply).toContain("$45 [1].");
+    expect(r.reply).toMatch(/Sources: \[1\] https:\/\/brightminds\.example\/prices$/);
+  });
+
+  it("appends sources when the answer only says it found nothing more", () => {
+    const r = checkCitations("Two competitors charge $45 and $60. I could not find any other prices.", web, "q");
+    expect(r.reply).toContain("Sources: https://brightminds.example/prices");
+  });
+
   it("allows URLs the user sent", () => {
     const r = checkCitations("I read https://user.example/page", [{ callId: "c", tool: "web_fetch", ok: true, output: { url: "https://user.example/page", finalUrl: "https://user.example/page", title: "t" } }], "read https://user.example/page");
     expect(r.removedUrls).toEqual([]);

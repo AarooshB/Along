@@ -21,6 +21,7 @@ import type {
   TraceEvent,
   ToolCall,
   TraceEventData,
+  TurnUsage,
 } from "./types";
 
 /** What the app-specific context builder returns for one turn. */
@@ -235,6 +236,7 @@ export class AgentHarness {
       durationMs: Math.round(performance.now() - turnStarted),
       failed,
       status: turnStatus(toolResults, failed),
+      usage: turnUsage(trace),
     });
 
     record({ type: "user_message", content: userText });
@@ -680,6 +682,26 @@ function urlArgument(args: unknown): string | undefined {
   }
   const url = a && typeof a === "object" ? (a as { url?: unknown }).url : undefined;
   return typeof url === "string" ? url : undefined;
+}
+
+/** Sums model calls, tokens, prompt size and tool counts from one turn's trace. */
+export function turnUsage(trace: TraceEvent[]): TurnUsage {
+  const usage: TurnUsage = { modelCalls: 0, promptTokens: 0, outputTokens: 0, maxPromptBytes: 0, toolsOfferedPerCall: 0, modelMs: 0, toolCalls: 0 };
+  let offered = 0;
+  for (const event of trace) {
+    if (event.type === "llm_request") {
+      usage.modelCalls += 1;
+      offered += event.tools.length;
+      if (typeof event.promptBytes === "number") usage.maxPromptBytes = Math.max(usage.maxPromptBytes, event.promptBytes);
+    } else if (event.type === "llm_response") {
+      const meta = event.meta ?? {};
+      usage.promptTokens += typeof meta.promptTokens === "number" ? meta.promptTokens : 0;
+      usage.outputTokens += typeof meta.outputTokens === "number" ? meta.outputTokens : 0;
+      usage.modelMs += event.durationMs;
+    } else if (event.type === "tool_call") usage.toolCalls += 1;
+  }
+  usage.toolsOfferedPerCall = usage.modelCalls ? Math.round((offered / usage.modelCalls) * 10) / 10 : 0;
+  return usage;
 }
 
 /** Tools the assistant called in the most recent complete turn of `history`. */

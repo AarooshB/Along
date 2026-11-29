@@ -104,3 +104,17 @@ describe("cross-turn write reconciliation", () => {
     expect(second.toolResults[0].reconciled).toBeUndefined();
   });
 });
+
+describe("turn usage accounting", () => {
+  it("sums model calls, provider tokens and offered tools from the trace", async () => {
+    const probe = rowTool("before_write");
+    const registry = new ToolRegistry();
+    registry.register(probe.tool);
+    const withTokens = (r: ReturnType<typeof say>, p: number, o: number) => ({ ...r, meta: { promptTokens: p, outputTokens: o } });
+    const llm = new MockLLMClient([withTokens(callTools(["add_student_row", { student: "Ana" }]), 900, 20), withTokens(say("Unsure."), 1000, 8)]);
+    const harness = new AgentHarness({ llm, registry, buildContext: "x", promptBudgetBytes: 50_000 });
+    const result = await harness.handleMessage({ actor, sessionId: "u", text: "Add Ana to the tracker" });
+    expect(result.usage).toMatchObject({ modelCalls: 2, promptTokens: 1900, outputTokens: 28, toolCalls: 1, toolsOfferedPerCall: 1 });
+    expect(result.usage!.maxPromptBytes).toBeGreaterThan(0);
+  });
+});

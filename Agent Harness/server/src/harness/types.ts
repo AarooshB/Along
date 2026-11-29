@@ -291,4 +291,19 @@ export interface AgentTurnResult {
   status?: ExecutionStatus;
   /** True when this result was returned from the idempotency cache (same messageId seen before). */
   replayed?: boolean;
+  /** Model and context consumption for the turn, summed from the trace. */
+  usage?: TurnUsage;
+}
+
+export interface TurnUsage {
+  modelCalls: number;
+  /** Provider-reported tokens; 0 when the client does not report them (mock). */
+  promptTokens: number;
+  outputTokens: number;
+  /** Largest serialized request this turn (messages + tool schemas), when the budget is measured. */
+  maxPromptBytes: number;
+  /** Tool schemas offered per model call, averaged. */
+  toolsOfferedPerCall: number;
+  modelMs: number;
+  toolCalls: number;
 }

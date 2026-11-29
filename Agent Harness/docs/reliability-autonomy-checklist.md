@@ -20,7 +20,7 @@ Legend: `[x]` done and committed · `[~]` in progress · `[ ]` not started
 - [ ] Malformed tool-call recovery tests (bad JSON, wrong types, unknown tool, string-encoded args)
 - [ ] Tool timeout / provider-unavailable / cancellation behaviour covered by tests
 - [ ] Turn-level execution budget + loop detection covered (repeated failing write, ping-pong)
-- [ ] Token accounting in traces (per-turn input/output totals, context section sizes)
+- [x] Per-turn `usage` on `AgentTurnResult` (model calls, prompt/output tokens, peak prompt bytes, tools per call)
 
 ## Stage C/D — integrations
 - [ ] Gaps in documents/files/spreadsheets/email/browser found in review fixed (see list)
@@ -55,3 +55,5 @@ Legend: `[x]` done and committed · `[~]` in progress · `[ ]` not started
 - 2026-11-28: selection eval + probes. Before/after (seeded data): dev 19→26/26, test 20→31/31,
   holdout 9→19/20 (seen once), holdout2 11→21/22 on first unseen run (22/22 after the trap fix).
   Empty workspace: holdout2 21/22. Mean tools offered 2.9 → 4.2. 674 tests pass.
+- 2026-11-28: live regression of existing business suite after selection changes: selected 44/44 (unchanged),
+  8,418 input tokens/task (was 8,473), p50 3.0 s / p95 9.0 s. File: bench/reliability/business-selected-after.json

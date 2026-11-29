@@ -6,6 +6,7 @@
  * the `x-user-id` header. The server resolves it to { companyId, role } — the
  * client never sends a companyId for business data.
  */
+import { businessHealth } from "./business";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
 import { UnknownUserError, type Runtime } from "./bootstrap";
@@ -96,6 +97,7 @@ export function createApp(rt: Runtime) {
       profileContextMode: rt.config.profileContextMode,
       adapters: { action: rt.config.adapters.action, memory: rt.config.adapters.memory },
       ...(rt.config.business?.enabled ? { businessEnabled: true } : {}),
+      ...(rt.business ? { providers: await businessHealth(rt.business) } : {}),
     });
   });
 

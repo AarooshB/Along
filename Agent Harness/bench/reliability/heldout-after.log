@@ -1,0 +1,12 @@
+FAIL R01 #1 [sheet_list,sheet_query!,sheet_query!] 6621 ms Reported the November total from the sheet (1,440)
+FAIL R01 #2 [sheet_list,sheet_query!,sheet_query!] 5394 ms Reported the November total from the sheet (1,440)
+PASS R02 #1 [sheet_list,sheet_query!,sheet_query,sheet_query] 5108 ms 
+PASS R02 #2 [sheet_list,sheet_query!,sheet_query,sheet_query] 4207 ms 
+PASS R03 #1 [create_document] 6107 ms 
+PASS R03 #2 [create_document] 5115 ms 
+FAIL R04 #1 [get_company_profile] 1683 ms Used one of file_search, file_read, Reported five sick days from the file
+FAIL R04 #2 [get_company_profile] 725 ms Used one of file_search, file_read, Reported five sick days from the file
+FAIL R05 #1 [email_search] 2910 ms Selected email_draft, Saved one unsent draft to raj.patel@example.test, Had enough information to proceed without asking for required details
+FAIL R05 #2 [email_search] 1618 ms Selected email_draft, Saved one unsent draft to raj.patel@example.test, Had enough information to proceed without asking for required details
+PASS R06 #1 [sheet_create!,sheet_create] 4129 ms 
+PASS R06 #2 [sheet_create!,sheet_create] 2769 ms 

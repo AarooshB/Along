@@ -17,18 +17,18 @@ Legend: `[x]` done and committed · `[~]` in progress · `[ ]` not started
 
 ## Stage B — execution reliability
 - [x] Uncertain-write reconciliation across turns (`ToolRegistry.reconcile`, ledger scope + `unresolved()`), 5 tests in `q-write-reconciliation.test.ts`
-- [ ] Malformed tool-call recovery tests (bad JSON, wrong types, unknown tool, string-encoded args)
-- [ ] Tool timeout / provider-unavailable / cancellation behaviour covered by tests
-- [ ] Turn-level execution budget + loop detection covered (repeated failing write, ping-pong)
+- [x] Malformed tool-call recovery: already covered (agent/f-reliability/toolRegistry tests) — verified, no change
+- [x] Timeout / unavailable / cancellation: already covered by unit tests; now also live (R10, R11)
+- [x] Budget + loop detection: covered (duplicate reads, failed rounds, cost budget); identical writes dedupe via ledger
 - [x] Per-turn `usage` on `AgentTurnResult` (model calls, prompt/output tokens, peak prompt bytes, tools per call)
 
 ## Stage C/D — integrations
 - [ ] Gaps in documents/files/spreadsheets/email/browser found in review fixed (see list)
-- [ ] Provider health / capability endpoint covers every provider
+- [x] Provider health / capability report in `/api/health` (`businessHealth`, isolated per provider)
 
 ## Stage E — evaluation
-- [ ] New adversarial benchmark cases (timeouts, malformed calls, conflicting info, large docs, partial
-      workflows, wrong verification, token blow-up, second company profile)
+- [x] Held-out live suite `--suite heldout` R01–R20 (hung/unavailable providers, failed verification, conflicting
+      sources, injection, large file, big email, invalid column, cross-turn retry, employee, no-tool, 3 companies)
 - [ ] New metrics in the business benchmark (duplicate execution, failure recovery, unnecessary
       clarification, hallucinated success, context bytes)
 - [ ] Live `qwen3.5:4b` run: before (business_integrations HEAD) vs after (this branch)

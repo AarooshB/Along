@@ -98,3 +98,16 @@ describe("write intent clauses", () => {
     expect(requestedWrite("Please write the report", doc)).toBe(true);
   });
 });
+
+describe("provider health", () => {
+  it("reports every provider's capabilities and isolates a failing health check", async () => {
+    const { businessHealth } = await import("../src/business");
+    const { rt } = business();
+    rt.business!.email!.health = async () => { throw new Error("mailbox offline"); };
+    const report = await businessHealth(rt.business!);
+    expect(report.documents).toMatchObject({ ok: true });
+    expect(report.spreadsheets).toMatchObject({ ok: true, capabilities: expect.arrayContaining(["query", "append"]) });
+    expect(report.email).toEqual({ ok: false, detail: "mailbox offline" });
+    expect(report.browser).toMatchObject({ ok: false });
+  });
+});

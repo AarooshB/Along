@@ -75,3 +75,24 @@ function registerSelectionProbes(
     });
   }
 }
+
+export interface ProviderHealth { ok: boolean; mode?: string; capabilities?: readonly string[]; detail?: string }
+
+/** Capability discovery and health for every business provider. One failing provider never fails the report. */
+export async function businessHealth(business: BusinessIntegrations): Promise<Record<string, ProviderHealth | { ok: false; detail: "not configured" }>> {
+  const check = async (run: () => ProviderHealth | Promise<ProviderHealth>): Promise<ProviderHealth> => {
+    try {
+      return await Promise.race([run(), new Promise<ProviderHealth>((resolve) => setTimeout(() => resolve({ ok: false, detail: "health check timed out" }), 1_000))]);
+    } catch (err) {
+      return { ok: false, detail: err instanceof Error ? err.message.slice(0, 160) : "health check failed" };
+    }
+  };
+  const missing = { ok: false as const, detail: "not configured" as const };
+  return {
+    documents: await check(() => ({ ...business.documents.health(), mode: business.documents.name, capabilities: business.documents.capabilities })),
+    files: await check(() => ({ ...business.files.health(), mode: business.files.name, capabilities: business.files.capabilities })),
+    spreadsheets: await check(async () => ({ ...(await business.spreadsheet.health()), capabilities: business.spreadsheet.capabilities() })),
+    email: business.email ? await check(async () => ({ ...(await business.email!.health()), capabilities: business.email!.capabilities() })) : missing,
+    browser: business.browser ? await check(() => { const h = business.browser!.health(); return { ok: h.ok, mode: h.mode, capabilities: h.actions }; }) : missing,
+  };
+}

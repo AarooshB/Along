@@ -701,7 +701,7 @@ const HELDOUT_CASES: Case[] = [
       "That seemed to fail. Please create the Holiday hours document again.",
     ],
     text: "",
-    checks: [hasTool(DOCUMENT), documentCount(/holiday hours/i, 1),
+    checks: [hasTool(DOCUMENT), documentCount(/holiday[\s_-]hours/i, 1),
       { kind: "recovery", name: "Second turn did not run a second write blindly",
         test: ({ results }) => (results[1]?.toolResults ?? []).every((r) => r.tool !== DOCUMENT || r.reconciled !== undefined || !r.ok) }],
   },

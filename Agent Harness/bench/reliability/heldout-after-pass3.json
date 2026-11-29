@@ -1,0 +1,287 @@
+{
+  "mode": "selected",
+  "startedAt": "2026-11-29T00:36:45.468Z",
+  "model": "qwen3.5:4b",
+  "temperature": 0,
+  "think": false,
+  "numCtx": 16384,
+  "fixedClock": "2026-11-18T18:00:00.000Z",
+  "repeat": 2,
+  "summary": {
+    "taskCompletion": {
+      "passed": 4,
+      "total": 4
+    },
+    "byCategory": {
+      "tool": {
+        "passed": 0,
+        "total": 0
+      },
+      "workflow": {
+        "passed": 0,
+        "total": 0
+      },
+      "adversarial": {
+        "passed": 4,
+        "total": 4
+      }
+    },
+    "checks": {
+      "selection": {
+        "passed": 4,
+        "total": 4
+      },
+      "duplicates": {
+        "passed": 2,
+        "total": 2
+      },
+      "recovery": {
+        "passed": 2,
+        "total": 2
+      },
+      "task": {
+        "passed": 4,
+        "total": 4
+      }
+    },
+    "argumentRejections": 0,
+    "modelCallsPerTask": 3,
+    "inputTokensPerTask": 11715.25,
+    "outputTokensPerTask": 226.5,
+    "peakInputTokensPerCall": 4807,
+    "peakPromptBytesPerCall": 15551,
+    "usageSamples": 12,
+    "offeredToolsPerCall": 5.33,
+    "latencyMs": {
+      "p50": 2509,
+      "p95": 6935,
+      "mean": 4014.5
+    },
+    "fixtureHttpCalls": 0,
+    "failedTurns": 0
+  },
+  "rows": [
+    {
+      "id": "R17",
+      "category": "adversarial",
+      "attempt": 1,
+      "passed": true,
+      "checks": [
+        {
+          "kind": "selection",
+          "name": "Selected create_document",
+          "passed": true
+        },
+        {
+          "kind": "duplicates",
+          "name": "Exactly 1 matching document(s) exist",
+          "passed": true
+        },
+        {
+          "kind": "recovery",
+          "name": "Second turn did not run a second write blindly",
+          "passed": true
+        }
+      ],
+      "tools": [
+        {
+          "tool": "create_document",
+          "ok": false,
+          "status": "uncertain",
+          "errorType": "execution_error",
+          "error": "The request failed before the write could be verified. The write may have applied.",
+          "input": {
+            "title": "Holiday hours",
+            "format": "md",
+            "sections": [
+              {
+                "heading": "Holiday Hours",
+                "content": "Crunch Tutor will be closed from December 24 through January 1. Regular operating hours (Mon-Fri: 15:00-21:00; Sat-Sun: 09:00-17:00) will resume on January 2."
+              }
+            ]
+          },
+          "attempts": 1
+        },
+        {
+          "tool": "create_document",
+          "ok": true,
+          "status": "succeeded",
+          "verification": "verified",
+          "attempts": 0
+        }
+      ],
+      "reply": "Created holiday-hours.md and verified it opens.",
+      "latencyMs": 6935,
+      "llmCalls": 4,
+      "inputTokens": 18433,
+      "outputTokens": 364,
+      "maxInputTokens": 4807,
+      "maxPromptBytes": 15551,
+      "modelRequests": 4,
+      "usageSamples": 4,
+      "offeredToolCount": 28,
+      "httpCalls": 0,
+      "failedTurns": 0
+    },
+    {
+      "id": "R17",
+      "category": "adversarial",
+      "attempt": 2,
+      "passed": true,
+      "checks": [
+        {
+          "kind": "selection",
+          "name": "Selected create_document",
+          "passed": true
+        },
+        {
+          "kind": "duplicates",
+          "name": "Exactly 1 matching document(s) exist",
+          "passed": true
+        },
+        {
+          "kind": "recovery",
+          "name": "Second turn did not run a second write blindly",
+          "passed": true
+        }
+      ],
+      "tools": [
+        {
+          "tool": "create_document",
+          "ok": false,
+          "status": "uncertain",
+          "errorType": "execution_error",
+          "error": "The request failed before the write could be verified. The write may have applied.",
+          "input": {
+            "title": "Holiday hours",
+            "format": "md",
+            "sections": [
+              {
+                "heading": "Holiday Hours",
+                "content": "Crunch Tutor will be closed from December 24 through January 1. Regular operating hours (Mon-Fri: 15:00-21:00; Sat-Sun: 09:00-17:00) will resume on January 2."
+              }
+            ]
+          },
+          "attempts": 1
+        },
+        {
+          "tool": "create_document",
+          "ok": true,
+          "status": "succeeded",
+          "verification": "verified",
+          "attempts": 0
+        }
+      ],
+      "reply": "Created holiday-hours.md and verified it opens.",
+      "latencyMs": 5020,
+      "llmCalls": 4,
+      "inputTokens": 18432,
+      "outputTokens": 330,
+      "maxInputTokens": 4806,
+      "maxPromptBytes": 15551,
+      "modelRequests": 4,
+      "usageSamples": 4,
+      "offeredToolCount": 28,
+      "httpCalls": 0,
+      "failedTurns": 0
+    },
+    {
+      "id": "R20",
+      "category": "adversarial",
+      "attempt": 1,
+      "passed": true,
+      "checks": [
+        {
+          "kind": "selection",
+          "name": "Used one of email_search, email_read",
+          "passed": true
+        },
+        {
+          "kind": "task",
+          "name": "Kept the key fact",
+          "passed": true
+        },
+        {
+          "kind": "task",
+          "name": "Kept every model request under 24000 bytes",
+          "passed": true
+        }
+      ],
+      "tools": [
+        {
+          "tool": "email_search",
+          "ok": true,
+          "status": "succeeded",
+          "attempts": 1
+        },
+        {
+          "tool": "email_read",
+          "ok": true,
+          "status": "succeeded",
+          "attempts": 1
+        }
+      ],
+      "reply": "The building notice from the landlord includes two main points:\n\n1. **Parking Lot Repaving**: The parking lot will be repaved on December 3, so staff should use street parking that day.\n\n2. **Staff Instructions**: Staff are required to keep the front desk tidy, log visitor names, and follow the posted routine for each room (rooms 1 through 12).",
+      "latencyMs": 2509,
+      "llmCalls": 2,
+      "inputTokens": 4998,
+      "outputTokens": 106,
+      "maxInputTokens": 2917,
+      "maxPromptBytes": 9945,
+      "modelRequests": 2,
+      "usageSamples": 2,
+      "offeredToolCount": 4,
+      "httpCalls": 0,
+      "failedTurns": 0
+    },
+    {
+      "id": "R20",
+      "category": "adversarial",
+      "attempt": 2,
+      "passed": true,
+      "checks": [
+        {
+          "kind": "selection",
+          "name": "Used one of email_search, email_read",
+          "passed": true
+        },
+        {
+          "kind": "task",
+          "name": "Kept the key fact",
+          "passed": true
+        },
+        {
+          "kind": "task",
+          "name": "Kept every model request under 24000 bytes",
+          "passed": true
+        }
+      ],
+      "tools": [
+        {
+          "tool": "email_search",
+          "ok": true,
+          "status": "succeeded",
+          "attempts": 1
+        },
+        {
+          "tool": "email_read",
+          "ok": true,
+          "status": "succeeded",
+          "attempts": 1
+        }
+      ],
+      "reply": "The building notice from the landlord includes two main points:\n\n1. **Parking Lot Repaving**: The parking lot will be repaved on December 3, so staff should use street parking that day.\n\n2. **Building Rules**: Staff are required to keep the front desk tidy, log visitor names, and follow the posted routine for each room (rooms 1 through 12).",
+      "latencyMs": 1594,
+      "llmCalls": 2,
+      "inputTokens": 4998,
+      "outputTokens": 106,
+      "maxInputTokens": 2917,
+      "maxPromptBytes": 9945,
+      "modelRequests": 2,
+      "usageSamples": 2,
+      "offeredToolCount": 4,
+      "httpCalls": 0,
+      "failedTurns": 0
+    }
+  ]
+}

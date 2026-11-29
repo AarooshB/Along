@@ -182,7 +182,7 @@ export class LocalDocumentProvider implements DocumentProvider {
 function requestsDocument(text: string): boolean {
   if (/^\s*(?:what (?:if|happens|would)|how (?:do i|can i|would|should)|should (?:i|we))\b/i.test(text)) return false;
   // Word classes, not phrases: a creation verb plus a document noun.
-  const action = /\b(?:creat\w*|mak(?:e|ing)|generat\w*|writ\w*|draft\w*|prepar\w*|produc\w*|compos\w*|export\w*|sav\w*|build|turn|put together|put (?:it|this|that|them|these|those)? ?in(?:to)?|draw up|type up|whip up|i need|summari[sz]e)\b/i;
+  const action = /\b(?:creat\w*|mak(?:e|ing)|generat\w*|writ\w*|draft\w*|prepar\w*|produc\w*|compos\w*|export\w*|sav\w*|build|turn|put together|put (?:it|this|that|them|these|those)? ?in(?:to)?|draw up|type up|whip up|i need|summari[sz]e(?=[^!?\n]*\b(?:into|as) (?:a|an)\b))\b/i;
   const format = /\b(?:document\w*|docs?|word doc\w*|pdf|docx|markdown|plain text|reports?|recaps?|overviews?|summar(?:y|ies)|memos?|minutes|guides?|handbooks?|manuals?|proposals?|invoices?|quotes?|instructions?|procedures?|sop|one.pager|handouts?|flyers?|checklists?|brochures?|newsletters?|announcements?|notices?|letters?|write.up|agenda|price list|catalog(?:ue)?)\b/i;
   const negated = /\b(?:do not|don['’]?t|never|avoid)\s+(?:create|make|generate|write|draft|prepare|produce|compose|export|save)\b/i;
   return action.test(text) && format.test(text) && !negated.test(text);

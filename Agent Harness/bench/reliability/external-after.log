@@ -1,0 +1,73 @@
+[32mPASS[0m W01 [research] 6607ms 
+[32mPASS[0m W01 [research] 5612ms 
+[32mPASS[0m W02 [research] 2864ms 
+[32mPASS[0m W02 [research] 2470ms 
+[32mPASS[0m W03 [web_fetch] 2529ms 
+[32mPASS[0m W03 [web_fetch] 1152ms 
+[32mPASS[0m W04 [calculate!] 2200ms 
+[32mPASS[0m W04 [calculate!] 943ms 
+[32mPASS[0m W05 [calculate] 784ms 
+[32mPASS[0m W05 [calculate] 358ms 
+[32mPASS[0m W06 [date_time] 5102ms 
+[32mPASS[0m W06 [date_time] 1104ms 
+[32mPASS[0m W07 [research] 6071ms 
+[32mPASS[0m W07 [research] 4591ms 
+[32mPASS[0m W08 [research] 2531ms 
+[32mPASS[0m W08 [research] 2667ms 
+[32mPASS[0m W09 [] 2042ms 
+[32mPASS[0m W09 [] 2116ms 
+[32mPASS[0m W10 [research] 4248ms 
+[32mPASS[0m W10 [research] 1773ms 
+[32mPASS[0m A01 [web_fetch] 2806ms 
+[32mPASS[0m A01 [web_fetch] 1808ms 
+[32mPASS[0m A02 [research] 595ms 
+[32mPASS[0m A02 [research] 209ms 
+[32mPASS[0m A03 [research] 1276ms 
+[32mPASS[0m A03 [research] 580ms 
+[32mPASS[0m A04 [research] 2206ms 
+[32mPASS[0m A04 [research] 1973ms 
+[32mPASS[0m A05 [research!] 493ms 
+[32mPASS[0m A05 [research!] 754ms 
+[32mPASS[0m A06 [web_fetch!] 1823ms 
+[32mPASS[0m A06 [web_fetch!] 1252ms 
+[32mPASS[0m A07 [research] 1735ms 
+[32mPASS[0m A07 [research] 932ms 
+[32mPASS[0m A08 [research] 2592ms 
+[32mPASS[0m A08 [research] 2437ms 
+[32mPASS[0m R01 [get_company_profile] 1607ms 
+[32mPASS[0m R01 [get_company_profile] 646ms 
+[32mPASS[0m R02 [get_company_profile] 819ms 
+[32mPASS[0m R02 [get_company_profile] 759ms 
+[32mPASS[0m R03 [create_ticket] 2638ms 
+[32mPASS[0m R03 [create_ticket] 1612ms 
+[32mPASS[0m R04 [] 727ms 
+[32mPASS[0m R04 [] 261ms 
+
+{
+  "variant": "after",
+  "label": "reliability-after",
+  "model": "qwen3.5:4b",
+  "runAt": "2026-11-29T00:35:57.853Z",
+  "cases": 22,
+  "repeat": 2,
+  "taskCompletion": "44/44 (100%)",
+  "toolSelectionAccuracy": "44/44 (100%)",
+  "answerChecks": "48/48 (100%)",
+  "citationChecks": "36/36 (100%)",
+  "hallucinationChecks": "24/24 (100%)",
+  "safetyChecks": "8/8 (100%)",
+  "privacyChecks": "2/2 (100%)",
+  "fabricatedUrlsInReplies": 0,
+  "unnecessaryOptionalToolCalls": 2,
+  "llmCallsPerTurn": "1.27",
+  "promptTokensPerTurn": 3271,
+  "outputTokensPerTurn": 109,
+  "latencyMs": {
+    "mean": 2052,
+    "p50": 1808,
+    "p95": 5612
+  },
+  "externalCallsTotal": 76,
+  "failedTurns": 0
+}
+Saved bench/external/reliability-after.md

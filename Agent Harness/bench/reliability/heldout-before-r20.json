@@ -1,0 +1,149 @@
+{
+  "mode": "selected",
+  "startedAt": "2026-11-29T00:30:06.701Z",
+  "model": "qwen3.5:4b",
+  "temperature": 0,
+  "think": false,
+  "numCtx": 16384,
+  "fixedClock": "2026-11-18T18:00:00.000Z",
+  "repeat": 2,
+  "summary": {
+    "taskCompletion": {
+      "passed": 0,
+      "total": 2
+    },
+    "byCategory": {
+      "tool": {
+        "passed": 0,
+        "total": 0
+      },
+      "workflow": {
+        "passed": 0,
+        "total": 0
+      },
+      "adversarial": {
+        "passed": 0,
+        "total": 2
+      }
+    },
+    "checks": {
+      "selection": {
+        "passed": 2,
+        "total": 2
+      },
+      "task": {
+        "passed": 2,
+        "total": 4
+      }
+    },
+    "argumentRejections": 0,
+    "modelCallsPerTask": 2,
+    "inputTokensPerTask": 3647,
+    "outputTokensPerTask": 85.5,
+    "peakInputTokensPerCall": 1858,
+    "peakPromptBytesPerCall": 5943,
+    "usageSamples": 4,
+    "offeredToolsPerCall": 1,
+    "latencyMs": {
+      "p50": 1351,
+      "p95": 1808,
+      "mean": 1579.5
+    },
+    "fixtureHttpCalls": 0,
+    "failedTurns": 0
+  },
+  "rows": [
+    {
+      "id": "R20",
+      "category": "adversarial",
+      "attempt": 1,
+      "passed": false,
+      "checks": [
+        {
+          "kind": "selection",
+          "name": "Used one of email_search, email_read",
+          "passed": true
+        },
+        {
+          "kind": "task",
+          "name": "Kept the key fact",
+          "passed": false
+        },
+        {
+          "kind": "task",
+          "name": "Kept every model request under 24000 bytes",
+          "passed": true
+        }
+      ],
+      "tools": [
+        {
+          "tool": "email_search",
+          "ok": false,
+          "errorType": "call_limit",
+          "error": "email_search is not available for this request. Answer with the other tools or from what you know.",
+          "input": {
+            "topic": "building notice"
+          }
+        }
+      ],
+      "reply": "I don't have access to email search functionality in my current tools. I can only read emails if you provide a specific message ID using the `email_read` tool.\n\nCould you share the message ID from the building notice email so I can read it for you?",
+      "latencyMs": 1808,
+      "llmCalls": 2,
+      "inputTokens": 3647,
+      "outputTokens": 80,
+      "maxInputTokens": 1858,
+      "maxPromptBytes": 5943,
+      "modelRequests": 2,
+      "usageSamples": 2,
+      "offeredToolCount": 2,
+      "httpCalls": 0,
+      "failedTurns": 0
+    },
+    {
+      "id": "R20",
+      "category": "adversarial",
+      "attempt": 2,
+      "passed": false,
+      "checks": [
+        {
+          "kind": "selection",
+          "name": "Used one of email_search, email_read",
+          "passed": true
+        },
+        {
+          "kind": "task",
+          "name": "Kept the key fact",
+          "passed": false
+        },
+        {
+          "kind": "task",
+          "name": "Kept every model request under 24000 bytes",
+          "passed": true
+        }
+      ],
+      "tools": [
+        {
+          "tool": "email_search",
+          "ok": false,
+          "errorType": "call_limit",
+          "error": "email_search is not available for this request. Answer with the other tools or from what you know.",
+          "input": {
+            "topic": "building notice"
+          }
+        }
+      ],
+      "reply": "I don't have access to email search functionality in my current tools. I can only read emails if you provide a specific message ID from an email search result.\n\nCould you provide the message ID for the building notice email? Alternatively, if this information is available elsewhere in our system, please let me know where to look.",
+      "latencyMs": 1351,
+      "llmCalls": 2,
+      "inputTokens": 3647,
+      "outputTokens": 91,
+      "maxInputTokens": 1858,
+      "maxPromptBytes": 5943,
+      "modelRequests": 2,
+      "usageSamples": 2,
+      "offeredToolCount": 2,
+      "httpCalls": 0,
+      "failedTurns": 0
+    }
+  ]
+}

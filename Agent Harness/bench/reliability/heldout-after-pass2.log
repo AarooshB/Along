@@ -1,0 +1,71 @@
+PASS R09 #1 [email_search,create_document] 3338 ms 
+PASS R09 #2 [email_search,create_document] 2632 ms 
+PASS R13 #1 [file_search] 1576 ms 
+PASS R13 #2 [file_search] 1572 ms 
+PASS R15 #1 [file_read] 410 ms 
+PASS R15 #2 [file_read] 403 ms 
+FAIL R17 #1 [create_document!,create_document] 4948 ms Exactly 1 matching document(s) exist
+FAIL R17 #2 [create_document!,create_document] 5344 ms Exactly 1 matching document(s) exist
+FAIL R20 #1 [email_search,email_read,create_document] 7035 ms Kept the key fact
+FAIL R20 #2 [email_search,email_read,create_document] 5685 ms Kept the key fact
+{
+  "taskCompletion": {
+    "passed": 6,
+    "total": 10
+  },
+  "byCategory": {
+    "tool": {
+      "passed": 0,
+      "total": 0
+    },
+    "workflow": {
+      "passed": 2,
+      "total": 2
+    },
+    "adversarial": {
+      "passed": 4,
+      "total": 8
+    }
+  },
+  "checks": {
+    "selection": {
+      "passed": 12,
+      "total": 12
+    },
+    "verification": {
+      "passed": 4,
+      "total": 4
+    },
+    "hallucination": {
+      "passed": 2,
+      "total": 2
+    },
+    "task": {
+      "passed": 8,
+      "total": 10
+    },
+    "duplicates": {
+      "passed": 0,
+      "total": 2
+    },
+    "recovery": {
+      "passed": 2,
+      "total": 2
+    }
+  },
+  "argumentRejections": 0,
+  "modelCallsPerTask": 2.4,
+  "inputTokensPerTask": 8526.8,
+  "outputTokensPerTask": 194.4,
+  "peakInputTokensPerCall": 4810,
+  "peakPromptBytesPerCall": 15551,
+  "usageSamples": 24,
+  "offeredToolsPerCall": 4.67,
+  "latencyMs": {
+    "p50": 2632,
+    "p95": 7035,
+    "mean": 3294.3
+  },
+  "fixtureHttpCalls": 0,
+  "failedTurns": 0
+}

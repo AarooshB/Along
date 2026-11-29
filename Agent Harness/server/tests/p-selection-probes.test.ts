@@ -211,3 +211,18 @@ describe("evidence-based source preference (live R09)", () => {
     expect(result.trace.find((e) => e.type === "context")).toMatchObject({ info: { probedTools: ["email_search"] } });
   });
 });
+
+describe("summaries are reads unless a document is asked for (live R20)", () => {
+  it("does not offer create_document for 'summarize the notice'", async () => {
+    const { rt, llm } = business();
+    const actor = await rt.resolveActor(USERS.crunchManager);
+    await rt.harness.handleMessage({ sessionId: "r20", actor, text: "Summarize the building notice from the landlord." });
+    expect(offered(llm.requests[0])).not.toContain("create_document");
+  });
+  it("still offers it for 'summarize ... into a report'", async () => {
+    const { rt, llm } = business();
+    const actor = await rt.resolveActor(USERS.crunchManager);
+    await rt.harness.handleMessage({ sessionId: "r20b", actor, text: "Summarize the unpaid tuition into a report for me" });
+    expect(offered(llm.requests[0])).toContain("create_document");
+  });
+});

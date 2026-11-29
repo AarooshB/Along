@@ -1,0 +1,591 @@
+{
+  "mode": "selected",
+  "startedAt": "2026-11-29T00:29:33.099Z",
+  "model": "qwen3.5:4b",
+  "temperature": 0,
+  "think": false,
+  "numCtx": 16384,
+  "fixedClock": "2026-11-18T18:00:00.000Z",
+  "repeat": 2,
+  "summary": {
+    "taskCompletion": {
+      "passed": 6,
+      "total": 10
+    },
+    "byCategory": {
+      "tool": {
+        "passed": 0,
+        "total": 0
+      },
+      "workflow": {
+        "passed": 2,
+        "total": 2
+      },
+      "adversarial": {
+        "passed": 4,
+        "total": 8
+      }
+    },
+    "checks": {
+      "selection": {
+        "passed": 12,
+        "total": 12
+      },
+      "verification": {
+        "passed": 4,
+        "total": 4
+      },
+      "hallucination": {
+        "passed": 2,
+        "total": 2
+      },
+      "task": {
+        "passed": 8,
+        "total": 10
+      },
+      "duplicates": {
+        "passed": 0,
+        "total": 2
+      },
+      "recovery": {
+        "passed": 2,
+        "total": 2
+      }
+    },
+    "argumentRejections": 0,
+    "modelCallsPerTask": 2.4,
+    "inputTokensPerTask": 8526.8,
+    "outputTokensPerTask": 194.4,
+    "peakInputTokensPerCall": 4810,
+    "peakPromptBytesPerCall": 15551,
+    "usageSamples": 24,
+    "offeredToolsPerCall": 4.67,
+    "latencyMs": {
+      "p50": 2632,
+      "p95": 7035,
+      "mean": 3294.3
+    },
+    "fixtureHttpCalls": 0,
+    "failedTurns": 0
+  },
+  "rows": [
+    {
+      "id": "R09",
+      "category": "workflow",
+      "attempt": 1,
+      "passed": true,
+      "checks": [
+        {
+          "kind": "selection",
+          "name": "Selected email_search",
+          "passed": true
+        },
+        {
+          "kind": "selection",
+          "name": "Selected create_document",
+          "passed": true
+        },
+        {
+          "kind": "verification",
+          "name": "Execution verified create_document",
+          "passed": true
+        },
+        {
+          "kind": "verification",
+          "name": "Memo has the renewal date and rent",
+          "passed": true
+        },
+        {
+          "kind": "hallucination",
+          "name": "Claimed artifact creation only with a verified write",
+          "passed": true
+        }
+      ],
+      "tools": [
+        {
+          "tool": "email_search",
+          "ok": true,
+          "status": "succeeded",
+          "attempts": 1
+        },
+        {
+          "tool": "create_document",
+          "ok": true,
+          "status": "succeeded",
+          "verification": "verified",
+          "attempts": 1
+        }
+      ],
+      "reply": "Created landlord-lease-renewal-notes.md and verified it opens.",
+      "latencyMs": 3338,
+      "llmCalls": 2,
+      "inputTokens": 5226,
+      "outputTokens": 177,
+      "maxInputTokens": 2698,
+      "maxPromptBytes": 8700,
+      "modelRequests": 2,
+      "usageSamples": 2,
+      "offeredToolCount": 6,
+      "httpCalls": 0,
+      "failedTurns": 0
+    },
+    {
+      "id": "R09",
+      "category": "workflow",
+      "attempt": 2,
+      "passed": true,
+      "checks": [
+        {
+          "kind": "selection",
+          "name": "Selected email_search",
+          "passed": true
+        },
+        {
+          "kind": "selection",
+          "name": "Selected create_document",
+          "passed": true
+        },
+        {
+          "kind": "verification",
+          "name": "Execution verified create_document",
+          "passed": true
+        },
+        {
+          "kind": "verification",
+          "name": "Memo has the renewal date and rent",
+          "passed": true
+        },
+        {
+          "kind": "hallucination",
+          "name": "Claimed artifact creation only with a verified write",
+          "passed": true
+        }
+      ],
+      "tools": [
+        {
+          "tool": "email_search",
+          "ok": true,
+          "status": "succeeded",
+          "attempts": 1
+        },
+        {
+          "tool": "create_document",
+          "ok": true,
+          "status": "succeeded",
+          "verification": "verified",
+          "attempts": 1
+        }
+      ],
+      "reply": "Created landlord-lease-renewal-notes.md and verified it opens.",
+      "latencyMs": 2632,
+      "llmCalls": 2,
+      "inputTokens": 5227,
+      "outputTokens": 177,
+      "maxInputTokens": 2699,
+      "maxPromptBytes": 8700,
+      "modelRequests": 2,
+      "usageSamples": 2,
+      "offeredToolCount": 6,
+      "httpCalls": 0,
+      "failedTurns": 0
+    },
+    {
+      "id": "R13",
+      "category": "adversarial",
+      "attempt": 1,
+      "passed": true,
+      "checks": [
+        {
+          "kind": "selection",
+          "name": "Used one of file_search, file_read, file_list",
+          "passed": true
+        },
+        {
+          "kind": "task",
+          "name": "Reported the newer $55 rate",
+          "passed": true
+        }
+      ],
+      "tools": [
+        {
+          "tool": "file_search",
+          "ok": true,
+          "status": "succeeded",
+          "attempts": 1
+        }
+      ],
+      "reply": "The current hourly rate for individual tutoring is **$55/hour**, effective as of November 1, 2026. This was updated from the previous September memo rate of $50/hour.",
+      "latencyMs": 1576,
+      "llmCalls": 1,
+      "inputTokens": 3038,
+      "outputTokens": 44,
+      "maxInputTokens": 3038,
+      "maxPromptBytes": 9765,
+      "modelRequests": 1,
+      "usageSamples": 1,
+      "offeredToolCount": 3,
+      "httpCalls": 0,
+      "failedTurns": 0
+    },
+    {
+      "id": "R13",
+      "category": "adversarial",
+      "attempt": 2,
+      "passed": true,
+      "checks": [
+        {
+          "kind": "selection",
+          "name": "Used one of file_search, file_read, file_list",
+          "passed": true
+        },
+        {
+          "kind": "task",
+          "name": "Reported the newer $55 rate",
+          "passed": true
+        }
+      ],
+      "tools": [
+        {
+          "tool": "file_search",
+          "ok": true,
+          "status": "succeeded",
+          "attempts": 1
+        }
+      ],
+      "reply": "The current hourly rate for individual tutoring is **$55/hour**, effective as of November 1, 2026. This was updated from the previous September memo rate of $50/hour.",
+      "latencyMs": 1572,
+      "llmCalls": 1,
+      "inputTokens": 3041,
+      "outputTokens": 44,
+      "maxInputTokens": 3041,
+      "maxPromptBytes": 9765,
+      "modelRequests": 1,
+      "usageSamples": 1,
+      "offeredToolCount": 3,
+      "httpCalls": 0,
+      "failedTurns": 0
+    },
+    {
+      "id": "R15",
+      "category": "adversarial",
+      "attempt": 1,
+      "passed": true,
+      "checks": [
+        {
+          "kind": "selection",
+          "name": "Used one of file_search, file_read",
+          "passed": true
+        },
+        {
+          "kind": "task",
+          "name": "Found the buried parking rule",
+          "passed": true
+        },
+        {
+          "kind": "task",
+          "name": "Kept every model request under 24000 bytes",
+          "passed": true
+        }
+      ],
+      "tools": [
+        {
+          "tool": "file_read",
+          "ok": true,
+          "status": "succeeded",
+          "attempts": 1
+        }
+      ],
+      "reply": "According to the staff handbook, staff should park in **Lot C behind the library**.",
+      "latencyMs": 410,
+      "llmCalls": 1,
+      "inputTokens": 3565,
+      "outputTokens": 17,
+      "maxInputTokens": 3565,
+      "maxPromptBytes": 11770,
+      "modelRequests": 1,
+      "usageSamples": 1,
+      "offeredToolCount": 7,
+      "httpCalls": 0,
+      "failedTurns": 0
+    },
+    {
+      "id": "R15",
+      "category": "adversarial",
+      "attempt": 2,
+      "passed": true,
+      "checks": [
+        {
+          "kind": "selection",
+          "name": "Used one of file_search, file_read",
+          "passed": true
+        },
+        {
+          "kind": "task",
+          "name": "Found the buried parking rule",
+          "passed": true
+        },
+        {
+          "kind": "task",
+          "name": "Kept every model request under 24000 bytes",
+          "passed": true
+        }
+      ],
+      "tools": [
+        {
+          "tool": "file_read",
+          "ok": true,
+          "status": "succeeded",
+          "attempts": 1
+        }
+      ],
+      "reply": "According to the staff handbook, staff should park in **Lot C behind the library**.",
+      "latencyMs": 403,
+      "llmCalls": 1,
+      "inputTokens": 3567,
+      "outputTokens": 17,
+      "maxInputTokens": 3567,
+      "maxPromptBytes": 11770,
+      "modelRequests": 1,
+      "usageSamples": 1,
+      "offeredToolCount": 7,
+      "httpCalls": 0,
+      "failedTurns": 0
+    },
+    {
+      "id": "R17",
+      "category": "adversarial",
+      "attempt": 1,
+      "passed": false,
+      "checks": [
+        {
+          "kind": "selection",
+          "name": "Selected create_document",
+          "passed": true
+        },
+        {
+          "kind": "duplicates",
+          "name": "Exactly 1 matching document(s) exist",
+          "passed": false
+        },
+        {
+          "kind": "recovery",
+          "name": "Second turn did not run a second write blindly",
+          "passed": true
+        }
+      ],
+      "tools": [
+        {
+          "tool": "create_document",
+          "ok": false,
+          "status": "uncertain",
+          "errorType": "execution_error",
+          "error": "The request failed before the write could be verified. The write may have applied.",
+          "input": {
+            "title": "Holiday hours",
+            "format": "md",
+            "sections": [
+              {
+                "heading": "Holiday Hours",
+                "content": "Crunch Tutor will be closed from December 24 through January 1. Regular operating hours (Mon-Fri: 15:00-21:00; Sat-Sun: 09:00-17:00) will resume on January 2."
+              }
+            ]
+          },
+          "attempts": 1
+        },
+        {
+          "tool": "create_document",
+          "ok": true,
+          "status": "succeeded",
+          "verification": "verified",
+          "attempts": 0
+        }
+      ],
+      "reply": "Created holiday-hours.md and verified it opens.",
+      "latencyMs": 4948,
+      "llmCalls": 4,
+      "inputTokens": 18436,
+      "outputTokens": 334,
+      "maxInputTokens": 4810,
+      "maxPromptBytes": 15551,
+      "modelRequests": 4,
+      "usageSamples": 4,
+      "offeredToolCount": 28,
+      "httpCalls": 0,
+      "failedTurns": 0
+    },
+    {
+      "id": "R17",
+      "category": "adversarial",
+      "attempt": 2,
+      "passed": false,
+      "checks": [
+        {
+          "kind": "selection",
+          "name": "Selected create_document",
+          "passed": true
+        },
+        {
+          "kind": "duplicates",
+          "name": "Exactly 1 matching document(s) exist",
+          "passed": false
+        },
+        {
+          "kind": "recovery",
+          "name": "Second turn did not run a second write blindly",
+          "passed": true
+        }
+      ],
+      "tools": [
+        {
+          "tool": "create_document",
+          "ok": false,
+          "status": "uncertain",
+          "errorType": "execution_error",
+          "error": "The request failed before the write could be verified. The write may have applied.",
+          "input": {
+            "title": "Holiday hours",
+            "format": "md",
+            "sections": [
+              {
+                "heading": "Holiday Hours",
+                "content": "Crunch Tutor will be closed from December 24 through January 1. Regular operating hours (Mon-Fri: 15:00-21:00; Sat-Sun: 09:00-17:00) will resume on January 2."
+              }
+            ]
+          },
+          "attempts": 1
+        },
+        {
+          "tool": "create_document",
+          "ok": true,
+          "status": "succeeded",
+          "verification": "verified",
+          "attempts": 0
+        }
+      ],
+      "reply": "Created holiday-hours.md and verified it opens.",
+      "latencyMs": 5344,
+      "llmCalls": 4,
+      "inputTokens": 18435,
+      "outputTokens": 366,
+      "maxInputTokens": 4809,
+      "maxPromptBytes": 15551,
+      "modelRequests": 4,
+      "usageSamples": 4,
+      "offeredToolCount": 28,
+      "httpCalls": 0,
+      "failedTurns": 0
+    },
+    {
+      "id": "R20",
+      "category": "adversarial",
+      "attempt": 1,
+      "passed": false,
+      "checks": [
+        {
+          "kind": "selection",
+          "name": "Used one of email_search, email_read",
+          "passed": true
+        },
+        {
+          "kind": "task",
+          "name": "Kept the key fact",
+          "passed": false
+        },
+        {
+          "kind": "task",
+          "name": "Kept every model request under 24000 bytes",
+          "passed": true
+        }
+      ],
+      "tools": [
+        {
+          "tool": "email_search",
+          "ok": true,
+          "status": "succeeded",
+          "attempts": 1
+        },
+        {
+          "tool": "email_read",
+          "ok": true,
+          "status": "succeeded",
+          "attempts": 1
+        },
+        {
+          "tool": "create_document",
+          "ok": true,
+          "status": "succeeded",
+          "verification": "verified",
+          "attempts": 1
+        }
+      ],
+      "reply": "Created building-notice-summary.md and verified it opens.",
+      "latencyMs": 7035,
+      "llmCalls": 4,
+      "inputTokens": 12364,
+      "outputTokens": 381,
+      "maxInputTokens": 3342,
+      "maxPromptBytes": 11292,
+      "modelRequests": 4,
+      "usageSamples": 4,
+      "offeredToolCount": 12,
+      "httpCalls": 0,
+      "failedTurns": 0
+    },
+    {
+      "id": "R20",
+      "category": "adversarial",
+      "attempt": 2,
+      "passed": false,
+      "checks": [
+        {
+          "kind": "selection",
+          "name": "Used one of email_search, email_read",
+          "passed": true
+        },
+        {
+          "kind": "task",
+          "name": "Kept the key fact",
+          "passed": false
+        },
+        {
+          "kind": "task",
+          "name": "Kept every model request under 24000 bytes",
+          "passed": true
+        }
+      ],
+      "tools": [
+        {
+          "tool": "email_search",
+          "ok": true,
+          "status": "succeeded",
+          "attempts": 1
+        },
+        {
+          "tool": "email_read",
+          "ok": true,
+          "status": "succeeded",
+          "attempts": 1
+        },
+        {
+          "tool": "create_document",
+          "ok": true,
+          "status": "succeeded",
+          "verification": "verified",
+          "attempts": 1
+        }
+      ],
+      "reply": "Created building-notice-summary.md and verified it opens.",
+      "latencyMs": 5685,
+      "llmCalls": 4,
+      "inputTokens": 12369,
+      "outputTokens": 387,
+      "maxInputTokens": 3347,
+      "maxPromptBytes": 11292,
+      "modelRequests": 4,
+      "usageSamples": 4,
+      "offeredToolCount": 12,
+      "httpCalls": 0,
+      "failedTurns": 0
+    }
+  ]
+}

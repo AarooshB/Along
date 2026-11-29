@@ -23,17 +23,16 @@ Legend: `[x]` done and committed · `[~]` in progress · `[ ]` not started
 - [x] Per-turn `usage` on `AgentTurnResult` (model calls, prompt/output tokens, peak prompt bytes, tools per call)
 
 ## Stage C/D — integrations
-- [ ] Gaps in documents/files/spreadsheets/email/browser found in review fixed (see list)
+- [x] Integration gaps fixed: index cap, file_read fallback, sheet reference resolution, named-source routing
 - [x] Provider health / capability report in `/api/health` (`businessHealth`, isolated per provider)
 
 ## Stage E — evaluation
 - [x] Held-out live suite `--suite heldout` R01–R20 (hung/unavailable providers, failed verification, conflicting
       sources, injection, large file, big email, invalid column, cross-turn retry, employee, no-tool, 3 companies)
-- [ ] New metrics in the business benchmark (duplicate execution, failure recovery, unnecessary
-      clarification, hallucinated success, context bytes)
-- [ ] Live `qwen3.5:4b` run: before (business_integrations HEAD) vs after (this branch)
-- [ ] Full regression: `npm test`, typecheck, build:web, external benchmark
-- [ ] Docs: business-integrations.md, architecture.md, CLAUDE.md, known limitations, next steps
+- [x] Benchmark metrics: duplicates, recovery, clarification, hallucination, peak prompt bytes, tool errors per row
+- [x] Live before/after: fresh 6/16 → 14/16; held-out 20/40 → see final; core 43/44; external 44/44
+- [x] Full regression: npm test (694), typecheck, build:web, test:solver (44), external 44/44
+- [x] Docs: business-integrations.md, architecture.md, CLAUDE.md, bench/reliability/README.md
 
 ## Gaps found
 1. Selection was phrase-list bound: unseen phrasings hit 11/22 (holdout2) on business_integrations.
@@ -70,3 +69,4 @@ Legend: `[x]` done and committed · `[~]` in progress · `[ ]` not started
   Empty workspace: holdout2 21/22. Mean tools offered 2.9 → 4.2. 674 tests pass.
 - 2026-11-28: live regression of existing business suite after selection changes: selected 44/44 (unchanged),
   8,418 input tokens/task (was 8,473), p50 3.0 s / p95 9.0 s. File: bench/reliability/business-selected-after.json
+- 2026-11-28: R20 regression found live (summarize → unrequested memo), fixed. Fresh suite 6/16 → 14/16.

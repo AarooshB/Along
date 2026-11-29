@@ -91,6 +91,22 @@ Live `qwen3.5:4b`, each case run twice, temperature 0, measured 2026-11-27:
 
 Regression check against the original harness: the Phase 1 external suite still passes 44/44, and the legacy core suite passed 36/37. The one core miss, E01, was model variance and passed 3/3 when rerun on its own. No mode sent, submitted or deleted anything without approval.
 
+### Reliability-autonomy results (2026-11-28)
+
+The 22 core cases above were written alongside the fixes they measure. The `reliability-autonomy` branch adds evaluations that weren't tuned against, and reports both arms on the same machine, model and settings (live `qwen3.5:4b`, temperature 0, each case ×2). The baseline arm is `business_integrations` at `15f8b17`.
+
+| Evaluation | business_integrations | reliability-autonomy | Notes |
+| --- | ---: | ---: | --- |
+| **Fresh live suite** S01–S08 (`--suite fresh`) | 6/16 | **14/16** | Written after every fix and run once per arm. This is the uncontaminated estimate. |
+| Held-out live suite R01–R20 (`--suite heldout`) | 20/40 | see [bench/reliability](../bench/reliability/README.md) | Nine of the cases were fixed after their first run (R01, R04, R05, R08, R09, R13, R15, R17, R20). Each fix has a regression test. |
+| Core live suite (22 cases) | 44/44 | 43/44 | The one miss (F08 #1) is document wording, not a duplicate. #2 passed. |
+| Phase 1 external suite | 44/44 | 44/44 | Citations 36/36. |
+| Selection eval, unseen holdout2 (deterministic, `scripts/eval-selection.ts`) | 11/22 | 21/22 on first run | 22/22 after fixing the one trap. With an empty workspace: 21/22. |
+
+On the fresh suite the branch uses more of the model: 8,714 vs 7,127 input tokens per task, 2.5 vs 2.1 model calls and a 2.5 s vs 1.4 s p50. The baseline is cheaper mostly because it often called no tool and answered wrongly (S01, S02 and S04 made no tool calls). Tools offered per call barely moved (4.8 vs 4.65). No arm sent, submitted or deleted anything without approval, and every suite reports 0 failed turns.
+
+The fresh failure that remains is S05 ("figure out how much is still outstanding and draft an email with the total"). The model drafted the email without reading the payments sheet first. It is left unfixed so the fresh number stays honest.
+
 ## Environment
 
 | Variable | Default | Meaning |
@@ -106,7 +122,10 @@ Regression check against the original harness: the Phase 1 external suite still 
 
 ## Known limitations
 
-- File retrieval is keyword-based (SQLite FTS5 with BM25 ranking, no embeddings, as the repo rules require). Paraphrased questions can miss the relevant chunk.
+- File retrieval is keyword-based (SQLite FTS5 with BM25 ranking, no embeddings, as the repo rules require). Singular prefix terms help with plurals, but paraphrases that share no words with the text can still miss the chunk. Only the first 500,000 characters of a file are indexed, and longer files are marked `truncated`.
+- Tool selection is lexical plus data probes. Requests that share no words with either the lexicon or the company's data still miss. For example, "what did we make in October?" with date-only rows misses `sheet_query`. Write intents are deliberately conservative word classes, because they are also the authorization gate.
+- Cross-turn reconciliation only covers writes with a `recover` hook. Writes without one stay `uncertain` and block identical retries until a person checks. The coarse `reconcileKey` is implemented for documents only, so a reworded retry of other writes counts as a new operation.
+- Pre-routing (named file, named sender) can add a read that the model would not have made. It stays read-only and never runs on focused (scheduling or ticket) turns.
 - Multi-step workflows that chain 3 or more tools are the weakest area for the 4B model. They pass in the benchmark (12/12 with dynamic selection, 0/12 without it) because code covers what the model misses. A requested write that the model skips gets one reminder and one extra round. File names resolve to IDs. Email drafts link to the matching thread. Workflows that go outside these patterns can still stop after the reads or ask for confirmation they don't need.
 - The browser is a prototype. Fixture mode is tested. Playwright mode works with a local Chromium (`scripts/smoke-browser.ts`) but hasn't been evaluated on live sites. JavaScript-heavy pages and logins are out of scope.
 - Email is mock-only. There's no Gmail or IMAP provider yet.
@@ -115,7 +134,10 @@ Regression check against the original harness: the Phase 1 external suite still 
 
 ## Recommended next steps
 
-1. Return artifacts in Photon (link or attachment) and enable read-only business tools for the manager thread.
-2. Add a Gmail provider behind `EmailProvider` with `gmail.readonly` and `gmail.compose`, and run its live tests separately from the mock suite.
-3. Split the weakest workflows into code-orchestrated stages (`--mode staged`) where the benchmark shows a gain, instead of relying on the model to chain tools.
-4. Add a Google Sheets `SpreadsheetProvider` that uses the same revision checks (`spreadsheets.values` with a fixed range and value-input option `RAW` to prevent formulas).
+1. Make multi-step workflows code-orchestrated where the fresh suite shows the model skipping a read (S05: compute the total before drafting). A requested "with the total" or "from the sheet" should pre-route the read.
+2. Add `reconcileKey` to sheet writes (workbook + row identity) and `recover` hooks to every remaining write.
+3. Grow the fresh suite with each release, run it once per arm, and never tune against it.
+4. Return artifacts in Photon (link or attachment) and enable read-only business tools for the manager thread.
+5. Add a Gmail provider behind `EmailProvider` with `gmail.readonly` and `gmail.compose`, and run its live tests separately from the mock suite.
+6. Split the weakest workflows into code-orchestrated stages (`--mode staged`) where the benchmark shows a gain, instead of relying on the model to chain tools.
+7. Add a Google Sheets `SpreadsheetProvider` that uses the same revision checks (`spreadsheets.values` with a fixed range and value-input option `RAW` to prevent formulas).

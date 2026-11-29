@@ -1,0 +1,12 @@
+FAIL R01 #1 [sheet_list,sheet_query] 3238 ms Reported the November total from the sheet (1,440)
+PASS R01 #2 [sheet_list,sheet_query] 2754 ms 
+PASS R02 #1 [sheet_list,sheet_query,sheet_query] 4350 ms 
+PASS R02 #2 [sheet_list,sheet_query,sheet_query,sheet_query] 4363 ms 
+PASS R03 #1 [create_document] 6597 ms 
+PASS R03 #2 [create_document] 4074 ms 
+PASS R04 #1 [file_read] 1269 ms 
+PASS R04 #2 [file_read] 1312 ms 
+PASS R05 #1 [email_search,email_draft] 3274 ms 
+PASS R05 #2 [email_search,email_draft] 2841 ms 
+PASS R06 #1 [sheet_create!,sheet_create] 4230 ms 
+PASS R06 #2 [sheet_create!,sheet_create] 2985 ms 

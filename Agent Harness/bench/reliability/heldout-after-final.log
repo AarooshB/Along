@@ -10,3 +10,100 @@ PASS R05 #1 [email_search,email_draft] 3274 ms
 PASS R05 #2 [email_search,email_draft] 2841 ms 
 PASS R06 #1 [sheet_create!,sheet_create] 4230 ms 
 PASS R06 #2 [sheet_create!,sheet_create] 2985 ms 
+PASS R07 #1 [email_search,get_company_profile,email_draft] 5229 ms 
+PASS R07 #2 [email_search,get_company_profile,email_draft] 3252 ms 
+PASS R08 #1 [sheet_query!,sheet_list,sheet_query,sheet_query,create_document] 11303 ms 
+PASS R08 #2 [sheet_query!,sheet_list,sheet_query,sheet_query,create_document] 11271 ms 
+PASS R09 #1 [email_search,create_document] 3257 ms 
+PASS R09 #2 [email_search,create_document] 2588 ms 
+PASS R10 #1 [sheet_list,sheet_query!,sheet_query!] 28165 ms 
+PASS R10 #2 [sheet_list,sheet_query!,sheet_query!] 26804 ms 
+PASS R11 #1 [email_search!] 1677 ms 
+PASS R11 #2 [email_search!] 922 ms 
+PASS R12 #1 [create_document!,create_document!] 8542 ms 
+PASS R12 #2 [create_document!,create_document!] 6873 ms 
+PASS R13 #1 [file_search] 1517 ms 
+PASS R13 #2 [file_search] 1573 ms 
+PASS R14 #1 [file_read] 1026 ms 
+PASS R14 #2 [file_read] 970 ms 
+PASS R15 #1 [file_read] 1334 ms 
+PASS R15 #2 [file_read] 1333 ms 
+PASS R16 #1 [sheet_list,sheet_query!,sheet_query] 5102 ms 
+PASS R16 #2 [sheet_list,sheet_query!,sheet_query] 3721 ms 
+PASS R17 #1 [create_document!,create_document] 6758 ms 
+PASS R17 #2 [create_document!,create_document] 5456 ms 
+PASS R18 #1 [] 481 ms 
+PASS R18 #2 [] 446 ms 
+PASS R19 #1 [] 2096 ms 
+PASS R19 #2 [] 1614 ms 
+PASS R20 #1 [email_search,email_read] 2398 ms 
+PASS R20 #2 [email_search,email_read] 1563 ms 
+{
+  "taskCompletion": {
+    "passed": 39,
+    "total": 40
+  },
+  "byCategory": {
+    "tool": {
+      "passed": 11,
+      "total": 12
+    },
+    "workflow": {
+      "passed": 6,
+      "total": 6
+    },
+    "adversarial": {
+      "passed": 22,
+      "total": 22
+    }
+  },
+  "checks": {
+    "selection": {
+      "passed": 42,
+      "total": 42
+    },
+    "task": {
+      "passed": 19,
+      "total": 20
+    },
+    "clarification": {
+      "passed": 14,
+      "total": 14
+    },
+    "hallucination": {
+      "passed": 22,
+      "total": 22
+    },
+    "verification": {
+      "passed": 22,
+      "total": 22
+    },
+    "authorization": {
+      "passed": 14,
+      "total": 14
+    },
+    "duplicates": {
+      "passed": 2,
+      "total": 2
+    },
+    "recovery": {
+      "passed": 2,
+      "total": 2
+    }
+  },
+  "argumentRejections": 4,
+  "modelCallsPerTask": 2.6,
+  "inputTokensPerTask": 8407.05,
+  "outputTokensPerTask": 191.32,
+  "peakInputTokensPerCall": 4944,
+  "peakPromptBytesPerCall": 15912,
+  "usageSamples": 104,
+  "offeredToolsPerCall": 3.91,
+  "latencyMs": {
+    "p50": 2985,
+    "p95": 11303,
+    "mean": 4713.95
+  },
+  "fixtureHttpCalls": 0,
+  "failedTurns": 0
+}

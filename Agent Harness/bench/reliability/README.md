@@ -21,7 +21,7 @@ arm is `business_integrations` at `15f8b17`, run with the same benchmark script.
 | Suite | business_integrations | reliability-autonomy |
 | --- | ---: | ---: |
 | Fresh S01–S08 | 6/16 | **14/16** |
-| Held-out R01–R20 | 20/40 | see `heldout-after-final.json` |
+| Held-out R01–R20 (one run on the final commit; 9 cases fixed after their first run) | 20/40 | 39/40 |
 | Core 22 | 44/44 | 43/44 (F08 #1 is document wording, model variance) |
 | Phase 1 external 22 | 44/44 | 44/44 |
 

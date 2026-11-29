@@ -98,7 +98,7 @@ The 22 core cases above were written alongside the fixes they measure. The `reli
 | Evaluation | business_integrations | reliability-autonomy | Notes |
 | --- | ---: | ---: | --- |
 | **Fresh live suite** S01–S08 (`--suite fresh`) | 6/16 | **14/16** | Written after every fix and run once per arm. This is the uncontaminated estimate. |
-| Held-out live suite R01–R20 (`--suite heldout`) | 20/40 | see [bench/reliability](../bench/reliability/README.md) | Nine of the cases were fixed after their first run (R01, R04, R05, R08, R09, R13, R15, R17, R20). Each fix has a regression test. |
+| Held-out live suite R01–R20 (`--suite heldout`) | 20/40 | **39/40** | Nine of the cases were fixed after their first run (R01, R04, R05, R08, R09, R13, R15, R17, R20). Each fix has a regression test. |
 | Core live suite (22 cases) | 44/44 | 43/44 | The one miss (F08 #1) is document wording, not a duplicate. #2 passed. |
 | Phase 1 external suite | 44/44 | 44/44 | Citations 36/36. |
 | Selection eval, unseen holdout2 (deterministic, `scripts/eval-selection.ts`) | 11/22 | 21/22 on first run | 22/22 after fixing the one trap. With an empty workspace: 21/22. |

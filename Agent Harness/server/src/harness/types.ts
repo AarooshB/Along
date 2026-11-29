@@ -152,6 +152,8 @@ interface ExecutionEvidence {
   verification?: ToolVerification;
   approval?: ApprovalRequest;
   replayed?: boolean;
+  /** An earlier unresolved identical write was checked before this call ran (see executionLedger). */
+  reconciled?: "already_applied" | "not_applied" | "unknown";
 }
 
 export type ToolExecutionResult =
@@ -269,6 +271,7 @@ export interface ToolResultSummary {
   approval?: ApprovalRequest;
   attempts?: number;
   replayed?: boolean;
+  reconciled?: "already_applied" | "not_applied" | "unknown";
 }
 
 export interface AgentTurnResult {

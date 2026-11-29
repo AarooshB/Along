@@ -3,8 +3,8 @@ import type { ExecutionStatus, ToolExecutionResult, ToolResultSummary } from "./
 type Outcome = Pick<ToolResultSummary, "tool" | "ok" | "status" | "approval" | "verification" | "error">;
 
 export function summarizeToolResult(callId: string, result: ToolExecutionResult): ToolResultSummary {
-  const { tool, status, verification, attempts, replayed, input, approval } = result;
-  const base = { callId, tool, status, verification, attempts, replayed, input, approval };
+  const { tool, status, verification, attempts, replayed, input, approval, reconciled } = result;
+  const base = { callId, tool, status, verification, attempts, replayed, input, approval, ...(reconciled ? { reconciled } : {}) };
   return result.ok ? { ...base, ok: true, resultKind: result.resultKind, output: result.output }
     : { ...base, ok: false, errorType: result.errorType, error: result.message };
 }

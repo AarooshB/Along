@@ -390,6 +390,43 @@ export class ToolRegistry {
     return this.approvals?.cancel(token, ctx) ?? false;
   }
 
+  /**
+   * Never re-run a write whose earlier identical attempt (an earlier turn, same caller and payload)
+   * may have applied. Ask the tool's read-only `recover` hook first: found → report the earlier
+   * result; not found → record that it did not apply and let this call run; no hook or lookup
+   * failure → stay uncertain. Returns the result to use instead of executing, or undefined to execute.
+   */
+  private async reconcile(
+    tool: RegisteredTool, input: unknown, execution: ToolContext, scope: string, digest: string, key: string,
+    complete: Complete, fail: Fail,
+  ): Promise<ToolExecutionResult | undefined> {
+    const earlier = this.ledger.unresolved(scope, digest, key, tool.metadata.timeoutMs * 2);
+    for (const priorKey of earlier) {
+      const blocked = () => ({
+        ...fail("verification_failed", "An earlier identical request may already have applied and could not be checked. Check the current state before asking again.",
+          { status: "uncertain", hint: "Do not claim success or retry. Tell the user to check the current state." }),
+        reconciled: "unknown" as const,
+      });
+      if (!tool.recover) return blocked();
+      const priorCtx = { ...execution, operationKey: priorKey };
+      let raw: unknown;
+      try {
+        raw = await abortable(execution.signal!, () => tool.recover!(input, priorCtx));
+      } catch {
+        return blocked();
+      }
+      if (raw === undefined) {
+        this.ledger.finish(priorKey, { ...fail("execution_error", "Reconciled later: the earlier attempt did not apply."), reconciled: "not_applied" });
+        continue;
+      }
+      const recovered = await complete(raw, priorCtx);
+      if (!recovered.ok) return blocked();
+      this.ledger.finish(priorKey, recovered);
+      return { ...recovered, replayed: true, reconciled: "already_applied" };
+    }
+    return undefined;
+  }
+
   private async dispatch(name: string, rawArgs: unknown, ctx: ToolContext, authorize: ToolAuthorization | undefined, approved: boolean): Promise<ToolExecutionResult> {
     const started = performance.now();
     const elapsed = () => Math.round(performance.now() - started);
@@ -514,8 +551,10 @@ export class ToolRegistry {
             ? ["direct", ctx.idempotencyKey]
             : ["turn", ctx.sessionId, ctx.idempotencyKey ?? ctx.turnId ?? randomUUID(), digest];
         const key = operationDigest([ctx.actor.companyId, providerKey ? null : ctx.actor.userId, name, requestKey]);
+        // Provider keys are already stable across turns. Turn keys are not, so they get a reconciliation scope.
+        const scope = providerKey ? undefined : operationDigest(["reconcile", ctx.actor.companyId, ctx.actor.userId, name]);
         execution.operationKey = key;
-        const prior = this.ledger.reserve(key, digest);
+        const prior = this.ledger.reserve(key, digest, scope);
         if (prior.state === "conflict") return fail("conflict", "The request key was used with different arguments.");
         if (prior.state === "replay" && prior.result.status !== "uncertain") {
           const replay = { ...prior.result, replayed: true, attempts: 0, durationMs: elapsed() };
@@ -540,6 +579,13 @@ export class ToolRegistry {
             { status: "uncertain" });
         }
         reservation = key;
+        if (scope) {
+          const reconciled = await this.reconcile(tool, input, execution, scope, digest, key, complete, fail);
+          if (reconciled) {
+            this.ledger.finish(key, reconciled);
+            return reconciled;
+          }
+        }
       }
 
       let rawOutput: unknown;
@@ -585,6 +631,9 @@ export class ToolRegistry {
     }
   }
 }
+
+type Complete = (raw: unknown, ctx: ToolContext) => Promise<ToolExecutionResult>;
+type Fail = (errorType: ToolErrorType, message: string, extra?: { status?: ExecutionStatus; hint?: string }) => ToolExecutionResult;
 
 function abortable<T>(signal: AbortSignal, run: () => T | Promise<T>): Promise<T> {
   signal.throwIfAborted();

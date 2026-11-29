@@ -16,7 +16,7 @@ Legend: `[x]` done and committed · `[~]` in progress · `[ ]` not started
 - [x] Improve selection robustness: data-aware probes, word-class intents, clause fixes (holdout2 11/22 → 21/22 first run)
 
 ## Stage B — execution reliability
-- [ ] Uncertain-write reconciliation: a pending/uncertain ledger entry is verified before any re-run
+- [x] Uncertain-write reconciliation across turns (`ToolRegistry.reconcile`, ledger scope + `unresolved()`), 5 tests in `q-write-reconciliation.test.ts`
 - [ ] Malformed tool-call recovery tests (bad JSON, wrong types, unknown tool, string-encoded args)
 - [ ] Tool timeout / provider-unavailable / cancellation behaviour covered by tests
 - [ ] Turn-level execution budget + loop detection covered (repeated failing write, ping-pong)
@@ -46,6 +46,8 @@ Legend: `[x]` done and committed · `[~]` in progress · `[ ]` not started
 6. Business benchmark has 22 cases written alongside the fixes (44/44): no held-out split. Needs new
    unseen live cases and the adversarial categories the brief lists (timeouts, malformed calls,
    conflicting info, large docs, partial workflows, wrong verification, token blow-up).
+8. Turn-scoped idempotency keys let an *uncertain* write re-execute on the next turn ("try again")
+   → duplicate rows/documents. → fixed: reconcile via `recover` before any re-run; no hook → stays uncertain.
 7. No per-turn token totals in `AgentTurnResult`; tokens only per llm_response event.
 
 ## Log

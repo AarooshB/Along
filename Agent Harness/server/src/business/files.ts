@@ -270,7 +270,10 @@ export class LocalFileProvider implements FileProvider {
       WHERE company_id = ? AND file_id = ?`).get(actor.companyId, fileId) as IndexRow | undefined;
     const metadata = row?.revision === ref.revision && row.sha256 === ref.sha256
       ? metadataSchema.parse(JSON.parse(row.metadata)) : await this.index(actor, fileId, signal);
-    return this.retrieve(actor, [ref], new Map([[fileId, metadata]]), query, 3);
+    const entries = new Map([[fileId, metadata]]);
+    const found = this.retrieve(actor, [ref], entries, query, 3);
+    // Reading a named file never comes back empty: when the keywords miss, return its opening excerpts.
+    return query && !found.matches.length ? this.retrieve(actor, [ref], entries, undefined, 3) : found;
   }
 
   private currentFiles(actor: HarnessActor): { refs: ArtifactRef[]; entries: Map<string, FileMetadata> } {

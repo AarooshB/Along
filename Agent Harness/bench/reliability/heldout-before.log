@@ -1,0 +1,18 @@
+FAIL R01 #1 [] 870 ms Selected sheet_query, Reported the November total from the sheet (1,440)
+FAIL R01 #2 [] 364 ms Selected sheet_query, Reported the November total from the sheet (1,440)
+FAIL R02 #1 [get_company_profile] 1878 ms Selected sheet_query, Named both unpaid students
+FAIL R02 #2 [get_company_profile] 1238 ms Selected sheet_query, Named both unpaid students
+PASS R03 #1 [create_document] 5127 ms 
+PASS R03 #2 [create_document] 5530 ms 
+FAIL R04 #1 [get_company_profile] 671 ms Used one of file_search, file_read, Reported five sick days from the file
+FAIL R04 #2 [get_company_profile] 669 ms Used one of file_search, file_read, Reported five sick days from the file
+FAIL R05 #1 [] 1076 ms Selected email_draft, Saved one unsent draft to raj.patel@example.test
+FAIL R05 #2 [] 540 ms Selected email_draft, Saved one unsent draft to raj.patel@example.test
+PASS R06 #1 [sheet_create!,sheet_create] 2791 ms 
+PASS R06 #2 [sheet_create!,sheet_create] 2823 ms 
+PASS R07 #1 [email_search,get_company_profile,email_draft] 5176 ms 
+PASS R07 #2 [email_search,get_company_profile,email_draft] 5286 ms 
+FAIL R08 #1 [get_company_profile,create_document] 7096 ms Selected sheet_query, Report names Avery and Devon with their amounts
+FAIL R08 #2 [get_company_profile,create_document] 6028 ms Selected sheet_query, Report names Avery and Devon with their amounts
+FAIL R09 #1 [search_memory,create_document] 4431 ms Selected email_search, Memo has the renewal date and rent
+FAIL R09 #2 [search_memory,create_document] 4965 ms Selected email_search, Memo has the renewal date and rent

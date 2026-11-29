@@ -22,6 +22,13 @@ const domains: Record<string, RegExp> = {
   browser: /\b(browser|web ?form|page elements?|navigate|click|fill (?:the |this |a )?form)\b/i,
 };
 
+/** The user naming a source outright ("the files I uploaded", "my inbox") overrides missing probe evidence. */
+const EXPLICIT_SOURCE: Record<string, RegExp> = {
+  files: /\b(?:files?|uploaded|uploads?|attachments?|handbook|manual|pdf|docx|on file)\b/i,
+  email: /\b(?:e-?mails?|inbox|mailbox)\b/i,
+  spreadsheets: /\b(?:spreadsheets?|sheets?|workbooks?|csv|xlsx|trackers?|ledgers?)\b/i,
+};
+
 const FOLLOW_UP = /\b(another|that|those|same|it|there|their|more|again|instead|second|latest|also|what about|go ahead)\b/i;
 const ACKNOWLEDGEMENT = /^(?:h(?:i|ey)|hello|good (?:morning|evening)|thanks?(?: you)?(?: so much)?|ok(?:ay)?|great|cool|got it|goodbye)[\s.!🙂👍]*$/iu;
 
@@ -43,7 +50,8 @@ export function requestedWrite(text: string, intent?: (text: string) => boolean)
   const instructions = text.replace(/```[\s\S]*?```|“[^”]*”|"[^"\n]*"|^>.*$/gm, " ")
     // "Mr. Ahmed" is one clause: abbreviation dots are not sentence ends.
     .replace(/\b(Mr|Mrs|Ms|Mx|Dr|Prof|St|Jr|Sr|vs|etc|e\.g|i\.e)\./gi, "$1");
-  return instructions.split(/[;.!?\n]|\b(?:but|instead)\b/i).some((part) => {
+  // A sentence ends at punctuation followed by space or the end, never inside an address or URL (raj.patel@example.test).
+  return instructions.split(/[;!?\n]|\.(?=\s|$)|\b(?:but|instead)\b/i).some((part) => {
     const clause = part.split(/\b(?:don['’]t|do not|never|avoid|without|unless)\b/i)[0];
     if (/^\s*(?:(?:please|just)\s+)?(?:explain|describe|suppose|imagine|how (?:would|do|can|should)|what (?:would|if|should)|should (?:I|we)|if (?:I|we|you)|(?:I|we)(?:['’]ll| will| am going to|['’]m going to| are going to|['’]re going to))\b/i.test(clause)) return false;
     return intent(clause);
@@ -83,7 +91,22 @@ export function rankTools(registry: ToolRegistry, eligible: string[], turn: Sele
     if ((context || intent) && score > 0) ranked.push({ name, score });
   }
   ranked.sort((a, b) => b.score - a.score);
+  // Evidence beats vocabulary: when probes found the request in one source (the mailbox) and found
+  // nothing in another probed source (files), the source without evidence waits in the fallback.
+  const hits = turn.probeHits ?? new Set<string>();
+  const evidenced = new Set([...hits].map((name) => registry.get(name)?.metadata.category));
+  // Categories whose data was probed this turn (some eligible read tool in them has a probe).
+  const probed = new Set(eligible.flatMap((name) => { const t = registry.get(name); return t?.probe && !t.mutating ? [t.metadata.category] : []; }));
+  const withoutEvidence = (name: string) => {
+    const tool = registry.get(name)!;
+    const category = tool.metadata.category;
+    return hits.size > 0 && !tool.mutating && probed.has(category) && !evidenced.has(category) && !EXPLICIT_SOURCE[category]?.test(turn.text);
+  };
+  const preferred = ranked.filter((r) => !withoutEvidence(r.name));
+  const deferred = ranked.filter((r) => withoutEvidence(r.name));
+  ranked.splice(0, ranked.length, ...preferred, ...deferred);
+  const deferredCount = deferred.length;
   // Strong multi-step requests retain a small set of worker tools. The rest can be exposed once on recovery.
-  const primary = ranked.slice(0, fixed.length ? 6 : 7).map(({ name }) => name);
+  const primary = ranked.slice(0, Math.min(fixed.length ? 6 : 7, ranked.length - deferredCount)).map(({ name }) => name);
   return { offered: [...fixed, ...primary], fallback: ranked.slice(primary.length, primary.length + 3).map(({ name }) => name) };
 }

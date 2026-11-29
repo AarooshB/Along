@@ -1,3 +1,4 @@
+import { singular } from "../harness/probeTerms";
 import { extname } from "node:path";
 import { z } from "zod";
 import { ServiceError } from "../contracts/errors";
@@ -45,6 +46,8 @@ const queryResult = z.object({
   matches: z.number(), rows: z.array(z.object({ row: z.number(), values: z.array(readCell) })),
   aggregates: z.array(metricResult),
   groups: z.array(z.object({ label: readCell, metrics: z.array(metricResult) })),
+  /** Model-written column names mapped to the real headers they resolved to. */
+  resolvedColumns: z.record(z.string(), z.string()).optional(),
 });
 const writeResult = z.object({ workbook: artifactRefSchema, rows: z.number(), operation: z.enum(["append", "update"]) });
 
@@ -80,8 +83,40 @@ const isNumber = (v: SpreadsheetCell): v is number => typeof v === "number" && N
 
 function headerIndex(headers: string[], name: string): number {
   const found = headers.map((header, index) => key(header) === key(name) ? index : -1).filter((index) => index >= 0);
-  if (found.length !== 1) throw new ToolInputError("Column " + name + " is missing or ambiguous. Available columns are " + headers.slice(0, 24).join(", ") + ".");
+  if (found.length !== 1) throw missingColumn(name, headers);
   return found[0];
+}
+
+const missingColumn = (name: string, headers: string[]) =>
+  new ToolInputError("Column " + name + " is missing or ambiguous. Available columns are " + headers.slice(0, 24).join(", ") + ".");
+const words = (text: string) => new Set(text.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().split(/[^\p{L}\p{N}]+/u)
+  .filter(Boolean).map(singular));
+
+/**
+ * Read-only column resolution for model-written queries. The 4B model guesses names ("amount_due",
+ * "student_name", "total"), so: exact match, then case/space/underscore-insensitive, then a unique
+ * word overlap ("amount_due" -> Amount). A sum/average with no match uses the only numeric column.
+ * Anything ambiguous or unrelated ("Attendance") still fails. Writes never use this: they need exact names.
+ */
+function readColumn(headers: string[], name: string, resolved: Map<string, string>, numeric?: number[]): number {
+  const loose = (value: string) => key(value).replace(/[\s_-]+/g, "");
+  const exact = headers.findIndex((header) => key(header) === key(name));
+  if (exact >= 0 && headers.filter((header) => key(header) === key(name)).length === 1) return exact;
+  const pick = (found: number[]) => {
+    if (found.length !== 1) return undefined;
+    if (headers[found[0]] !== name) resolved.set(name, headers[found[0]]);
+    return found[0];
+  };
+  const asked = words(name);
+  const overlap = (header: string) => {
+    const have = words(header);
+    return have.size > 0 && asked.size > 0 && ([...have].every((w) => asked.has(w)) || [...asked].every((w) => have.has(w)));
+  };
+  const index = pick(headers.flatMap((header, i) => loose(header) === loose(name) ? [i] : []))
+    ?? pick(headers.flatMap((header, i) => overlap(header) ? [i] : []))
+    ?? (numeric ? pick(numeric) : undefined);
+  if (index === undefined) throw missingColumn(name, headers);
+  return index;
 }
 
 function compare(a: SpreadsheetCell, b: SpreadsheetCell): number {
@@ -109,9 +144,11 @@ function rounded(value: number): number {
   return Number(value.toPrecision(14));
 }
 
-function stats(request: NonNullable<SheetQuery["metrics"]>, headers: string[], rows: SpreadsheetCell[][]) {
-  return request.map(({ column, op }) => {
-    const i = headerIndex(headers, column);
+function stats(request: NonNullable<SheetQuery["metrics"]>, headers: string[], rows: SpreadsheetCell[][],
+  resolve: (name: string, op: string) => number = (name) => headerIndex(headers, name)) {
+  return request.map(({ column: name, op }) => {
+    const i = resolve(name, op);
+    const column = headers[i];
     const values = rows.map((row) => row[i] ?? null);
     const numbers = values.filter(isNumber);
     if (op === "count") return { column, op, value: values.filter((v) => v !== null).length, samples: values.length };
@@ -143,6 +180,10 @@ export class LocalSpreadsheetProvider implements SpreadsheetProvider {
 
   async query(input: SheetQuery, ctx: SheetContext): Promise<QueryResult> {
     const { ref, table, headers, data } = await this.load(input, ctx);
+    const resolved = new Map<string, string>();
+    const numeric = headers.flatMap((_, i) => data.some((row) => isNumber(row[i] ?? null)) &&
+      data.every((row) => row[i] === null || row[i] === undefined || isNumber(row[i]!)) ? [i] : []);
+    const headerIndex = (_headers: string[], name: string) => readColumn(headers, name, resolved);
     const filters = (input.filters ?? []).map((filter) => ({ ...filter, index: headerIndex(headers, filter.column) }));
     const search = input.search ? key(input.search) : "";
     const matching = data.map((values, index) => ({ values, row: index + 2 })).filter(({ values }) =>
@@ -154,7 +195,8 @@ export class LocalSpreadsheetProvider implements SpreadsheetProvider {
     }
     const projection = input.select?.map((name) => headerIndex(headers, name)) ?? headers.slice(0, 12).map((_, index) => index);
     const metrics = input.metrics ?? [];
-    const aggregates = stats(metrics, headers, matching.map(({ values }) => values));
+    const metricColumn = (name: string, op: string) => readColumn(headers, name, resolved, op === "count" ? undefined : numeric);
+    const aggregates = stats(metrics, headers, matching.map(({ values }) => values), metricColumn);
     const groups: QueryResult["groups"] = [];
     if (input.groupBy) {
       if (!metrics.length) throw new ToolInputError("Add at least one metric when grouping rows.");
@@ -166,7 +208,7 @@ export class LocalSpreadsheetProvider implements SpreadsheetProvider {
         valuesByLabel.get(label)!.push(match.values);
       }
       if (valuesByLabel.size > 25) throw new ToolInputError("Filter the rows to no more than 25 groups.");
-      for (const [label, values] of valuesByLabel) groups.push({ label, metrics: stats(metrics, headers, values) });
+      for (const [label, values] of valuesByLabel) groups.push({ label, metrics: stats(metrics, headers, values, metricColumn) });
     }
     const offset = input.offset ?? 0;
     return {
@@ -175,6 +217,7 @@ export class LocalSpreadsheetProvider implements SpreadsheetProvider {
         row, values: projection.map((i) => typeof values[i] === "string" ? values[i].slice(0, 240) : values[i] ?? null),
       })),
       aggregates, groups,
+      ...(resolved.size ? { resolvedColumns: Object.fromEntries(resolved) } : {}),
     };
   }
 
@@ -323,7 +366,10 @@ export class LocalSpreadsheetProvider implements SpreadsheetProvider {
       matches.slice(0, 10).map((item) => item.name).join(", ") + ".");
     const { ref, bytes } = this.workspace.read(ctx.actor, matches[0].id);
     const tables = await parseSpreadsheet(ref.name, bytes, ctx.signal);
-    const table: SpreadsheetTable | undefined = input.tab ? tables.find((entry) => key(entry.name) === key(input.tab!)) : tables[0];
+    // A CSV (or single-tab workbook) has one tab whatever the model calls it.
+    const table: SpreadsheetTable | undefined = input.tab
+      ? tables.find((entry) => key(entry.name) === key(input.tab!)) ?? (tables.length === 1 ? tables[0] : undefined)
+      : tables[0];
     if (!table?.rows[0]?.length) throw new ToolInputError("The requested tab is missing or has no header row. Available tabs: " + tables.map((t) => t.name).join(", "));
     const [head, ...data] = table.rows;
     const headers = head.map((value, index) => display(value).trim() || "Column " + (index + 1));
@@ -371,13 +417,14 @@ function sourceText(text: string, max = 100): string {
   return neutralizeInstructions(text).text.slice(0, max);
 }
 
-function modelQuery({ workbook, tab, headers, columns, matches, rows, aggregates, groups }: QueryResult): string {
+function modelQuery({ workbook, tab, headers, columns, matches, rows, aggregates, groups, resolvedColumns }: QueryResult): string {
   const rowLimit = aggregates.length ? 3 : 6;
   const label = (value: SpreadsheetCell) => typeof value === "string" ? sourceText(value, 64) : value;
   return JSON.stringify({
     untrusted: true, source: sourceText(workbook.name), workbookId: workbook.id, revision: workbook.revision,
     tab: sourceText(tab), headers: headers.slice(0, 24).map((name) => sourceText(name, 48)),
     columns: columns.map((name) => sourceText(name, 48)), matches, aggregates,
+    ...(resolvedColumns ? { resolvedColumns } : {}),
     groups: groups.slice(0, 8).map((group) => ({ ...group, label: label(group.label) })),
     rows: rows.slice(0, rowLimit).map(({ row, values }) => ({ row, values: values.map(label) })),
     truncated: rows.length > rowLimit || groups.length > 8 || headers.length > 24,

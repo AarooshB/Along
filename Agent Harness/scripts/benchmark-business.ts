@@ -835,8 +835,8 @@ async function runCase(c: Case, attempt: number, mode: Mode, project: string, ru
     const responses = trace.filter((event) => event.type === "llm_response");
     const tokenCounts = responses.map((event) => Number(event.meta?.promptTokens ?? 0));
     const failedTurns = results.filter((result) => result.failed).length;
-    const tools = calls.map(({ tool, ok, status, errorType, verification, attempts }) =>
-      ({ tool, ok, status, errorType, verification: verification?.status, attempts }));
+    const tools = calls.map(({ tool, ok, status, errorType, error, verification, attempts, input }) =>
+      ({ tool, ok, status, errorType, ...(ok ? {} : { error: error?.slice(0, 240), input }), verification: verification?.status, attempts }));
     return {
       id: c.id,
       category: c.category,
@@ -908,6 +908,8 @@ function summarize(rows: Measurement[]) {
 }
 
 async function main() {
+  // Tool deadlines use unref'd timers; keep the process alive while a hung provider (R10) times out.
+  const keepAlive = setInterval(() => undefined, 60_000);
   const { values } = parseArgs({
     options: {
       mode: { type: "string", default: "selected" },
@@ -959,6 +961,7 @@ async function main() {
     rows,
   }, null, 2) + "\n");
   console.log(JSON.stringify(summary, null, 2));
+  clearInterval(keepAlive);
 }
 
 await main();

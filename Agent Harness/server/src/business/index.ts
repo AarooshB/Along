@@ -32,7 +32,7 @@ export function createBusinessIntegrations(
   if (email) registerEmailTools(registry, email);
   const browser = createBrowserIntegration(config, registry, overrides?.browser);
   registerSelectionProbes(registry, { workspace, files, email }, clock);
-  return { workspace, documents, files, spreadsheet, email, browser };
+  return { workspace, documents, files, spreadsheet, email, browser, routeNamedFile: namedFileRoute(workspace) };
 }
 
 export type BusinessIntegrations = ReturnType<typeof createBusinessIntegrations>;
@@ -94,5 +94,27 @@ export async function businessHealth(business: BusinessIntegrations): Promise<Re
     spreadsheets: await check(async () => ({ ...(await business.spreadsheet.health()), capabilities: business.spreadsheet.capabilities() })),
     email: business.email ? await check(async () => ({ ...(await business.email!.health()), capabilities: business.email!.capabilities() })) : missing,
     browser: business.browser ? await check(() => { const h = business.browser!.health(); return { ok: h.ok, mode: h.mode, capabilities: h.actions }; }) : missing,
+  };
+}
+
+/**
+ * Deterministic pre-routing: when the request names exactly one uploaded document ("what does our
+ * employee handbook say about sick days?" → Employee Handbook.txt), read it before the first model
+ * call. The 4B model otherwise often answers from the company profile instead. Read-only, offered
+ * tools only, and it runs through the normal registry checks. Spreadsheets stay with sheet tools.
+ */
+export function namedFileRoute(workspace: ArtifactWorkspace) {
+  return ({ actor, text, offeredTools }: { actor: Parameters<ArtifactWorkspace["list"]>[0]; text: string; offeredTools: string[] }) => {
+    if (!offeredTools.includes("file_read") || /https?:\/\//i.test(text)) return undefined;
+    const terms = contentTerms(text, 16);
+    const candidates = workspace.list(actor, "upload").filter((ref) => !/\.(?:csv|xlsx|json)$/i.test(ref.name)).flatMap((ref) => {
+      const words = contentTerms(ref.name.replace(/\.[a-z0-9]{1,5}$/i, ""), 8);
+      const hits = words.filter((word) => terms.includes(word));
+      return words.length && hits.length >= Math.min(2, words.length) ? [{ ref, words }] : [];
+    });
+    if (candidates.length !== 1) return undefined;
+    const [{ ref, words }] = candidates;
+    const query = terms.filter((term) => !words.includes(term)).join(" ").slice(0, 200);
+    return [{ name: "file_read", arguments: { fileId: ref.name, ...(query.length >= 2 ? { query } : {}) } }];
   };
 }

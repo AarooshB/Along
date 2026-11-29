@@ -10,7 +10,7 @@ export function redactTrace(event: TraceEvent): TraceEvent {
     case "context":
       return { ...event, sessionId: hidden, actor: { userId: hidden, companyId: hidden, role: event.actor.role, displayName: hidden },
         info: Object.fromEntries(Object.entries(event.info).filter(([name]) => [
-          "profileStatus", "memoryChars", "profileMode", "offeredTools", "focusedTools", "chatType", "missingProfileFields",
+          "profileStatus", "memoryChars", "profileMode", "offeredTools", "focusedTools", "probedTools", "chatType", "missingProfileFields",
         ].includes(name))) };
     case "llm_response": {
       const meta = event.meta ?? {};

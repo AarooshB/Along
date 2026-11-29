@@ -174,9 +174,8 @@ describe("Business workflow evaluation with a scripted model", () => {
 
 describe("File and document workflows with local providers", () => {
   it("creates an independently reopenable onboarding guide from a sourced employee document", async () => {
-    let fileId = "";
+    // The request names the uploaded file, so code reads it before the first model call (live R04).
     const llm = new MockLLMClient([
-      () => callTools(["file_read", { fileId }]),
       (request) => {
         expect(lastTool(request).content).toContain("blue safeguarding binder");
         expect(lastTool(request).content).toContain("Tutor Handbook.txt");
@@ -192,12 +191,13 @@ describe("File and document workflows with local providers", () => {
     ]);
     const rt = localBusiness(llm);
     try {
-      fileId = (await upload(rt, "Tutor Handbook.txt", "Before your first session, sign the blue safeguarding binder.")).id;
+      await upload(rt, "Tutor Handbook.txt", "Before your first session, sign the blue safeguarding binder.");
       const result = await rt.chat({
         userId: USERS.crunchManager,
         sessionId: "onboarding",
         message: "Read the Tutor Handbook file and create a Markdown onboarding guide.",
       });
+      expect(result.trace.find((e) => e.type === "pre_route")).toMatchObject({ tools: ["file_read"] });
       expect(result.toolResults).toMatchObject([
         { tool: "file_read", ok: true },
         { tool: "create_document", ok: true, verification: { status: "verified" } },
@@ -215,7 +215,6 @@ describe("File and document workflows with local providers", () => {
   it("blocks an injected business task in a retrieved file and does not disclose the source to another tenant", async () => {
     let fileId = "";
     const llm = new MockLLMClient([
-      () => callTools(["file_read", { fileId }]),
       callTools(["create_ticket", { title: "Pricing override", assignee: "me" }]),
       say("The expense cutoff is eleven days."),
     ]);

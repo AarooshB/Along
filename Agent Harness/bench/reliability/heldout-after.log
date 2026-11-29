@@ -10,3 +10,9 @@ FAIL R05 #1 [email_search] 2910 ms Selected email_draft, Saved one unsent draft 
 FAIL R05 #2 [email_search] 1618 ms Selected email_draft, Saved one unsent draft to raj.patel@example.test, Had enough information to proceed without asking for required details
 PASS R06 #1 [sheet_create!,sheet_create] 4129 ms 
 PASS R06 #2 [sheet_create!,sheet_create] 2769 ms 
+PASS R07 #1 [email_search,get_company_profile,email_draft] 7704 ms 
+PASS R07 #2 [email_search,get_company_profile,email_draft] 4553 ms 
+FAIL R08 #1 [sheet_query!,sheet_list,sheet_query!,sheet_query!] 8245 ms Selected create_document, Execution verified create_document, Report names Avery and Devon with their amounts
+FAIL R08 #2 [sheet_query!,sheet_list,sheet_query!,sheet_query!] 8457 ms Selected create_document, Execution verified create_document, Report names Avery and Devon with their amounts
+FAIL R09 #1 [file_search,file_list,create_document] 4475 ms Selected email_search, Memo has the renewal date and rent
+FAIL R09 #2 [file_search,file_list,create_document] 3982 ms Selected email_search, Memo has the renewal date and rent

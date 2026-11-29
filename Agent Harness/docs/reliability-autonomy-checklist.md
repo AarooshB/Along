@@ -48,6 +48,15 @@ Legend: `[x]` done and committed · `[~]` in progress · `[ ]` not started
    conflicting info, large docs, partial workflows, wrong verification, token blow-up).
 8. Turn-scoped idempotency keys let an *uncertain* write re-execute on the next turn ("try again")
    → duplicate rows/documents. → fixed: reconcile via `recover` before any re-run; no hook → stays uncertain.
+9. Live held-out failures (first run), each fixed in code with a regression test:
+   R05 clause splitter broke on dots inside email addresses → write intent lost (splitter now needs ". ").
+   R04 model answered from the profile instead of the named uploaded file → `namedFileRoute` pre-reads it;
+       `file_read` falls back to opening excerpts when keywords miss.
+   R01/R08 model guessed tab/column names (`tab: "Sales"`, `total`, `amount_due`) → read-only column
+       resolution (loose match, unique word overlap, only-numeric-column for sum/avg); writes stay exact.
+   R09 model searched files when only the mailbox mentioned the landlord → probed categories without
+       evidence wait in the fallback unless the user names the source.
+   Benchmark harness: a hung provider let Node exit (unref'd tool timers) → keep-alive in the script.
 7. No per-turn token totals in `AgentTurnResult`; tokens only per llm_response event.
 
 ## Log

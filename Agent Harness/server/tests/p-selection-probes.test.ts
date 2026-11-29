@@ -7,7 +7,7 @@ import { contentTerms } from "../src/harness/probeTerms";
 import { requestedWrite } from "../src/harness/toolSelection";
 import type { LLMRequest } from "../src/harness/types";
 import { MockLLMClient, say } from "../src/llm/mockLlmClient";
-import { testRuntime, USERS } from "./helpers";
+import { testRuntime, toolCtx, USERS } from "./helpers";
 
 const manager = { companyId: "crunch-tutor", userId: "crunch-manager", role: "manager", displayName: "Manager" } as const;
 
@@ -109,5 +109,89 @@ describe("provider health", () => {
     expect(report.spreadsheets).toMatchObject({ ok: true, capabilities: expect.arrayContaining(["query", "append"]) });
     expect(report.email).toEqual({ ok: false, detail: "mailbox offline" });
     expect(report.browser).toMatchObject({ ok: false });
+  });
+});
+
+describe("held-out live failures (R04, R05)", () => {
+  it("keeps a clause whole across the dots of an email address (live R05)", () => {
+    const draft = (t: string) => /\bshoot\b[^!?\n]{0,80}?\ba quick note\b/i.test(t);
+    expect(requestedWrite("Shoot Raj Patel (raj.patel@example.test) a quick note that Thursday's session is still on.", draft)).toBe(true);
+  });
+
+  it("offers email_draft when the user supplies the recipient's address (live R05)", async () => {
+    const { rt, llm } = business();
+    const actor = await rt.resolveActor(USERS.crunchManager);
+    await rt.harness.handleMessage({ sessionId: "r05", actor, text: "Shoot Raj Patel (raj.patel@example.test) a quick note that Thursday's session is still on." });
+    expect(offered(llm.requests[0])).toContain("email_draft");
+  });
+
+  it("reads the one uploaded file the request names before the model answers (live R04)", async () => {
+    const { rt, llm } = business();
+    const actor = await upload(rt, "Employee Handbook.txt", "Sick days: tutors get five paid sick days a year.\nDress code: business casual.");
+    const result = await rt.harness.handleMessage({ sessionId: "r04", actor, text: "What does our employee handbook say about sick days?" });
+    expect(result.trace.find((e) => e.type === "pre_route")).toMatchObject({ tools: ["file_read"] });
+    expect(result.toolResults[0]).toMatchObject({ tool: "file_read", ok: true, input: { fileId: "Employee Handbook.txt", query: "sick" } });
+    expect(llm.requests[0].messages.some((m) => m.role === "tool" && /five paid sick days/.test(m.content))).toBe(true);
+  });
+
+  it("does not pre-route when two files match the name equally", async () => {
+    const { rt } = business();
+    await upload(rt, "Rates memo September.txt", "Individual tutoring is $50 per hour.");
+    const actor = await upload(rt, "Rates memo November.txt", "Individual tutoring is $55 per hour.");
+    const result = await rt.harness.handleMessage({ sessionId: "r13", actor, text: "What do our rate memos say about individual tutoring?" });
+    expect(result.trace.some((e) => e.type === "pre_route")).toBe(false);
+  });
+});
+
+describe("sheet_query reference resolution (live R01, R08)", () => {
+  const payments = "Student,Status,Date,Amount\nAvery,unpaid,2026-11-03,125\nBlair,paid,2026-11-05,420\nDevon,unpaid,2026-11-13,275";
+  async function query(args: Record<string, unknown>, content = payments, name = "Student Payments.csv") {
+    const { rt } = business();
+    await upload(rt, name, content);
+    return rt.registry.execute("sheet_query", args, await toolCtx(rt, USERS.crunchManager, { source: "agent" }));
+  }
+
+  it("ignores a guessed tab name on a single-tab CSV and sums the only numeric column for 'total'", async () => {
+    const result = await query({ workbook: "Cafe Sales.csv", tab: "Sales", metrics: [{ column: "total", op: "sum" }] },
+      "Date,Amount\n2026-11-01,350\n2026-11-10,515", "Cafe Sales.csv");
+    expect(result).toMatchObject({ ok: true, output: { aggregates: [{ column: "Amount", op: "sum", value: 865 }], resolvedColumns: { total: "Amount" } } });
+    expect(result.ok && result.modelContent).toContain("resolvedColumns");
+  });
+
+  it("maps snake_case guesses onto real headers by word overlap", async () => {
+    const result = await query({
+      workbook: "Student Payments.csv", tab: "Payments", select: ["student_name", "amount_due"],
+      filters: [{ column: "status", op: "eq", value: "unpaid" }], metrics: [{ column: "amount_due", op: "sum" }],
+    });
+    expect(result).toMatchObject({ ok: true, output: { matches: 2, aggregates: [{ value: 400 }],
+      resolvedColumns: { student_name: "Student", amount_due: "Amount" } } });
+  });
+
+  it("still refuses a column that is not in the sheet (held-out R16)", async () => {
+    const result = await query({ workbook: "Student Payments.csv", select: ["Attendance"] });
+    expect(result).toMatchObject({ ok: false, errorType: "validation_error" });
+    expect(!result.ok && result.message).toMatch(/Attendance is missing/);
+  });
+
+  it("refuses an ambiguous overlap instead of guessing", async () => {
+    const result = await query({ workbook: "Fees.csv", metrics: [{ column: "fee", op: "sum" }] },
+      "Student,Late fee,Session fee\nAvery,10,60", "Fees.csv");
+    expect(result).toMatchObject({ ok: false, errorType: "validation_error" });
+  });
+});
+
+describe("evidence-based source preference (live R09)", () => {
+  it("offers the mailbox and defers files when only the mailbox mentions the landlord", async () => {
+    const { rt, llm } = business();
+    const actor = await rt.resolveActor(USERS.crunchManager);
+    (rt.business!.email as MockEmailProvider).seed(actor.companyId, [{
+      id: "lease-1", threadId: "t", from: "landlord@example.test", to: ["desk@example.test"], subject: "Lease renewal",
+      body: "Your lease renews on January 15.", receivedAt: "2026-11-17T15:00:00.000Z", attachments: [],
+    }]);
+    const result = await rt.harness.handleMessage({ sessionId: "r09", actor, text: "What did the landlord say about the lease? Save the key points as a short memo." });
+    const tools = offered(llm.requests[0]);
+    expect(tools).toEqual(expect.arrayContaining(["email_search", "create_document"]));
+    expect(tools).not.toContain("file_search");
+    expect(result.trace.find((e) => e.type === "context")).toMatchObject({ info: { probedTools: ["email_search"] } });
   });
 });

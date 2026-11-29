@@ -56,6 +56,10 @@ Legend: `[x]` done and committed · `[~]` in progress · `[ ]` not started
        resolution (loose match, unique word overlap, only-numeric-column for sum/avg); writes stay exact.
    R09 model searched files when only the mailbox mentioned the landlord → probed categories without
        evidence wait in the fallback unless the user names the source.
+   Second live pass: R15 index stopped at 180K chars (buried fact unsearchable) → 500K, bounded by chunk cap.
+   R17 a reworded retry after an uncertain document write saved a duplicate → `reconcileKey` (title+format).
+   R13 two rate memos, model answered from the profile → several named files → pre-routed `file_search`.
+   R09 (again) model used memory instead of the mailbox → named-sender pre-route (`email_search`).
    Benchmark harness: a hung provider let Node exit (unref'd tool timers) → keep-alive in the script.
 7. No per-turn token totals in `AgentTurnResult`; tokens only per llm_response event.
 

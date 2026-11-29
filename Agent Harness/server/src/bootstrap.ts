@@ -205,7 +205,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     // Scheduling routing first (pasted threads, staff texts), then task texts (report / resolve).
     focusTools: (input) => focusScheduleTools(input) ?? focusTicketTools(input),
     // Unambiguous outside lookups (a URL, explicit research, pure arithmetic) run before the model.
-    preRoute: (input) => (config.external.routing ? routeExternal(input) : undefined) ?? business?.routeNamedFile(input),
+    preRoute: async (input) => (config.external.routing ? routeExternal(input) : undefined) ?? await business?.routeNamedSource(input),
     projectUserMessage: projectScheduleThread,
     // Budget serialized bytes conservatively and leave room for completion tokens.
     promptBudgetBytes: config.ollama.numCtx * 1.5,

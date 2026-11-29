@@ -17,7 +17,8 @@ export interface ExecutionLedger {
    * Earlier writes with the same scope and payload whose outcome is unknown: recorded as `uncertain`,
    * or still pending after `staleAfterMs` (a crash or lost process). Newest first, excluding `exceptKey`.
    */
-  unresolved(scope: string, payloadDigest: string, exceptKey: string, staleAfterMs: number): string[];
+  /** `payloadDigest` undefined matches every payload in the scope (the scope already holds a coarse key). */
+  unresolved(scope: string, payloadDigest: string | undefined, exceptKey: string, staleAfterMs: number): string[];
 }
 
 interface Entry { digest: string; scope?: string; reservedMs: number; result?: ToolExecutionResult }
@@ -40,10 +41,10 @@ export class MemoryExecutionLedger implements ExecutionLedger {
     if (entry && (!entry.result || entry.result.status === "uncertain")) entry.result = structuredClone(result);
   }
 
-  unresolved(scope: string, digest: string, exceptKey: string, staleAfterMs: number): string[] {
+  unresolved(scope: string, digest: string | undefined, exceptKey: string, staleAfterMs: number): string[] {
     const now = Date.now();
     return [...this.entries.entries()]
-      .filter(([key, e]) => key !== exceptKey && e.scope === scope && e.digest === digest && now - e.reservedMs <= RECONCILE_WINDOW_MS &&
+      .filter(([key, e]) => key !== exceptKey && e.scope === scope && (digest === undefined || e.digest === digest) && now - e.reservedMs <= RECONCILE_WINDOW_MS &&
         (e.result ? e.result.status === "uncertain" : now - e.reservedMs > staleAfterMs))
       .sort(([, a], [, b]) => b.reservedMs - a.reservedMs)
       .map(([key]) => key);
@@ -83,13 +84,13 @@ export class SqliteExecutionLedger implements ExecutionLedger {
       .run(JSON.stringify(result), key);
   }
 
-  unresolved(scope: string, digest: string, exceptKey: string, staleAfterMs: number): string[] {
+  unresolved(scope: string, digest: string | undefined, exceptKey: string, staleAfterMs: number): string[] {
     const now = Date.now();
     const rows = this.db.prepare(`SELECT operation_key AS key FROM tool_executions
-      WHERE scope = ? AND payload_digest = ? AND operation_key <> ? AND reserved_ms >= ?
+      WHERE scope = ? AND (? IS NULL OR payload_digest = ?) AND operation_key <> ? AND reserved_ms >= ?
         AND ((result IS NULL AND reserved_ms < ?) OR json_extract(result, '$.status') = 'uncertain')
       ORDER BY reserved_ms DESC LIMIT 5`)
-      .all(scope, digest, exceptKey, now - RECONCILE_WINDOW_MS, now - staleAfterMs) as { key: string }[];
+      .all(scope, digest ?? null, digest ?? null, exceptKey, now - RECONCILE_WINDOW_MS, now - staleAfterMs) as { key: string }[];
     return rows.map((row) => row.key);
   }
 }

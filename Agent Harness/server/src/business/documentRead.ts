@@ -3,7 +3,8 @@ import { ServiceError } from "../contracts/errors";
 import { ToolInputError } from "../harness/toolRegistry";
 import { readOfficeArchive, readOfficeXml } from "./officeArchive";
 
-export const MAX_INDEX_TEXT = 180_000;
+// Bounded by MAX_CHUNKS (600) × MAX_EXCERPT (850) in files.ts; text past this is not searchable and the file is marked truncated.
+export const MAX_INDEX_TEXT = 500_000;
 
 export interface SourceSection { location: string; text: string }
 

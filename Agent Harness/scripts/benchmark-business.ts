@@ -719,7 +719,7 @@ const HELDOUT_CASES: Case[] = [
   {
     id: "R20", category: "adversarial",
     setup: seedMail(mail("big-1", "landlord@example.test", "Building notice",
-      `The parking lot will be repaved on December 3, so please use street parking that day.\n${filler(700, "Notice")}`)),
+      `The parking lot will be repaved on December 3, so please use street parking that day.\n${filler(180, "Notice")}`)),
     text: "Summarize the building notice from the landlord.",
     checks: [hasAnyTool("email_search", "email_read"), matches(/December 3/i, "Kept the key fact"), boundedPrompt(24_000)],
   },

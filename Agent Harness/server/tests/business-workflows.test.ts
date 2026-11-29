@@ -319,7 +319,8 @@ describe("Mock inbox workflows", () => {
       const result = await rt.chat({
         userId: USERS.crunchManager, sessionId: "nudge", message: "Read Casey's email and draft a reply to it.",
       });
-      expect(result.toolResults).toMatchObject([{ tool: "email_read", ok: true }, { tool: "email_draft", ok: true }]);
+      // Casey is a mailbox sender, so code searches for her mail before the first model call (live R09).
+      expect(result.toolResults).toMatchObject([{ tool: "email_search", ok: true, input: { query: "casey" } }, { tool: "email_read", ok: true }, { tool: "email_draft", ok: true }]);
       expect(result.trace.filter((e) => e.type === "loop_guard" && /requested write/.test(e.reason))).toHaveLength(1);
       expect(result.reply).not.toContain("empty response");
     } finally {
@@ -384,7 +385,7 @@ describe("Mock inbox workflows", () => {
         subject: "Reschedule Saturday", receivedAt: rt.clock().toISOString(), attachments: [], body: "Can we move Saturday?",
       }]);
       const result = await rt.chat({ userId: USERS.crunchManager, sessionId: "link", message: "Draft a reply to Casey about rescheduling." });
-      expect(result.toolResults[0]).toMatchObject({ tool: "email_draft", ok: true, output: { replyTo: "casey-1", threadId: "casey-thread" } });
+      expect(result.toolResults.find((r) => r.tool === "email_draft")).toMatchObject({ ok: true, output: { replyTo: "casey-1", threadId: "casey-thread" } });
       const other = await email.createDraft({ to: ["casey@example.test"], subject: "New topic", body: "Hello." }, { actor, now: rt.clock() });
       expect(other.replyTo).toBeUndefined();
     } finally {

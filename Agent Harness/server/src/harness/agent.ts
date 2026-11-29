@@ -74,7 +74,7 @@ export interface AgentHarnessOptions {
    * web research request). Saves one model round; the model only synthesizes the answer.
    * Only offered tools run, through the same registry checks as model calls.
    */
-  preRoute?: (input: { actor: HarnessActor; text: string; offeredTools: string[] }) => RoutedCall[] | undefined;
+  preRoute?: (input: { actor: HarnessActor; text: string; offeredTools: string[] }) => RoutedCall[] | undefined | Promise<RoutedCall[] | undefined>;
   /** Stop calling tools after this many consecutive rounds in which every call failed. Default 2. */
   maxFailedRounds?: number;
   /** Check URLs and [n] citations in replies that used web content. Default true. */
@@ -465,7 +465,7 @@ export class AgentHarness {
         return result.ok;
       };
 
-      const routed = (focus ? undefined : this.preRoute?.({ actor, text: userText, offeredTools: offered }))
+      const routed = (focus ? undefined : await this.preRoute?.({ actor, text: userText, offeredTools: offered }))
         ?.map((c) => ({ ...c, name: this.registry.resolveName(c.name) ?? c.name }))
         .filter((c) => offered.includes(c.name));
       if (routed?.length) {

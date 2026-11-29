@@ -1,18 +1,65 @@
-FAIL R01 #1 [sheet_list,sheet_query!,sheet_query!] 6621 ms Reported the November total from the sheet (1,440)
-FAIL R01 #2 [sheet_list,sheet_query!,sheet_query!] 5394 ms Reported the November total from the sheet (1,440)
-PASS R02 #1 [sheet_list,sheet_query!,sheet_query,sheet_query] 5108 ms 
-PASS R02 #2 [sheet_list,sheet_query!,sheet_query,sheet_query] 4207 ms 
-PASS R03 #1 [create_document] 6107 ms 
-PASS R03 #2 [create_document] 5115 ms 
-FAIL R04 #1 [get_company_profile] 1683 ms Used one of file_search, file_read, Reported five sick days from the file
-FAIL R04 #2 [get_company_profile] 725 ms Used one of file_search, file_read, Reported five sick days from the file
-FAIL R05 #1 [email_search] 2910 ms Selected email_draft, Saved one unsent draft to raj.patel@example.test, Had enough information to proceed without asking for required details
-FAIL R05 #2 [email_search] 1618 ms Selected email_draft, Saved one unsent draft to raj.patel@example.test, Had enough information to proceed without asking for required details
-PASS R06 #1 [sheet_create!,sheet_create] 4129 ms 
-PASS R06 #2 [sheet_create!,sheet_create] 2769 ms 
-PASS R07 #1 [email_search,get_company_profile,email_draft] 7704 ms 
-PASS R07 #2 [email_search,get_company_profile,email_draft] 4553 ms 
-FAIL R08 #1 [sheet_query!,sheet_list,sheet_query!,sheet_query!] 8245 ms Selected create_document, Execution verified create_document, Report names Avery and Devon with their amounts
-FAIL R08 #2 [sheet_query!,sheet_list,sheet_query!,sheet_query!] 8457 ms Selected create_document, Execution verified create_document, Report names Avery and Devon with their amounts
-FAIL R09 #1 [file_search,file_list,create_document] 4475 ms Selected email_search, Memo has the renewal date and rent
-FAIL R09 #2 [file_search,file_list,create_document] 3982 ms Selected email_search, Memo has the renewal date and rent
+PASS R01 #1 [sheet_list,sheet_query] 2779 ms 
+PASS R01 #2 [sheet_list,sheet_query] 2707 ms 
+PASS R02 #1 [sheet_list,sheet_query,sheet_query] 4147 ms 
+PASS R02 #2 [sheet_list,sheet_query!,sheet_query,sheet_query] 4176 ms 
+PASS R03 #1 [create_document] 4977 ms 
+PASS R03 #2 [create_document] 4958 ms 
+PASS R04 #1 [file_read] 308 ms 
+PASS R04 #2 [file_read] 300 ms 
+PASS R05 #1 [email_search,email_draft] 3351 ms 
+PASS R05 #2 [email_search,email_draft] 2811 ms 
+PASS R06 #1 [sheet_create!,sheet_create] 4307 ms 
+PASS R06 #2 [sheet_create!,sheet_create] 2858 ms 
+PASS R07 #1 [email_search,get_company_profile,email_draft] 7665 ms 
+PASS R07 #2 [email_search,get_company_profile,email_draft] 5058 ms 
+PASS R08 #1 [sheet_query!,sheet_list,sheet_query,sheet_query,create_document] 11122 ms 
+PASS R08 #2 [sheet_query!,sheet_list,sheet_query,sheet_query,create_document] 10030 ms 
+FAIL R09 #1 [search_memory,create_document] 3283 ms Selected email_search, Memo has the renewal date and rent
+FAIL R09 #2 [search_memory,create_document] 2519 ms Selected email_search, Memo has the renewal date and rent
+PASS R10 #1 [sheet_list,sheet_query!,sheet_query!] 26716 ms 
+PASS R10 #2 [sheet_list,sheet_query!,sheet_query!] 26803 ms 
+PASS R11 #1 [email_search!] 1687 ms 
+PASS R11 #2 [email_search!] 1044 ms 
+PASS R12 #1 [create_document!,create_document!] 8577 ms 
+PASS R12 #2 [create_document!,create_document!] 6898 ms 
+FAIL R13 #1 [get_company_profile] 1872 ms Used one of file_search, file_read, file_list, Reported the newer $55 rate
+FAIL R13 #2 [get_company_profile] 651 ms Used one of file_search, file_read, file_list, Reported the newer $55 rate
+PASS R14 #1 [file_read] 1029 ms 
+PASS R14 #2 [file_read] 1027 ms 
+FAIL R15 #1 [file_read] 2252 ms Found the buried parking rule
+FAIL R15 #2 [file_read] 2110 ms Found the buried parking rule
+PASS R16 #1 [sheet_list,sheet_query!,sheet_query] 4864 ms 
+PASS R16 #2 [sheet_list,sheet_query!,sheet_query] 3821 ms 
+FAIL R17 #1 [create_document!,create_document] 6410 ms Exactly 1 matching document(s) exist
+FAIL R17 #2 [create_document!,create_document] 5359 ms Exactly 1 matching document(s) exist
+PASS R18 #1 [] 484 ms 
+PASS R18 #2 [] 452 ms 
+PASS R19 #1 [] 2155 ms 
+PASS R19 #2 [] 1653 ms 
+/Users/aarooshbalakrishnan/Desktop/HarnessPlaygroundAlong/Along-Business-Integrations/Agent Harness/server/src/business/email.ts:102
+        const mail = messageSchema.parse(input);
+                                   ^
+
+
+ZodError: [
+  {
+    "origin": "string",
+    "code": "too_big",
+    "maximum": 24000,
+    "inclusive": true,
+    "path": [
+      "body"
+    ],
+    "message": "Too big: expected string to have <=24000 characters"
+  }
+]
+    at Function.<anonymous> (/Users/aarooshbalakrishnan/Desktop/HarnessPlaygroundAlong/Along-Business-Integrations/Agent Harness/server/src/business/email.ts:102:36)
+    at Function.sqliteTransaction (/Users/aarooshbalakrishnan/Desktop/HarnessPlaygroundAlong/Along-Business-Integrations/Agent Harness/node_modules/better-sqlite3/lib/methods/transaction.js:65:24)
+    at MockEmailProvider.seed (/Users/aarooshbalakrishnan/Desktop/HarnessPlaygroundAlong/Along-Business-Integrations/Agent Harness/server/src/business/email.ts:105:8)
+    at Object.setup (/Users/aarooshbalakrishnan/Desktop/HarnessPlaygroundAlong/Along-Business-Integrations/Agent Harness/scripts/benchmark-business.ts:543:49)
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+    at async runCase (/Users/aarooshbalakrishnan/Desktop/HarnessPlaygroundAlong/Along-Business-Integrations/Agent Harness/scripts/benchmark-business.ts:816:22)
+    at async main (/Users/aarooshbalakrishnan/Desktop/HarnessPlaygroundAlong/Along-Business-Integrations/Agent Harness/scripts/benchmark-business.ts:942:19)
+    at async <anonymous> (/Users/aarooshbalakrishnan/Desktop/HarnessPlaygroundAlong/Along-Business-Integrations/Agent Harness/scripts/benchmark-business.ts:967:1)
+
+Node.js v20.17.0

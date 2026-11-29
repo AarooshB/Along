@@ -32,7 +32,13 @@ export function createBusinessIntegrations(
   if (email) registerEmailTools(registry, email);
   const browser = createBrowserIntegration(config, registry, overrides?.browser);
   registerSelectionProbes(registry, { workspace, files, email }, clock);
-  return { workspace, documents, files, spreadsheet, email, browser, routeNamedFile: namedFileRoute(workspace) };
+  const routeFile = namedFileRoute(workspace);
+  const routeSender = namedSenderRoute(email, clock);
+  /** Named-source pre-routing: a named uploaded file first, then a named mailbox sender. */
+  const routeNamedSource = async (input: Parameters<typeof routeFile>[0]): Promise<Array<{ name: string; arguments: unknown }> | undefined> => {
+    try { return routeFile(input) ?? await routeSender(input); } catch { return undefined; }
+  };
+  return { workspace, documents, files, spreadsheet, email, browser, routeNamedSource };
 }
 
 export type BusinessIntegrations = ReturnType<typeof createBusinessIntegrations>;
@@ -105,16 +111,41 @@ export async function businessHealth(business: BusinessIntegrations): Promise<Re
  */
 export function namedFileRoute(workspace: ArtifactWorkspace) {
   return ({ actor, text, offeredTools }: { actor: Parameters<ArtifactWorkspace["list"]>[0]; text: string; offeredTools: string[] }) => {
-    if (!offeredTools.includes("file_read") || /https?:\/\//i.test(text)) return undefined;
+    if ((!offeredTools.includes("file_read") && !offeredTools.includes("file_search")) || /https?:\/\//i.test(text)) return undefined;
     const terms = contentTerms(text, 16);
     const candidates = workspace.list(actor, "upload").filter((ref) => !/\.(?:csv|xlsx|json)$/i.test(ref.name)).flatMap((ref) => {
       const words = contentTerms(ref.name.replace(/\.[a-z0-9]{1,5}$/i, ""), 8);
       const hits = words.filter((word) => terms.includes(word));
       return words.length && hits.length >= Math.min(2, words.length) ? [{ ref, words }] : [];
     });
-    if (candidates.length !== 1) return undefined;
-    const [{ ref, words }] = candidates;
-    const query = terms.filter((term) => !words.includes(term)).join(" ").slice(0, 200);
-    return [{ name: "file_read", arguments: { fileId: ref.name, ...(query.length >= 2 ? { query } : {}) } }];
+    if (!candidates.length) return undefined;
+    if (candidates.length === 1 && offeredTools.includes("file_read")) {
+      const [{ ref, words }] = candidates;
+      const query = terms.filter((term) => !words.includes(term)).join(" ").slice(0, 200);
+      return [{ name: "file_read", arguments: { fileId: ref.name, ...(query.length >= 2 ? { query } : {}) } }];
+    }
+    // Several files match ("our rate memos"): search across them rather than guess one (live R13).
+    if (candidates.length > 4 || !offeredTools.includes("file_search")) return undefined;
+    return [{ name: "file_search", arguments: { query: terms.join(" ").slice(0, 200), limit: 6 } }];
+  };
+}
+
+/**
+ * Deterministic pre-routing: the request names someone who wrote to this mailbox ("what did the
+ * landlord say…", "the Garcias' question") → search the mailbox for them before the first model
+ * call (live R09). Matches senders only, never message bodies. Read-only and tenant-scoped.
+ */
+export function namedSenderRoute(email: EmailProvider | undefined, clock: () => Date) {
+  return async ({ actor, text, offeredTools }: { actor: Parameters<ArtifactWorkspace["list"]>[0]; text: string; offeredTools: string[] }) => {
+    if (!email || !offeredTools.includes("email_search") || /https?:\/\//i.test(text)) return undefined;
+    const ctx = { actor, now: clock() };
+    for (const term of contentTerms(text, 8)) {
+      if (term.length < 4) continue;
+      const found = await email.search(term, 3, ctx);
+      if (found.some((mail) => contentTerms(mail.from.replace(/@.*/, " "), 6).includes(term))) {
+        return [{ name: "email_search", arguments: { query: term } }];
+      }
+    }
+    return undefined;
   };
 }

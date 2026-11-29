@@ -118,3 +118,37 @@ describe("turn usage accounting", () => {
     expect(result.usage!.maxPromptBytes).toBeGreaterThan(0);
   });
 });
+
+describe("coarse reconciliation key (live R17)", () => {
+  it("does not save a reworded retry twice after an uncertain document write", async () => {
+    const saved: Array<{ key: string; title: string; body: string }> = [];
+    let calls = 0;
+    const doc = z.strictObject({ title: z.string(), body: z.string() });
+    const registry = new ToolRegistry();
+    registry.register(defineTool({
+      name: "save_doc", description: "Save a document.", inputSchema: doc, outputSchema: doc,
+      metadata: { business: true, category: "documents", access: "draft", effect: "local_draft" },
+      intent: (t) => /\bcreate\b/i.test(t),
+      execute(input, ctx) {
+        saved.push({ key: ctx.operationKey!, ...input });
+        if (++calls === 1) throw new Error("connection reset after write");
+        return input;
+      },
+      verify: (input, _o, ctx) => saved.some((d) => d.key === ctx.operationKey && d.body === input.body)
+        ? { status: "verified", evidence: { summary: `Saved ${input.title}.` } }
+        : { status: "failed", evidence: { summary: "Content differs." } },
+      recover: (_input, ctx) => { const d = saved.find((x) => x.key === ctx.operationKey); return d && { title: d.title, body: d.body }; },
+      reconcileKey: (input) => input.title.toLowerCase(),
+    }));
+    const llm = new MockLLMClient([
+      callTools(["save_doc", { title: "Holiday hours", body: "Closed Dec 24 - Jan 1." }]), say("Not sure."),
+      callTools(["save_doc", { title: "Holiday Hours", body: "We are closed from December 24 through January 1." }]), say("Saved."),
+    ]);
+    const harness = new AgentHarness({ llm, registry, buildContext: "x" });
+    await harness.handleMessage({ actor, sessionId: "d", text: "Create the Holiday hours document" });
+    const retry = await harness.handleMessage({ actor, sessionId: "d", text: "That failed, create the Holiday hours document again" });
+    expect(saved).toHaveLength(1);
+    expect(retry.toolResults[0]).toMatchObject({ ok: false, errorType: "conflict", reconciled: "already_applied" });
+    expect(retry.reply).toMatch(/already saved/);
+  });
+});

@@ -134,12 +134,28 @@ describe("held-out live failures (R04, R05)", () => {
     expect(llm.requests[0].messages.some((m) => m.role === "tool" && /five paid sick days/.test(m.content))).toBe(true);
   });
 
-  it("does not pre-route when two files match the name equally", async () => {
+  it("searches across files instead of guessing one when several match the name (live R13)", async () => {
     const { rt } = business();
     await upload(rt, "Rates memo September.txt", "Individual tutoring is $50 per hour.");
-    const actor = await upload(rt, "Rates memo November.txt", "Individual tutoring is $55 per hour.");
+    const actor = await upload(rt, "Rates memo November.txt", "Starting November 1, individual tutoring is $55 per hour.");
     const result = await rt.harness.handleMessage({ sessionId: "r13", actor, text: "What do our rate memos say about individual tutoring?" });
-    expect(result.trace.some((e) => e.type === "pre_route")).toBe(false);
+    expect(result.trace.find((e) => e.type === "pre_route")).toMatchObject({ tools: ["file_search"] });
+    const excerpts = JSON.stringify(result.toolResults[0].output);
+    expect(excerpts).toContain("$50");
+    expect(excerpts).toContain("$55");
+  });
+
+  it("searches the mailbox for a named sender, never for a name that only appears in bodies (live R09)", async () => {
+    const { rt } = business();
+    const actor = await rt.resolveActor(USERS.crunchManager);
+    (rt.business!.email as MockEmailProvider).seed(actor.companyId, [{
+      id: "lease-1", threadId: "t", from: "landlord@example.test", to: ["desk@example.test"], subject: "Lease renewal",
+      body: "Your lease renews January 15. Say hi to Jordan.", receivedAt: "2026-11-17T15:00:00.000Z", attachments: [],
+    }]);
+    const named = await rt.harness.handleMessage({ sessionId: "r09a", actor, text: "What did the landlord say about the lease?" });
+    expect(named.toolResults[0]).toMatchObject({ tool: "email_search", ok: true, input: { query: "landlord" } });
+    const body = await rt.harness.handleMessage({ sessionId: "r09b", actor, text: "Is Jordan working Saturday?" });
+    expect(body.trace.some((e) => e.type === "pre_route")).toBe(false);
   });
 });
 

@@ -63,6 +63,11 @@ export interface ToolDefinition<TInput = any, TOutput = any> {
   verify?(input: TInput, output: TOutput, ctx: ToolContext): ToolVerification | Promise<ToolVerification>;
   /** Look up an earlier write by its operation key. This hook may only read. */
   recover?(input: TInput, ctx: ToolContext): TOutput | undefined | Promise<TOutput | undefined>;
+  /**
+   * Coarser identity for cross-turn reconciliation when a retry may reword the payload (a document's
+   * title and format). An earlier unresolved write with the same key is checked before this one runs.
+   */
+  reconcileKey?(input: TInput): unknown;
   /** Optional provider-scoped stable operation identity, such as an immutable email draft ID. */
   idempotencyKey?(input: TInput): string;
   onReplay?(output: TOutput): TOutput;
@@ -397,7 +402,7 @@ export class ToolRegistry {
    * failure → stay uncertain. Returns the result to use instead of executing, or undefined to execute.
    */
   private async reconcile(
-    tool: RegisteredTool, input: unknown, execution: ToolContext, scope: string, digest: string, key: string,
+    tool: RegisteredTool, input: unknown, execution: ToolContext, scope: string, digest: string | undefined, key: string,
     complete: Complete, fail: Fail,
   ): Promise<ToolExecutionResult | undefined> {
     const earlier = this.ledger.unresolved(scope, digest, key, tool.metadata.timeoutMs * 2);
@@ -420,7 +425,14 @@ export class ToolRegistry {
         continue;
       }
       const recovered = await complete(raw, priorCtx);
-      if (!recovered.ok) return blocked();
+      if (!recovered.ok) {
+        // Matched by the coarse key: the earlier write exists but differs from this request. Never save it twice.
+        if (digest === undefined) {
+          return { ...fail("conflict", "The earlier attempt already saved this item, so it was not saved again. Ask the user whether to replace it.",
+            { hint: "Tell the user the earlier version exists. Do not claim a new save." }), reconciled: "already_applied" as const };
+        }
+        return blocked();
+      }
       this.ledger.finish(priorKey, recovered);
       return { ...recovered, replayed: true, reconciled: "already_applied" };
     }
@@ -552,7 +564,9 @@ export class ToolRegistry {
             : ["turn", ctx.sessionId, ctx.idempotencyKey ?? ctx.turnId ?? randomUUID(), digest];
         const key = operationDigest([ctx.actor.companyId, providerKey ? null : ctx.actor.userId, name, requestKey]);
         // Provider keys are already stable across turns. Turn keys are not, so they get a reconciliation scope.
-        const scope = providerKey ? undefined : operationDigest(["reconcile", ctx.actor.companyId, ctx.actor.userId, name]);
+        const coarse = tool.reconcileKey?.(input as never);
+        const scope = providerKey ? undefined
+          : operationDigest(["reconcile", ctx.actor.companyId, ctx.actor.userId, name, coarse === undefined ? null : coarse]);
         execution.operationKey = key;
         const prior = this.ledger.reserve(key, digest, scope);
         if (prior.state === "conflict") return fail("conflict", "The request key was used with different arguments.");
@@ -580,7 +594,7 @@ export class ToolRegistry {
         }
         reservation = key;
         if (scope) {
-          const reconciled = await this.reconcile(tool, input, execution, scope, digest, key, complete, fail);
+          const reconciled = await this.reconcile(tool, input, execution, scope, coarse === undefined ? digest : undefined, key, complete, fail);
           if (reconciled) {
             this.ledger.finish(key, reconciled);
             return reconciled;

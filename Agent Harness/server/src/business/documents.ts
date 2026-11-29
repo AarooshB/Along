@@ -203,6 +203,8 @@ export function registerDocumentTools(registry: ToolRegistry, provider: Document
     execute: (input, ctx) => provider.create(input, ctx),
     verify: (input, output, ctx) => provider.verify(input, output, ctx),
     recover: (input, ctx) => provider.recover(input, ctx),
+    // A retry ("please create it again") often rewords the sections; the title and format identify the document.
+    reconcileKey: (input) => [input.title.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " "), input.format ?? "md"],
     formatForModel: ({ id, name, size }) => JSON.stringify({ artifactId: id, name, size }),
     examples: [{ label: "PDF weekly summary", input: {
       title: "Weekly operations summary", format: "pdf", template: "weekly_summary",

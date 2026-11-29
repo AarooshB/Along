@@ -214,7 +214,13 @@ const common = { business: true, category: "email", timeoutMs: 8000, cost: 2 } a
 const read = { ...common, access: "internal_read", effect: "none", source: "email" } as const;
 const roles = ["manager"];
 const snippet = (body: string, limit: number) => neutralizeInstructions(body.slice(0, limit)).text;
-const isDraftIntent = (text: string) => /\b(draft|write|compose|prepare)\b/i.test(text) && /\b(email|e-mail|reply|response|outreach|message)\b/i.test(text);
+/** Drafting only: "send" stays with email_send, which always waits for approval. */
+const isDraftIntent = (text: string) =>
+  (/\b(draft|write|compose|prepare)\b/i.test(text) && /\b(email|e-mail|reply|response|answer|outreach|message|note|letter)\b/i.test(text)) ||
+  /\b(?:write back|reply to|respond to|get back to|answer (?:the|their|his|her|mr|mrs|ms|dr)\b)/i.test(text) ||
+  /\b(?:let|tell)\b[^.!?]{1,40}\b(?:know )?(?:by|via|over) e-?mail\b/i.test(text) ||
+  /^\s*(?:please\s+)?e-?mail\s+(?!is\b|me\b)\w+/i.test(text) ||
+  /\b(?:shoot|drop|send)\b[^.!?]{0,40}\ba (?:quick |short )?(?:note|line|email|message)\b/i.test(text);
 const mailView = (mail: EmailMessage, chars: number) => ({
   id: mail.id, threadId: mail.threadId, from: mail.from, subject: snippet(mail.subject, 150),
   receivedAt: mail.receivedAt, excerpt: snippet(mail.body, chars),

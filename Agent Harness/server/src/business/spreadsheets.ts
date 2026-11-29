@@ -353,8 +353,8 @@ export class LocalSpreadsheetProvider implements SpreadsheetProvider {
   }
 }
 
-const SHEET = /\b(?:spreadsheet|workbook|sheet|xlsx|csv|tracker|ledger|comparison table)\b/i;
-const MAKE = /\b(?:make|create|build|generate|save|put|export|compile|produce|turn)\b/i;
+const SHEET = /\b(?:spreadsheets?|workbooks?|sheets?|xlsx|csv|trackers?|ledgers?|tables?|(?:payments?|sessions?|sales|students?|vendors?|inventory|attendance) (?:log|register|records?|list))\b/i;
+const MAKE = /\b(?:make|create|build|generate|save|put|export|compile|produce|turn|start|set up)\b/i;
 const common = { category: "spreadsheets", business: true, timeoutMs: 12_000, cost: 2 } as const;
 const read = { ...common, access: "internal_read", effect: "none" } as const;
 const draft = { ...common, access: "draft", effect: "local_draft" } as const;

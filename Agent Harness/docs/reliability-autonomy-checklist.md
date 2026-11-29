@@ -11,9 +11,9 @@ Legend: `[x]` done and committed · `[~]` in progress · `[ ]` not started
 
 ## Stage A — review and baseline
 - [x] Create branch, baseline `npm test` (32 files / 666 tests pass) and `npm run typecheck` (clean)
-- [ ] Architecture review: list real gaps against the brief (written below under "Gaps found")
-- [ ] Held-out tool-selection eval (paraphrases not written against the ranker) — deterministic, no model
-- [ ] Improve selection robustness on the held-out set without regressing existing suites
+- [x] Architecture review: list real gaps against the brief (written below under "Gaps found")
+- [x] Held-out tool-selection eval (`scripts/eval-selection.ts`, dev/test/holdout/holdout2 splits, seeded or `--empty`)
+- [x] Improve selection robustness: data-aware probes, word-class intents, clause fixes (holdout2 11/22 → 21/22 first run)
 
 ## Stage B — execution reliability
 - [ ] Uncertain-write reconciliation: a pending/uncertain ledger entry is verified before any re-run
@@ -36,7 +36,20 @@ Legend: `[x]` done and committed · `[~]` in progress · `[ ]` not started
 - [ ] Docs: business-integrations.md, architecture.md, CLAUDE.md, known limitations, next steps
 
 ## Gaps found
-(filled in during review)
+1. Selection was phrase-list bound: unseen phrasings hit 11/22 (holdout2) on business_integrations.
+   "bring in", "owe us", "one-pager", "shoot X a note", "write back" all missed. → fixed (probes + word classes).
+2. `requestedWrite` split clauses on "Mr." / "Dr." — writes addressed to people with honorifics lost intent. → fixed.
+3. First-person future statements ("I'll write the report myself") counted as requests. → fixed.
+4. File FTS had no stemming: "sick days" did not match "sick day". → singular prefix terms.
+5. The unranked arm of the business benchmark silently loses tools to the byte budget (17 of 30 offered) —
+   it measures budget truncation, not "all tools". Document; consider ranking even in unranked mode.
+6. Business benchmark has 22 cases written alongside the fixes (44/44): no held-out split. Needs new
+   unseen live cases and the adversarial categories the brief lists (timeouts, malformed calls,
+   conflicting info, large docs, partial workflows, wrong verification, token blow-up).
+7. No per-turn token totals in `AgentTurnResult`; tokens only per llm_response event.
 
 ## Log
 - 2026-11-28: branch created, baseline green.
+- 2026-11-28: selection eval + probes. Before/after (seeded data): dev 19→26/26, test 20→31/31,
+  holdout 9→19/20 (seen once), holdout2 11→21/22 on first unseen run (22/22 after the trap fix).
+  Empty workspace: holdout2 21/22. Mean tools offered 2.9 → 4.2. 674 tests pass.

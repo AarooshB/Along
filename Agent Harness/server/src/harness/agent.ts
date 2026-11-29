@@ -3,7 +3,7 @@ import { ToolRegistry, type ToolAuthorization } from "./toolRegistry";
 import { guardReply, type ReplyGuardResult } from "./replyGuard";
 import { checkCitations, sameUrl, sourcesFromOutput, urlsIn } from "./citationGuard";
 import { InMemorySessionStore, type ProcessedMessageStore, type SessionStore } from "./sessionStore";
-import { rankTools, requestedWrite } from "./toolSelection";
+import { isSimpleAcknowledgement, rankTools, requestedWrite } from "./toolSelection";
 import { budgetContext, payloadBytes } from "./contextBudget";
 import { operationDigest } from "./executionLedger";
 import { parseToolApprovalCommand, resolveToolApproval } from "./approvalCommands";
@@ -267,8 +267,12 @@ export class AgentHarness {
         if (!this.registry.isAvailable(t) || (focus && (!focus.includes(t) || offer))) return false;
         return offer ? offer({ text: userText, recentTools }) : true;
       });
+      // Data-aware selection: business read tools whose company data mentions the request's terms.
+      const probeHits = this.dynamicToolSelection && !focus && !isSimpleAcknowledgement(userText)
+        ? await this.registry.probe(eligible.filter((t) => !this.registry.get(t)?.mutating), userText, actor)
+        : undefined;
       const selection = rankTools(this.registry, eligible, {
-        text: userText, recentTools, companyHints: this.selectionHints?.(actor) ?? actor.companyId.replace(/[-_]/g, " "),
+        text: userText, recentTools, companyHints: this.selectionHints?.(actor) ?? actor.companyId.replace(/[-_]/g, " "), probeHits,
       }, this.dynamicToolSelection, Boolean(focus));
       let offered = selection.offered;
       let fallbackUsed = false;
@@ -296,6 +300,7 @@ export class AgentHarness {
           ...(ctx.info ?? {}),
           ...(focus ? { focusedTools: focus } : {}),
           ...(offered.length !== allowed.length ? { offeredTools: offered } : {}),
+          ...(probeHits?.size ? { probedTools: [...probeHits] } : {}),
         },
       });
 

@@ -1,3 +1,4 @@
+import { singular } from "../harness/probeTerms";
 import { createHash } from "node:crypto";
 import { extname } from "node:path";
 import { z } from "zod";
@@ -170,8 +171,9 @@ const stopTerms = new Set(["a", "an", "and", "are", "can", "for", "from", "in", 
 
 function matchQuery(text: string): string | undefined {
   const words = (text.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((word) => !stopTerms.has(word));
-  const terms = [...new Set(words)].slice(0, 12);
-  return terms.length ? terms.map((word) => `"${word.slice(0, 80)}"`).join(" OR ") : undefined;
+  const terms = [...new Set(words.map(singular))].slice(0, 12);
+  // No stemmer in unicode61: singular prefix terms let "sick days" find "sick day" and "sessions" find "session".
+  return terms.length ? terms.map((word) => `"${word.slice(0, 80)}"${word.length >= 4 ? "*" : ""}`).join(" OR ") : undefined;
 }
 
 interface IndexRow { id: string; revision: number; sha256: string; metadata: string }

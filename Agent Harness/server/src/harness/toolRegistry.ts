@@ -53,6 +53,11 @@ export interface ToolDefinition<TInput = any, TOutput = any> {
   /** Trusted user text only. Strong match for selection and authorization of business writes. */
   intent?(text: string): boolean;
   execute(input: TInput, ctx: ToolContext): Promise<TOutput> | TOutput;
+  /**
+   * Selection signal for read tools: does this company's own data mention what the user is asking
+   * about? Read-only, tenant-scoped through `actor`, bounded by the registry, never shown to the model.
+   */
+  probe?: ToolProbe;
   /** Deterministic numeric operands available to subsequent calculation tools. */
   calculationValues?(output: TOutput): number[];
   verify?(input: TInput, output: TOutput, ctx: ToolContext): ToolVerification | Promise<ToolVerification>;
@@ -96,6 +101,8 @@ export interface ToolDefinition<TInput = any, TOutput = any> {
    */
   repairArgs?: (args: unknown) => unknown;
 }
+
+export type ToolProbe = (input: { text: string; actor: HarnessActor }) => boolean | Promise<boolean>;
 
 export type RegisteredTool = ToolDefinition & { metadata: ToolMetadata; outputSchema: z.ZodType };
 
@@ -261,6 +268,36 @@ export class ToolRegistry {
     const matches = [...this.tools.values()].filter((t) =>
       key(t.name) === wanted || (t.aliases ?? []).some((a) => key(a) === wanted));
     return matches.length === 1 ? matches[0].name : undefined;
+  }
+
+  /** Attach a data-aware selection probe from the composition root (it may combine several providers). */
+  addProbe(name: string, probe: ToolProbe): void {
+    const tool = this.tools.get(name);
+    if (!tool || tool.mutating) throw new Error(`Probes are for registered read tools (${name}).`);
+    tool.probe = probe;
+  }
+
+  /**
+   * Runs the probes of the given read tools in parallel. A probe that throws, or misses the shared
+   * deadline, counts as no evidence: selection must never fail or stall because of a provider.
+   */
+  async probe(names: readonly string[], text: string, actor: HarnessActor, budgetMs = 250): Promise<Set<string>> {
+    const hits = new Set<string>();
+    const probes = names.flatMap((name) => {
+      const tool = this.tools.get(name);
+      return tool?.probe && !tool.mutating && this.isAvailable(name) ? [{ name, probe: tool.probe }] : [];
+    });
+    if (!probes.length) return hits;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, budgetMs); });
+    await Promise.race([
+      Promise.all(probes.map(async ({ name, probe }) => {
+        try { if (await probe({ text, actor })) hits.add(name); } catch { /* no evidence */ }
+      })),
+      deadline,
+    ]);
+    clearTimeout(timer);
+    return new Set(hits);
   }
 
   /** Remove a tool (TOOLS_DISABLED). Returns true if it was registered. */

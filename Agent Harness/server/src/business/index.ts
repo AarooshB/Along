@@ -8,6 +8,7 @@ import { MockEmailProvider, registerEmailTools, type EmailProvider } from "./ema
 import { createBrowserIntegration } from "./browserTools";
 import type { BrowserProvider } from "./browser";
 import { ArtifactWorkspace } from "./workspace";
+import { contentTerms } from "../harness/probeTerms";
 
 export interface BusinessOverrides {
   documents?: import("./documents").DocumentProvider;
@@ -30,7 +31,47 @@ export function createBusinessIntegrations(
   const email = overrides?.email ?? (config.email === "mock" ? new MockEmailProvider(db, workspace) : undefined);
   if (email) registerEmailTools(registry, email);
   const browser = createBrowserIntegration(config, registry, overrides?.browser);
+  registerSelectionProbes(registry, { workspace, files, email }, clock);
   return { workspace, documents, files, spreadsheet, email, browser };
 }
 
 export type BusinessIntegrations = ReturnType<typeof createBusinessIntegrations>;
+
+/**
+ * Data-aware selection: a read tool is offered when this company's own data mentions the request's
+ * content words ("tuition" is a payments column, "Garcia" is a sender). This generalizes to phrasings
+ * no keyword list anticipated. Probes only read, stay tenant-scoped and are time-bounded by the registry.
+ */
+function registerSelectionProbes(
+  registry: ToolRegistry,
+  providers: { workspace: ArtifactWorkspace; files: import("./files").FileProvider; email?: EmailProvider },
+  clock: () => Date,
+): void {
+  const { workspace, files, email } = providers;
+  const tabular = (name: string) => /\.(?:csv|xlsx)$/i.test(name);
+  const fileHits = async (text: string, actor: Parameters<typeof workspace.list>[0]) => {
+    const terms = contentTerms(text);
+    return terms.length ? (await files.search(actor, terms.join(" "), 3)).matches : [];
+  };
+  const nameHit = (names: string[], terms: string[]) =>
+    names.some((name) => { const words = contentTerms(name, 12); return terms.some((term) => words.includes(term)); });
+  if (registry.has("file_search")) {
+    registry.addProbe("file_search", async ({ text, actor }) => (await fileHits(text, actor)).some((m) => !tabular(m.name)) ||
+      nameHit(workspace.list(actor, "upload").filter((ref) => !tabular(ref.name)).map((ref) => ref.name), contentTerms(text)));
+  }
+  if (registry.has("sheet_query")) {
+    registry.addProbe("sheet_query", async ({ text, actor }) => {
+      const terms = contentTerms(text);
+      if (!terms.length) return false;
+      const sheets = workspace.list(actor).filter((ref) => ref.kind === "spreadsheet" || (ref.kind === "upload" && tabular(ref.name)));
+      return nameHit(sheets.map((ref) => ref.name), terms) || (await fileHits(text, actor)).some((m) => tabular(m.name));
+    });
+  }
+  if (email && registry.has("email_search")) {
+    registry.addProbe("email_search", async ({ text, actor }) => {
+      const ctx = { actor, now: clock() };
+      for (const term of contentTerms(text, 6)) if ((await email.search(term, 1, ctx)).length) return true;
+      return false;
+    });
+  }
+}

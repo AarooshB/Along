@@ -1,0 +1,83 @@
+# Along: read this first
+
+Along is a text-message assistant for small businesses. A manager or staff member texts it from an iPhone
+through **Photon** (Spectrum). It files tasks, builds schedules, answers company questions and, on newer
+branches, makes documents and spreadsheets. A small local model (Qwen 3.5 4B on Ollama) only picks tools
+and writes the reply. Code does the real work. See [README.md](README.md) for the full picture.
+
+## The owner's rules (always)
+
+1. **"Test it" means test it on Photon.** Run the automated tests, then launch the branch with
+   `./launch.sh <branch>`, then give the owner the exact texts to send from their iPhone. Read the logs
+   (`./launch.sh logs agent`) when they report back. Playground-only testing doesn't count.
+2. **You launch things. The owner doesn't.** Use `./launch.sh`. Don't ask them to copy `.env` files,
+   start terminals or install things.
+3. **Keep it short and plain.** One clear path, not a list of options. Say what you did and what to text.
+4. **Don't lose the thread.** At the start of a chat, run `./launch.sh status` and
+   `git log --oneline -5` in the branch folder you're working on. Before you finish, record what changed
+   in this file's *Current state* section on that branch if it affects how things run.
+
+## Where things are on the owner's Mac
+
+```
+~/Desktop/HarnessPlaygroundAlong/
+├── Along/                          main git checkout (branch harness-draft2)
+├── Along-Business-Integrations/    worktree: reliability-autonomy  ← latest
+├── Along-AgentTest1/               worktree: agenttest1
+├── Along-Scheduling-Long-Context/  worktree: rawharness-scheduling-long-context
+├── Along-<branch>/                 created by ./launch.sh for any other branch
+├── .along-env/                     the owner's keys (Photon, manager phone, web search). Never print them.
+├── .along-run/                     pids and logs of the running launch
+├── launch.sh → Along/launch.sh     shortcut
+└── server/ web/ docs/ …            OLD standalone copy with no Photon. Don't use it.
+```
+
+Each branch has its own folder (a git worktree). **Edit and commit in the folder for the branch you mean.**
+`./launch.sh branches` shows which folder holds which branch.
+
+## Branches (oldest → newest; each builds on the one before)
+
+| Branch | What it adds |
+| --- | --- |
+| `main` | Initial Interaction Interface prototype (Photon echo / AI listener) |
+| `rawharness-scheduling-long-context` | Early Agent Harness snapshot, long staff threads through scheduling intake (not on GitHub) |
+| `imessage-channel` | Staff iMessage channel: phone identity, availability texts, schedule from texts, iMessage studio |
+| `agenttest1` | Photon **manager** API: one manager texts the assistant (Crunch Tutor demo) |
+| `rawharness` | Manager conversation code organized and documented |
+| `harness-draft2` | Natural manager texting, web research and utility tools |
+| `business_integrations` | Documents, files, spreadsheets, mock email, restricted browser, approval-gated pipeline |
+| `reliability-autonomy` | **Latest.** Reliability and autonomy work (39/40 held-out), files sent to the iPhone as attachments |
+
+Other GitHub branches (`along-evals`, `milestone-t-tickets`, `codex/interaction-interface`) are separate
+experiments: Router Evals and Along Platform work. Leave them alone unless asked.
+
+When you fix something on one branch and newer branches have the same code, port the fix forward
+(cherry-pick) and say which branches got it.
+
+## Running (details: [LAUNCH.md](LAUNCH.md))
+
+```bash
+cd ~/Desktop/HarnessPlaygroundAlong
+./launch.sh reliability-autonomy          # manager mode: text the Photon number
+./launch.sh <branch> staff                # staff DMs + group chats
+./launch.sh <branch> playground           # browser only, http://localhost:5173
+./launch.sh status | logs agent | stop | branches
+```
+
+Never POST test messages to the manager API (`/api/manager/messages`). The first conversation it receives
+becomes the only allowed thread, which locks out the owner's iPhone. To reset it, stop and delete
+`Agent Harness/.data/crunch-tutor.db`.
+
+## Code rules
+
+Each project has its own guide. Follow it when you edit:
+- [Agent Harness/CLAUDE.md](Agent%20Harness/CLAUDE.md): tenant isolation, permissions at execution,
+  no invented facts, solver-only schedules, replay every live failure as a test.
+- `Interaction Interface/`: Node 24. Run tests with `npx -y -p node@24 npm test`.
+- Tests: `npm test` and `npm run typecheck` in `Agent Harness/`. Tests ignore `.env`.
+
+## Current state
+
+- 2026-12-01: `reliability-autonomy` sends created documents and spreadsheets to the iPhone as Photon
+  attachments, and "send it here" re-sends the latest file. `./launch.sh` and these docs were added to
+  every branch.

@@ -334,3 +334,55 @@ test("receipt migration preserves deduplication for a pre-existing listener data
     migrated.close();
   }
 });
+
+const FILE_ID = "3f2b8c1e-7a4d-4e2f-9b6a-1c2d3e4f5a6b";
+
+test("the manager relay returns attachments and downloads their bytes with the manager key", async () => {
+  const calls: { url: string; init?: RequestInit }[] = [];
+  const request: typeof fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith("/api/manager/messages")) {
+      return Response.json({
+        reply: "Here's open-tasks-report.pdf.", status: "completed", executionId: "run-2", replayed: false,
+        attachments: [{ id: FILE_ID, name: "open-tasks-report.pdf", mimeType: "application/pdf" }, { id: "../etc", name: "x", mimeType: "a/b" }],
+      });
+    }
+    return new Response(Buffer.from("%PDF-1.4"), { headers: { "content-type": "application/pdf" } });
+  };
+  const relay = new HttpHarnessRelay("http://127.0.0.1:3003", API_KEY, request, 4000, "agenttest1");
+  const reply = await relay.relay(inbound("send-it", "can you send it here?", []).message, new AbortController().signal);
+  assert.deepEqual(reply, {
+    text: "Here's open-tasks-report.pdf.",
+    attachments: [{ id: FILE_ID, name: "open-tasks-report.pdf", mimeType: "application/pdf" }],
+  });
+  const file = await relay.download!({ id: FILE_ID, name: "open-tasks-report.pdf", mimeType: "application/pdf" }, new AbortController().signal);
+  assert.equal(file.bytes.toString(), "%PDF-1.4");
+  assert.equal(calls[1].url, `http://127.0.0.1:3003/api/manager/artifacts/${FILE_ID}`);
+  assert.equal(new Headers(calls[1].init?.headers).get("authorization"), `Bearer ${API_KEY}`);
+});
+
+test("the engine sends the reply, then each file, and says so when a file can't be sent", async () => {
+  const store = new ConversationStore(":memory:");
+  const sent: string[] = [];
+  const files: string[] = [];
+  const attachments = [
+    { id: FILE_ID, name: "open-tasks-report.pdf", mimeType: "application/pdf" },
+    { id: "4f2b8c1e-7a4d-4e2f-9b6a-1c2d3e4f5a6b", name: "missing.csv", mimeType: "text/csv" },
+  ];
+  const engine = new InteractionEngine(store, { mode: "agenttest1", harness: {
+    async relay() { return { text: "Here's your report.", attachments }; },
+    async download(attachment) {
+      if (attachment.name === "missing.csv") throw new Error("gone");
+      return { name: attachment.name, mimeType: attachment.mimeType, bytes: Buffer.from("%PDF") };
+    },
+  } }, () => {});
+  engine.receive({
+    ...inbound("share", "send it here", sent),
+    async sendFile(file) { files.push(`${file.name}:${file.bytes.toString()}`); return "accepted"; },
+  });
+  await engine.drain();
+  store.close();
+
+  assert.deepEqual(files, ["open-tasks-report.pdf:%PDF"]);
+  assert.deepEqual(sent, ["Here's your report.", "I couldn't attach missing.csv just now. Ask me to send it again."]);
+});

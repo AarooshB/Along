@@ -26,6 +26,15 @@ export interface Receipt {
   status: TurnStatus | "processing";
   reply: string | null;
   ownerPid: number;
+  /** Files to deliver with the reply (JSON of ManagerAttachment[]), or null. */
+  attachments: string | null;
+}
+
+/** A workspace file the listener downloads and sends with the reply. */
+export interface ManagerAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
 }
 
 export interface Proposal {
@@ -77,6 +86,11 @@ export class ManagerStore {
         claimed_by  TEXT
       );
     `);
+    // Databases created before reply attachments existed get the column added in place.
+    const turnColumns = db.prepare("PRAGMA table_info(photon_manager_turns)").all() as { name: string }[];
+    if (!turnColumns.some((column) => column.name === "attachments")) {
+      db.exec("ALTER TABLE photon_manager_turns ADD COLUMN attachments TEXT");
+    }
     db.transaction(() => {
       db.prepare(`
         INSERT OR IGNORE INTO photon_manager (id, company_id, user_id, phone, data_mode) VALUES (1, ?, ?, ?, ?)
@@ -139,11 +153,17 @@ export class ManagerStore {
     return id;
   }
 
-  finish(id: string, status: TurnStatus, reply: string, toolResult?: ToolExecutionResult): void {
+  finish(id: string, status: TurnStatus, reply: string, toolResult?: ToolExecutionResult, attachments: ManagerAttachment[] = []): void {
     const update = this.db.prepare(`
-      UPDATE photon_manager_turns SET status = ?, reply = ?, tool_result = ?
+      UPDATE photon_manager_turns SET status = ?, reply = ?, tool_result = ?, attachments = ?
       WHERE execution_id = ? AND status = 'processing'
-    `).run(status, reply, toolResult ? JSON.stringify({ invocationId: `${id}:1`, ...toolResult }) : null, id);
+    `).run(
+      status,
+      reply,
+      toolResult ? JSON.stringify({ invocationId: `${id}:1`, ...toolResult }) : null,
+      attachments.length ? JSON.stringify(attachments) : null,
+      id,
+    );
     if (update.changes !== 1) throw new Error("The manager turn could not be finalized.");
   }
 
@@ -169,5 +189,5 @@ export class ManagerStore {
   }
 }
 
-const SELECT_RECEIPT = `SELECT execution_id AS executionId, payload, status, reply, owner_pid AS ownerPid
+const SELECT_RECEIPT = `SELECT execution_id AS executionId, payload, status, reply, owner_pid AS ownerPid, attachments
   FROM photon_manager_turns`;

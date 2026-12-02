@@ -9,6 +9,7 @@ import { defineTool } from "../src/harness/toolRegistry";
 import type { ToolExecutionResult } from "../src/harness/types";
 import { MockLLMClient, callTools, say } from "../src/llm/mockLlmClient";
 import { createManagerApp, type ManagerConnection } from "../src/manager/app";
+import { asksForFile } from "../src/manager/routes";
 import { COMPANIES, FIXED_NOW, seedOf, testRuntime, USERS } from "./helpers";
 
 const apiToken = "business-playground-test-token";
@@ -233,5 +234,64 @@ describe("business manager conversation", () => {
     expect(ext.headers.get("content-disposition")).toContain("Weekly summary.md");
     expect(await ext.text()).toBe("# Summary\n");
     expect((await fetch(`${root}/invalid`, { headers })).status).toBe(404);
+  });
+
+  it("returns the files a turn created as attachments, also on replay", async () => {
+    const llm = new MockLLMClient([
+      callTools(["create_document", {
+        title: "Open tasks report", format: "pdf",
+        sections: [{ heading: "Open tasks", content: "Follow up on unpaid invoices by Friday." }],
+      }]),
+      say("I made the PDF report."),
+    ]);
+    const rt = testRuntime(llm, {
+      config: { business: { ...config.business, enabled: true } },
+      companySeeds: [seedOf(COMPANIES.tutoring)], managerOnly: true, memoryAutoConsolidate: false,
+    });
+    const fetch = await serve(rt, await createManagerApp(rt, connection));
+    const send = async (text: string, messageId: string) => (await fetch("/api/manager/messages", {
+      method: "POST", headers: { authorization: `Bearer ${connection.apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: "manager-thread", messageId, sender: connection.phone, text, sentAt: FIXED_NOW.toISOString() }),
+    })).json() as Promise<{ reply: string; replayed: boolean; attachments: { id: string; name: string; mimeType: string }[] }>;
+
+    const made = await send("Make a PDF report of my open tasks", "make-pdf");
+    expect(made.attachments).toEqual([{ id: expect.any(String), name: "open-tasks-report.pdf", mimeType: "application/pdf" }]);
+    const replay = await send("Make a PDF report of my open tasks", "make-pdf");
+    expect(replay).toMatchObject({ replayed: true, attachments: made.attachments });
+
+    const bytes = await fetch(`/api/manager/artifacts/${made.attachments[0].id}`, { headers: { authorization: `Bearer ${connection.apiKey}` } });
+    expect(bytes.status).toBe(200);
+    expect(Buffer.from(await bytes.arrayBuffer()).subarray(0, 4).toString()).toBe("%PDF");
+  });
+
+  // Live failure (2026-12-01): "can you send it here?" / "yeah send the link" got "I can't send files".
+  it("sends the latest file when the manager asks for it, without the model", async () => {
+    const rt = testRuntime(new MockLLMClient([]), {
+      config: { business: { ...config.business, enabled: true } },
+      companySeeds: [seedOf(COMPANIES.tutoring)], managerOnly: true, memoryAutoConsolidate: false,
+    });
+    const actor = await rt.resolveActor(connection.userId);
+    const sheet = rt.business!.workspace.put(actor, { kind: "spreadsheet", name: "Tutor hours.csv", mimeType: "text/csv", bytes: Buffer.from("name,hours\n") });
+    const pdf = rt.business!.workspace.put(actor, { kind: "document", name: "Open tasks report.pdf", mimeType: "application/pdf", bytes: Buffer.from("%PDF-1.4\n") });
+    const fetch = await serve(rt, await createManagerApp(rt, connection));
+    const send = async (text: string, messageId: string) => (await fetch("/api/manager/messages", {
+      method: "POST", headers: { authorization: `Bearer ${connection.apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: "manager-thread", messageId, sender: connection.phone, text, sentAt: FIXED_NOW.toISOString() }),
+    })).json() as Promise<{ reply: string; attachments: { id: string }[] }>;
+
+    for (const [text, id] of [["can you send it here?", pdf.id], ["yeah send the link", pdf.id], ["send me the spreadsheet", sheet.id]] as const) {
+      const turn = await send(text, `share-${text}`);
+      expect(turn.attachments.map((a) => a.id), text).toEqual([id]);
+      expect(turn.reply).toMatch(/^Here's /);
+    }
+  });
+
+  it("recognizes file requests narrowly", () => {
+    for (const text of ["can you send it here?", "yeah send the link", "send me the PDF", "share the report", "text it to my phone"]) {
+      expect(asksForFile(text), text).toBe(true);
+    }
+    for (const text of ["send that email", "Make a PDF report and send it to me", "send the report to Maya", "send it", "what tasks do I have?"]) {
+      expect(asksForFile(text), text).toBe(false);
+    }
   });
 });

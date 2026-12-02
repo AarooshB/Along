@@ -3,6 +3,7 @@ import express, { type NextFunction, type Request, type Response } from "express
 import { z } from "zod";
 import type { Runtime } from "../bootstrap";
 import { canReadArtifacts, sendArtifact } from "../adapters/http/businessArtifacts";
+import { artifactRefSchema } from "../business/workspace";
 import type { Actor } from "../contracts";
 import type { AgentTurnResult, ChatMessage, ToolExecutionResult } from "../harness/types";
 import { PHOTON_MANAGER_CHANNEL } from "../memory";
@@ -11,7 +12,7 @@ import { looksLikeThread } from "../scheduling/intake/transcript";
 import { managerActions } from "./actions";
 import { routeInCode, sourceId } from "./routes";
 import { friendlyTimes, humanize, REFUSAL } from "./voice";
-import { ManagerStore, type ManagerConnection, type ManagerMessage, type Receipt, type TurnStatus } from "./store";
+import { ManagerStore, type ManagerAttachment, type ManagerConnection, type ManagerMessage, type Receipt, type TurnStatus } from "./store";
 
 export type { ManagerConnection } from "./store";
 
@@ -69,10 +70,12 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
     result?: AgentTurnResult;
     messages?: ChatMessage[];
     proposal?: ReturnType<ReturnType<typeof managerActions>["proposal"]>;
+    attachments?: ManagerAttachment[];
   } = {}) => {
+    const attachments = opts.attachments ?? (opts.result ? turnAttachments(opts.result) : []);
     rt.db.transaction(() => {
       if (opts.proposal) store.propose(id, opts.proposal);
-      store.finish(id, status, reply, opts.toolResult);
+      store.finish(id, status, reply, opts.toolResult, attachments);
       rt.harness.sessions.append(sessionKey, opts.messages ?? [
         { role: "user", content: input.text },
         { role: "assistant", content: reply },
@@ -80,7 +83,7 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
       if (opts.result) rt.harness.sessions.putProcessed?.(sessionKey, sourceId(input.messageId), opts.result);
       record(actor, input, reply);
     }).immediate();
-    return { reply, status, executionId: id, replayed: false };
+    return { reply, status, executionId: id, replayed: false, attachments };
   };
 
   const app = express();
@@ -160,7 +163,7 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
     if (start.error) return void res.status(409).json({ code: start.error, error: start.text });
     if (start.replay) {
       const { executionId, reply, status } = start.replay;
-      return void res.json({ reply, status, executionId, replayed: true });
+      return void res.json({ reply, status, executionId, replayed: true, attachments: storedAttachments(start.replay) });
     }
     if (start.finished) return void res.json(start.finished);
     const id = start.ref;
@@ -174,7 +177,10 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
         lastAssistantText: assistantTexts.at(-1), assistantTexts,
       });
       if (routed) {
-        return void res.json(finish(actor, input, id, routed.status ?? "completed", routed.reply, { toolResult: routed.toolResult }));
+        return void res.json(finish(actor, input, id, routed.status ?? "completed", routed.reply, {
+          toolResult: routed.toolResult,
+          attachments: routed.attachments,
+        }));
       }
       const actions = managerActions(rt, profile, input.text);
       const result = await rt.harness.handleMessage({
@@ -200,7 +206,13 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
         const safeResult = { ...result, reply: FAILED };
         return void res.json(finish(actor, input, id, "failed", FAILED, { result: safeResult }));
       }
-      return void res.json({ reply: managerReply(rt, result), status: "completed", executionId: id, replayed: false });
+      return void res.json({
+        reply: managerReply(rt, result),
+        status: "completed",
+        executionId: id,
+        replayed: false,
+        attachments: turnAttachments(result),
+      });
     } finally {
       activeExecutions.delete(id);
     }
@@ -223,6 +235,26 @@ function managerReply(rt: Runtime, result: AgentTurnResult): string {
   // Preserve the exact business preview and the evidence rendered by the execution pipeline.
   if (result.toolResults.some(({ tool }) => rt.registry.get(tool)?.metadata.business)) return result.reply;
   return humanize(friendlyTimes(result.reply));
+}
+
+/** Files a turn created (documents, spreadsheets, exports, charts), in creation order, once each. */
+export function turnAttachments(result: AgentTurnResult): ManagerAttachment[] {
+  const files = new Map<string, ManagerAttachment>();
+  for (const call of result.toolResults) {
+    if (!call.ok || call.resultKind !== "artifact" || call.status === "failed") continue;
+    const parsed = artifactRefSchema.safeParse(call.output);
+    if (parsed.success) files.set(parsed.data.id, { id: parsed.data.id, name: parsed.data.name, mimeType: parsed.data.mimeType });
+  }
+  return [...files.values()];
+}
+
+function storedAttachments(receipt: Receipt): ManagerAttachment[] {
+  if (!receipt.attachments) return [];
+  try {
+    return JSON.parse(receipt.attachments) as ManagerAttachment[];
+  } catch {
+    return [];
+  }
 }
 
 function isRunning(receipt: Receipt): boolean {

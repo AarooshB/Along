@@ -20,6 +20,14 @@ export interface IncomingMessage {
   /** False when the connection is known closed before any send attempt. */
   canSend?(): boolean;
   send(text: string): Promise<SendResult>;
+  /** Sends a file into the same conversation. Absent when the provider cannot send files. */
+  sendFile?(file: OutboundFile): Promise<SendResult["status"]>;
+}
+
+export interface OutboundFile {
+  readonly name: string;
+  readonly mimeType: string;
+  readonly bytes: Buffer;
 }
 
 export interface MessagingProvider {

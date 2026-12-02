@@ -1,9 +1,39 @@
 import { setTimeout as wait } from "node:timers/promises";
-import type { NormalizedMessage } from "./messaging.ts";
+import type { NormalizedMessage, OutboundFile } from "./messaging.ts";
+
+/** A workspace file the harness created or was asked for, sent after the reply. */
+export interface HarnessAttachment {
+  readonly id: string;
+  readonly name: string;
+  readonly mimeType: string;
+}
+
+/** A reply that comes with files. Plain string replies have none. */
+export interface HarnessReply {
+  readonly text: string;
+  readonly attachments: readonly HarnessAttachment[];
+}
 
 /** Relays one inbound text to the Agent Harness and returns the reply, or null to stay silent. */
 export interface HarnessRelay {
-  relay(message: NormalizedMessage, signal: AbortSignal): Promise<string | null>;
+  relay(message: NormalizedMessage, signal: AbortSignal): Promise<string | HarnessReply | null>;
+  /** Fetches an attachment's bytes from the harness. */
+  download?(attachment: HarnessAttachment, signal: AbortSignal): Promise<OutboundFile>;
+}
+
+const MAX_ATTACHMENTS = 5;
+const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+const ATTACHMENT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function parseAttachments(value: unknown): HarnessAttachment[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    const { id, name, mimeType } = (item ?? {}) as Record<string, unknown>;
+    return typeof id === "string" && ATTACHMENT_ID.test(id) && typeof name === "string" && name.trim() &&
+      typeof mimeType === "string" && mimeType.includes("/")
+      ? [{ id, name: name.trim(), mimeType }]
+      : [];
+  }).slice(0, MAX_ATTACHMENTS);
 }
 
 // The harness may run the local model several times (tools, then the reply) for one text.
@@ -21,6 +51,7 @@ export class ManagerTurnPendingError extends Error {}
 
 export class HttpHarnessRelay implements HarnessRelay {
   private readonly endpoint: string;
+  private readonly baseUrl: string;
   private readonly apiKey: string | undefined;
   private readonly request: typeof fetch;
   private readonly timeoutMs: number;
@@ -35,14 +66,31 @@ export class HttpHarnessRelay implements HarnessRelay {
   ) {
     if (mode === "agenttest1" && !apiKey) throw new Error("The manager relay requires an API key.");
     const path = mode === "agenttest1" ? "/api/manager/messages" : "/api/channels/imessage/inbound";
-    this.endpoint = `${baseUrl.replace(/\/$/, "")}${path}`;
+    this.baseUrl = baseUrl.replace(/\/$/, "");
+    this.endpoint = `${this.baseUrl}${path}`;
     this.apiKey = apiKey;
     this.request = request;
     this.timeoutMs = timeoutMs;
     this.mode = mode;
   }
 
-  async relay(message: NormalizedMessage, signal: AbortSignal): Promise<string | null> {
+  async download(attachment: HarnessAttachment, signal: AbortSignal): Promise<OutboundFile> {
+    if (this.mode !== "agenttest1" || !ATTACHMENT_ID.test(attachment.id)) throw new Error("Attachments come only from the manager API.");
+    const response = await this.request(`${this.baseUrl}/api/manager/artifacts/${attachment.id}`, {
+      headers: this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : {},
+      redirect: "manual",
+      signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`The harness did not return the file (HTTP ${response.status}).`);
+    }
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (!bytes.length || bytes.length > MAX_ATTACHMENT_BYTES) throw new Error("The file is empty or too large to send.");
+    return { name: attachment.name, mimeType: attachment.mimeType, bytes };
+  }
+
+  async relay(message: NormalizedMessage, signal: AbortSignal): Promise<string | HarnessReply | null> {
     const body = JSON.stringify({
       conversationId: message.conversationId,
       messageId: message.messageId,
@@ -83,7 +131,7 @@ export class HttpHarnessRelay implements HarnessRelay {
     }
   }
 
-  private async relayOnce(body: string, signal: AbortSignal): Promise<string | null> {
+  private async relayOnce(body: string, signal: AbortSignal): Promise<string | HarnessReply | null> {
     const response = await this.request(this.endpoint, {
       method: "POST",
       headers: {
@@ -114,6 +162,7 @@ export class HttpHarnessRelay implements HarnessRelay {
       status?: unknown;
       executionId?: unknown;
       replayed?: unknown;
+      attachments?: unknown;
     } | null;
     const reply = data?.reply;
     if (reply === null && this.mode === "harness") return null;
@@ -122,6 +171,7 @@ export class HttpHarnessRelay implements HarnessRelay {
       typeof data.executionId !== "string" || !data.executionId || typeof data.replayed !== "boolean"
     )) throw new Error("The manager endpoint returned an invalid execution result.");
     if (typeof reply !== "string" || !reply.trim()) throw new Error("The Agent Harness returned no reply.");
-    return reply.trim();
+    const attachments = this.mode === "agenttest1" ? parseAttachments(data?.attachments) : [];
+    return attachments.length ? { text: reply.trim(), attachments } : reply.trim();
   }
 }

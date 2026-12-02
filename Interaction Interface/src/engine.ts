@@ -1,6 +1,6 @@
 import type { IncomingMessage, Log, SendResult } from "./messaging.ts";
 import type { AiProvider, ChatTurn } from "./ollama.ts";
-import { ManagerTurnPendingError, type HarnessRelay } from "./harness.ts";
+import { ManagerTurnPendingError, type HarnessAttachment, type HarnessRelay } from "./harness.ts";
 import type { ConversationStore } from "./store.ts";
 
 type ReplyMode =
@@ -64,8 +64,9 @@ export class InteractionEngine {
     if (signal.aborted || !this.store.recordInbound(message, managerMode)) return;
 
     let text = `Echo: ${message.text}`;
+    let attachments: readonly HarnessAttachment[] = [];
     if (this.replyMode.mode === "harness" || managerMode) {
-      let reply: string | null;
+      let reply: string | { text: string; attachments: readonly HarnessAttachment[] } | null;
       try {
         reply = await this.replyMode.harness.relay(message, signal);
       } catch (error) {
@@ -85,7 +86,12 @@ export class InteractionEngine {
           : "Inbound text handled without a reply.");
         return;
       }
-      text = reply;
+      if (typeof reply === "string") {
+        text = reply;
+      } else {
+        text = reply.text;
+        attachments = reply.attachments;
+      }
     } else if (this.replyMode.mode === "ai") {
       const history = this.recentContext(message.provider, message.conversationId).map<ChatTurn>(
         ({ direction, text }) => ({ role: direction === "inbound" ? "user" : "assistant", content: text }),
@@ -107,5 +113,29 @@ export class InteractionEngine {
     }
     this.store.finishSend(message, result);
     this.log(`Outbound reply ${result.status}.`);
+    if (result.status === "accepted" && attachments.length) await this.sendAttachments(incoming, attachments, signal);
+  }
+
+  /** Sends each file after the reply. A file that cannot be sent gets a short note instead of silence. */
+  private async sendAttachments(incoming: IncomingMessage, attachments: readonly HarnessAttachment[], signal: AbortSignal): Promise<void> {
+    const harness = this.replyMode.mode === "harness" || this.replyMode.mode === "agenttest1" ? this.replyMode.harness : undefined;
+    for (const attachment of attachments) {
+      if (signal.aborted) return;
+      let status: SendResult["status"] = "failed";
+      try {
+        if (!harness?.download || !incoming.sendFile) throw new Error("File sending is unavailable.");
+        status = await incoming.sendFile(await harness.download(attachment, signal));
+      } catch {
+        status = "failed";
+      }
+      this.log(`Outbound attachment ${status}.`);
+      if (status === "failed" && !signal.aborted) {
+        try {
+          await incoming.send(`I couldn't attach ${attachment.name} just now. Ask me to send it again.`);
+        } catch {
+          // The note is best effort; the reply itself was already delivered.
+        }
+      }
+    }
   }
 }

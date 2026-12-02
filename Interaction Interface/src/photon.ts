@@ -1,7 +1,7 @@
 import { setTimeout as wait } from "node:timers/promises";
-import { Spectrum, SpectrumCloudError } from "spectrum-ts";
+import { attachment, Spectrum, SpectrumCloudError } from "spectrum-ts";
 import { imessage } from "spectrum-ts/providers/imessage";
-import type { IncomingMessage, Log, MessagingProvider, NormalizedMessage, SendResult } from "./messaging.ts";
+import type { IncomingMessage, Log, MessagingProvider, NormalizedMessage, OutboundFile, SendResult } from "./messaging.ts";
 
 const STARTUP_TIMEOUT_MS = 10_000;
 const INITIAL_RETRY_MS = 1_000;
@@ -35,6 +35,7 @@ interface PhotonSpace {
   id: string;
   type: "dm" | "group";
   send(text: string): Promise<PhotonSentMessage | undefined>;
+  sendFile?(file: OutboundFile): Promise<PhotonSentMessage | undefined>;
 }
 
 export type PhotonEvent = readonly [space: PhotonSpace, message: PhotonMessage];
@@ -66,6 +67,10 @@ async function connectSpectrum({ projectId, projectSecret }: PhotonCredentials, 
         type: imessage(space).type,
         send: async (text) => {
           const sent = await space.send(text);
+          return sent ? imessage(sent) : undefined;
+        },
+        sendFile: async ({ bytes, name, mimeType }) => {
+          const sent = await space.send(attachment(bytes, { name, mimeType }));
           return sent ? imessage(sent) : undefined;
         },
       }, message];
@@ -132,6 +137,16 @@ async function sendReply(space: PhotonSpace, message: NormalizedMessage, text: s
       direction: "outbound",
     },
   };
+}
+
+async function sendFileReply(space: PhotonSpace, file: OutboundFile): Promise<SendResult["status"]> {
+  try {
+    const sent = await space.sendFile?.(file);
+    if (sent?.sendErrorCode) return "failed";
+    return sent?.id && sent.isSent !== false ? "accepted" : "uncertain";
+  } catch {
+    return "failed";
+  }
 }
 
 export class PhotonMessagingProvider implements MessagingProvider {
@@ -211,7 +226,13 @@ export class PhotonMessagingProvider implements MessagingProvider {
         if (signal.aborted) break;
         const message = normalizePhotonMessage(event, this.allowedPhoneNumbers, { allowGroups: this.allowGroups });
         if (message) {
-          this.handler?.({ message, canSend: () => connected, send: (text) => sendReply(event[0], message, text) });
+          const space = event[0];
+          this.handler?.({
+            message,
+            canSend: () => connected,
+            send: (text) => sendReply(space, message, text),
+            ...(space.sendFile ? { sendFile: (file: OutboundFile) => sendFileReply(space, file) } : {}),
+          });
         }
       }
     } finally {

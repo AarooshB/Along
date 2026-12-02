@@ -2,6 +2,7 @@
  * Code routes for the manager conversation, tried in order before the model.
  *
  *   1. confirmation   "APPROVE …" for a business action or "CONFIRM …" for a profile edit
+ *      shareFile      "send it here", "send me the PDF": attaches the latest workspace file
  *   2. preference     "Remember that we prioritize weekend sessions"
  *   3. taskRead       "What tasks do I have?"                    (reads.ts)
  *   4. scheduleRead   "What's the schedule?" "Who's working Sat?" (reads.ts)
@@ -14,7 +15,9 @@
  * (adding tasks, schedules with roster changes, policy questions) goes to the
  * model loop with the guards in actions.ts.
  */
+import { canReadArtifacts } from "../adapters/http/businessArtifacts";
 import type { Runtime } from "../bootstrap";
+import type { ArtifactRef } from "../business/workspace";
 import type { Actor, CompanyProfile, ScheduleResult, Ticket } from "../contracts";
 import { parseToolApprovalCommand, resolveToolApproval } from "../harness/approvalCommands";
 import type { ToolExecutionResult } from "../harness/types";
@@ -24,7 +27,7 @@ import { friendlyTimes, humanize, join, taskSaved } from "./voice";
 import { bestMatches, taskCommand } from "./taskCapture";
 import { confirmedReply, isAppointmentRequest } from "./actions";
 import { answerSchedule, answerTasks, scheduleQuery, taskQuery } from "./reads";
-import type { ManagerStore, TurnStatus } from "./store";
+import type { ManagerAttachment, ManagerStore, TurnStatus } from "./store";
 import { asksForSchedule, mentionsSchedule, parseTeam, planTeamSchedule, teamScheduleReply, teamScheduleRequest } from "./teamSchedule";
 
 export const SESSION_ID = PHOTON_MANAGER_CHANNEL;
@@ -50,6 +53,8 @@ export interface RouteResult {
   reply: string;
   status?: TurnStatus;
   toolResult?: ToolExecutionResult;
+  /** Files the listener sends after the reply. */
+  attachments?: ManagerAttachment[];
 }
 
 type Route = (turn: Turn) => Promise<RouteResult | undefined>;
@@ -231,7 +236,39 @@ const acknowledgement: Route = async ({ text, lastAssistantText }) => {
   return undefined;
 };
 
-const EXACT_ROUTES: Route[] = [businessApproval, confirmation, preference];
+const SHARE_VERB = /\b(?:send|share|text|give|attach|forward)\b/i;
+const FILE_NOUN = /\b(?:pdf|file|doc|docx|document|report|spreadsheet|sheet|xlsx|csv|chart|attachment|link)s?\b/i;
+const POINTER = /\b(?:it|that|this|them)\b/i;
+const DELIVERY = /\b(?:here|to me|to my (?:phone|iphone|messages)|over|me (?:it|that|this|them|the))\b/i;
+// Creating, emailing or sending to someone else is a different request (business tools, approvals).
+const NOT_A_SHARE = /\b(?:make|create|generate|write|draft|build|export|prepare|summari[sz]e|e-?mail|mail|inbox)\b|\bto\s+(?!(?:me|my)\b)[a-z]/i;
+
+/** "send it here", "send me the PDF", "yeah send the link": deliver an existing file, never create one. */
+export function asksForFile(text: string): boolean {
+  if (!SHARE_VERB.test(text) || NOT_A_SHARE.test(text)) return false;
+  return FILE_NOUN.test(text) || (POINTER.test(text) && DELIVERY.test(text));
+}
+
+function wantedFile(text: string, files: ArtifactRef[]): ArtifactRef | undefined {
+  const t = text.toLowerCase();
+  const match = (file: ArtifactRef) =>
+    /\bpdf\b/.test(t) ? file.mimeType === "application/pdf"
+      : /\b(?:spreadsheet|sheet|xlsx|csv)s?\b/.test(t) ? file.kind === "spreadsheet"
+        : /\bcharts?\b/.test(t) ? file.kind === "chart"
+          : /\b(?:doc|docx|document|report)s?\b/.test(t) ? file.kind === "document"
+            : true;
+  return files.find(match);
+}
+
+const shareFile: Route = async ({ rt, actor, text }) => {
+  const workspace = rt.business?.workspace;
+  if (!workspace || !asksForFile(text) || !canReadArtifacts(rt, actor, SESSION_ID, "file_read")) return undefined;
+  const file = wantedFile(text, workspace.list(actor));
+  if (!file) return { reply: "I don't have a file like that yet. Ask me to make one, like \"make a PDF report of my open tasks\"." };
+  return { reply: `Here's ${file.name}.`, attachments: [{ id: file.id, name: file.name, mimeType: file.mimeType }] };
+};
+
+const EXACT_ROUTES: Route[] = [businessApproval, confirmation, shareFile, preference];
 const LEGACY_ROUTES: Route[] = [taskRead, scheduleRead, taskWrite, teamSchedule, appointment, acknowledgement];
 const EXPLICIT_TASK = /^(?:(?:please|hey|also)[,\s]+)*(?:(?:can|could|would|will) you\s+)?(?:remind me\b|(?:add|create|make|set|put)\s+(?:(?:a|an|another|new)\s+)*(?:task|ticket|reminder|to-?do)\b|(?:task|ticket|reminder|to-?do)\s*[:\-–])/i;
 

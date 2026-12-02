@@ -2,7 +2,8 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 
 // Optional .env support without extra dependencies (Node >= 20.12).
-if (existsSync(".env")) process.loadEnvFile(".env");
+// Tests stay hermetic: a developer's local .env (business mode, ports, keys) must not change them.
+if (!process.env.VITEST && existsSync(".env")) process.loadEnvFile(".env");
 
 const env = process.env;
 const bool = (v: string | undefined, d: boolean) => (v === undefined ? d : /^(1|true|yes)$/i.test(v));

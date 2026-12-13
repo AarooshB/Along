@@ -39,7 +39,7 @@ Each branch has its own folder (a git worktree). **Edit and commit in the folder
 
 | Branch | What it adds |
 | --- | --- |
-| `main` | Initial Interaction Interface prototype (Photon echo / AI listener) |
+| `main` | Started as the Interaction Interface prototype; since 2026-12-13 it has everything in `reliability-autonomy` merged in |
 | `rawharness-scheduling-long-context` | Early Agent Harness snapshot, long staff threads through scheduling intake (not on GitHub) |
 | `imessage-channel` | Staff iMessage channel: phone identity, availability texts, schedule from texts, iMessage studio |
 | `agenttest1` | Photon **manager** API: one manager texts the assistant (Crunch Tutor demo) |
@@ -91,6 +91,8 @@ Each project has its own guide. Follow it when you edit:
   address, "send it" → approval, bare APPROVE/CANCEL, "try again" resends a file, phone/address changes
   (CONFIRM), "what can you do", holidays and "weeks until", web for exam dates/books, receipts without ids,
   and an unparseable tool call no longer fails the turn.
+- 2026-12-13: `reliability-autonomy` merged into `main`. Keep working on `reliability-autonomy` (its folder is
+  `Along-Business-Integrations/`) and merge again when the owner asks.
 - 2026-12-13: long conversations. The model now sees the last 8 turns word for word, old tool output as a
   placeholder, and older turns folded into a short "Earlier in this conversation" note written by code (not the
   model). 240 messages are stored. See `Agent Harness/docs/manager-conversation.md` → *Long conversations*.

@@ -322,3 +322,36 @@ describe("M review regressions", () => {
     expect(offeredNames(llm)).toEqual(["create_ticket"]);
   });
 });
+
+describe("public-info and holiday routing (live 2026-12-13)", () => {
+  it("offers web research for exam dates and book picks, never for the company's own data", async () => {
+    const { offerResearch, offerDateTime, routeExternal } = await import("../src/tools/externalRouting");
+    for (const text of ["when is the next SAT test date", "find a couple of good SAT prep books", "what are the AP exam dates"]) {
+      expect(offerResearch({ text, recentTools: [] }), text).toBe(true);
+      expect(routeExternal({ text, offeredTools: ["research"] }), text).toEqual([{ name: "research", arguments: { question: text } }]);
+    }
+    for (const text of ["find the payments in our spreadsheet", "what tasks do I have", "check my inbox for the SAT form"]) {
+      expect(offerResearch({ text, recentTools: [] }), text).toBe(false);
+    }
+    expect(offerDateTime({ text: "what day is thanksgiving this year", recentTools: [] })).toBe(true);
+    expect(offerDateTime({ text: "when is labor day", recentTools: [] })).toBe(true);
+    // Exact date questions run before the model (live: the model's tool call failed to parse).
+    expect(routeExternal({ text: "how many weeks until june 1", offeredTools: ["date_time"] }))
+      .toEqual([{ name: "date_time", arguments: { op: "until", date: "june 1" } }]);
+    expect(routeExternal({ text: "how many days till christmas", offeredTools: ["date_time"] }))
+      .toEqual([{ name: "date_time", arguments: { op: "until", date: "christmas" } }]);
+    expect(routeExternal({ text: "what day is thanksgiving this year", offeredTools: ["date_time"] }))
+      .toEqual([{ name: "date_time", arguments: { op: "resolve", text: "thanksgiving this year" } }]);
+    expect(routeExternal({ text: "how many days until our next shift", offeredTools: ["date_time"] })).toBeUndefined();
+  });
+
+  it("resolves US holidays to this year's date, or next year's once it has passed", async () => {
+    const { resolveRelativeDate } = await import("../src/utility/dateTime");
+    const today = "2026-12-13";
+    expect(resolveRelativeDate("thanksgiving this year", today)?.date).toBe("2026-11-26");
+    expect(resolveRelativeDate("thanksgiving", today)?.date).toBe("2027-11-25");
+    expect(resolveRelativeDate("christmas", today)?.date).toBe("2026-12-25");
+    expect(resolveRelativeDate("memorial day", today)?.date).toBe("2027-05-31");
+    expect(resolveRelativeDate("labor day 2027", today)?.date).toBe("2027-09-06");
+  });
+});

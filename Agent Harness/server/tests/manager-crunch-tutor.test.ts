@@ -93,7 +93,7 @@ describe("manager read routing", () => {
     ["who's working tomorrow", { mine: false, day: "tomorrow" }],
     ["Show me Friday's schedule", { mine: false, day: "friday" }],
     ["When am I working this week?", { mine: true }],
-    ["Is Maya working Saturday?", { mine: false, day: "saturday" }],
+    ["Is Maya working Saturday?", { mine: false, day: "saturday", person: "maya" }],
   ])("reads %j as a schedule question", (text, expected) => {
     expect(scheduleQuery(text)).toEqual(expected);
   });
@@ -397,8 +397,6 @@ describe("task texts handled in code (draft2)", () => {
     "Add a task for Jamie Fox to find a substitute tutor for Saturday",
     "need to make next week's schedule",
     "I need to update our cancellation policy",
-    "jamie needs to email the sat parents by friday",
-    "did I pay the tutors yet?",
   ])("leaves %j to the other routes or the model", (text) => {
     expect(taskCommand(text, today)).toBeUndefined();
   });
@@ -489,5 +487,181 @@ describe("the “explicit request” refusal can't come back (live, draft2)", ()
     expect(await api.send("yes please")).toBe("Added “Pay the tutors” to your list (#1).");
     expect(api.llm.callCount).toBe(calls);
     expect(await api.tickets()).toMatchObject([{ title: "Pay the tutors", assignee: "Alex Morgan" }]);
+  });
+});
+
+// Local live run against qwen3.5:4b on 2026-12-13 (bench/live-manager/run1). Each case replays a failure.
+describe("live manager failures, 2026-12-13", () => {
+  const today = "2026-11-18"; // Wednesday
+
+  it("parses the task texts the live run sent to the model", async () => {
+    const { bareDue } = await import("../src/manager/taskCapture");
+    expect(taskCommand("jot down call the landlord about the heater", today)).toEqual({ kind: "add", title: "Call the landlord about the heater" });
+    expect(taskCommand("actually move that to monday", today)).toEqual({ kind: "move", target: { last: true }, dueDate: "2026-11-23" });
+    expect(taskCommand("Jamie needs to order new whiteboards by Friday", today)).toEqual({ kind: "add", title: "Order new whiteboards", dueDate: "2026-11-20", assignee: "Jamie" });
+    expect(taskCommand("have jordan call the lee parents tomorrow", today)).toMatchObject({ kind: "add", title: "Call the lee parents", assignee: "jordan" });
+    expect(taskCommand("never mind the landlord thing", today)).toEqual({ kind: "drop", target: { words: "landlord" } });
+    expect(taskCommand("did I pay the tutors yet?", today)).toEqual({ kind: "check", target: { words: "pay the tutors" } });
+    expect(taskCommand("cancel the email", today)).toBeUndefined();
+    expect(bareDue("for next week", today)).toEqual({ dueDate: "2026-11-23" });
+    expect(bareDue("make it friday at 4", today)).toEqual({ dueDate: "2026-11-20", dueTime: "16:00" });
+    expect(bareDue("call the bank friday", today)).toBeUndefined();
+  });
+
+  it("routes person, skill and per-day questions", async () => {
+    const { skillQuery } = await import("../src/manager/reads");
+    expect(taskQuery("what does jamie have")).toEqual({ mine: false, assignee: "jamie", done: false });
+    expect(scheduleQuery("who on the team can tutor science?")).toBeUndefined();
+    expect(skillQuery("who on the team can tutor science?")).toBe("science");
+    const { answerSkill } = await import("../src/manager/reads");
+    expect(answerSkill("saturday", seedOf(connection.companyId).employees)).toBeUndefined();
+    expect(scheduleQuery("when is maya working")).toEqual({ mine: false, person: "maya" });
+    expect(scheduleQuery("Show me Friday's schedule")).toEqual({ mine: false, day: "friday" });
+  });
+
+  it("sets a due date from a bare follow-up instead of creating a duplicate (live #4)", async () => {
+    const api = await manager([]);
+    expect(await api.send("add a task to follow up on unpaid invoices")).toBe("Added “Follow up on unpaid invoices” to your list (#1).");
+    expect(await api.send("for next week")).toBe("Moved “Follow up on unpaid invoices” to Mon.");
+    expect(await api.tickets()).toMatchObject([{ title: "Follow up on unpaid invoices", dueDate: "2026-11-23" }]);
+    expect(api.llm.callCount).toBe(0);
+  });
+
+  it("assigns a teammate's task to them, answers their list, and moves it with “actually”", async () => {
+    const api = await manager([]);
+    expect(await api.send("Jamie needs to order new whiteboards by Friday")).toBe("Added “Order new whiteboards” for Jamie for Fri (#1).");
+    expect(await api.send("what does jamie have")).toMatch(/Order new whiteboards/);
+    expect(await api.send("actually move that to monday")).toBe("Moved “Order new whiteboards” to Mon.");
+    expect(await api.tickets()).toMatchObject([{ assignee: "Jamie Fox", dueDate: "2026-11-23" }]);
+    expect(api.llm.callCount).toBe(0);
+  });
+
+  it("checks the list for “did I … yet?”, and never claims to remove a task that isn't there", async () => {
+    const api = await manager([]);
+    await api.send("need to pay the tutors tomorrow at 5");
+    expect(await api.send("did I pay the tutors yet?")).toBe("Not yet. “Pay the tutors” is still on your list for tomorrow at 5pm (#1).");
+    expect(await api.send("never mind the landlord thing")).toBe("There’s nothing like “landlord” on your list, so there’s nothing to remove.");
+    expect(await api.send("never mind the tutors thing")).toBe("Okay, took “Pay the tutors” off your list.");
+    expect(api.llm.callCount).toBe(0);
+  });
+
+  it("answers who has a skill from the roster", async () => {
+    const api = await manager([]);
+    const reply = await api.send("who on the team can tutor science?");
+    const science = seedOf(connection.companyId).employees.filter((e) => e.skills?.includes("Science")).map((e) => e.name);
+    expect(science.length).toBeGreaterThan(0);
+    for (const name of science) expect(reply).toContain(name);
+    expect(api.llm.callCount).toBe(0);
+  });
+
+  it("answers one day's hours, even misspelled (live #11)", async () => {
+    const api = await manager([callTools(["get_company_profile", { topic: "hours" }]), say("We're open every day.")]);
+    expect(await api.send("what are our hours on satuday")).toBe("Saturday: open 9am–5pm.");
+  });
+
+  it("builds the schedule when the team text has days off and cover", async () => {
+    const api = await manager([]);
+    const reply = await api.send("I got 3 tutors Maya, Jordan and Priya, Maya is off Tuesday and Jordan on Thursday, I can cover");
+    expect(reply).not.toMatch(/Whenever you want a schedule/);
+    expect(reply).toMatch(/Maya|Jordan|Priya/);
+    expect(api.llm.callCount).toBe(0);
+  });
+
+  it("changes the phone number after CONFIRM without rewriting the profile (live profile edit)", async () => {
+    const api = await manager([]);
+    const ask = await api.send("our phone number is 310-555-0199, update that");
+    expect(ask).toMatch(/^Change our phone number from \(555\) 010-2400 to 310-555-0199\?/);
+    const code = confirmation.exec(ask)![0];
+    expect(await api.send(code)).not.toMatch(/didn’t save|couldn’t/i);
+    const profile = await api.rt.services.companyProfile.getCompanyProfile(api.ctx);
+    expect(profile!.locations[0]).toMatchObject({ phone: "310-555-0199", address: seedOf(connection.companyId).profile.locations![0].address });
+    expect(profile!.companyPolicies).toEqual(seedOf(connection.companyId).profile.companyPolicies);
+  });
+
+  it("doesn't treat “the address is wrong” as a new address", async () => {
+    const api = await manager([say("Which part of the address is wrong?")]);
+    expect(await api.send("the address is wrong")).not.toMatch(/CONFIRM/);
+  });
+
+  it("lists what it can do without tool names", async () => {
+    const api = await manager([]);
+    const reply = await api.send("what can you do?");
+    expect(reply).toMatch(/^Here’s what I can do:/);
+    expect(reply).not.toMatch(/_ticket|get_|create_/);
+    expect(api.llm.callCount).toBe(0);
+  });
+});
+
+describe("voice cleanup, 2026-12-13", () => {
+  it("drops a whole “let me know” closing sentence instead of leaving “…just”", async () => {
+    const { humanize } = await import("../src/manager/voice");
+    expect(humanize("I can't delete tasks from a forwarded note. If you'd like me to remove a specific one, just let me know."))
+      .toBe("I can't delete tasks from a forwarded note.");
+  });
+
+  it("keeps approval talk about email or the profile instead of asking for a task", async () => {
+    const { humanize, ASK_FOR_TASK } = await import("../src/manager/voice");
+    expect(humanize("I need your confirmation before I update the phone number.")).not.toBe(ASK_FOR_TASK);
+  });
+
+  it("removes ids and revisions from receipts", async () => {
+    const { humanize } = await import("../src/manager/voice");
+    expect(humanize("Saved Student Payments.csv (file 7bef3ffa-2e67-4622-b5ce-a75b9dd5583b, revision 1)."))
+      .toBe("Saved Student Payments.csv.");
+    expect(humanize("Saved email draft a06065e8-e2be-47f0-a8ff-5134ff7bc8e2 to sam@example.com.\nSubject Monday\nHi"))
+      .toBe("Drafted this email to sam@example.com (not sent yet):\nSubject: Monday\nHi");
+  });
+
+  it("rejects a task title that is mostly invented (live #16)", async () => {
+    const { assertTitleGrounded } = await import("../src/tools/common");
+    const ctx = { conversation: { userMessage: "add another task to explore on thursday", priorUserMessages: [] } } as never;
+    expect(() => assertTitleGrounded("Explore new tutoring options", ctx)).toThrow(/not based on anything/);
+    expect(() => assertTitleGrounded("Explore", ctx)).not.toThrow();
+  });
+});
+
+// Held-out live run (bench/live-manager/heldout.json), 2026-12-13: wording the first fixes were not written against.
+describe("held-out live failures, 2026-12-13", () => {
+  const today = "2026-11-18"; // Wednesday
+
+  it("reads SAT as the test, and day-of-month dates", () => {
+    expect(taskCommand("tell jordan to prep the SAT packets by thursday", today))
+      .toEqual({ kind: "add", title: "Prep the SAT packets", dueDate: "2026-11-19", assignee: "jordan" });
+    expect(taskCommand("gotta renew the insurance by the 20th", today)).toEqual({ kind: "add", title: "Renew the insurance", dueDate: "2026-11-20" });
+    expect(taskCommand("need to call the bank 12/2 at 10", today)).toEqual({ kind: "add", title: "Call the bank", dueDate: "2026-12-02", dueTime: "10:00" });
+    expect(taskCommand("remind me to send invoices dec 1", today)).toEqual({ kind: "add", title: "Send invoices", dueDate: "2026-12-01" });
+  });
+
+  it("recognizes more ways to ask about someone's tasks and skills", async () => {
+    const { skillQuery } = await import("../src/manager/reads");
+    expect(taskQuery("whats on my plate")).toMatchObject({ mine: true });
+    expect(taskQuery("anything open for jordan?")).toEqual({ mine: false, assignee: "jordan", done: false });
+    expect(skillQuery("who teaches english here?")).toBe("english");
+    expect(skillQuery("who's good at test prep")).toBe("test prep");
+    expect(taskCommand("did jordan prep the packets yet?", today)).toEqual({ kind: "check", target: { words: "prep the packets" } });
+    expect(taskCommand("did the landlord email us", today)).toBeUndefined();
+  });
+
+  it("follows up on a teammate's task across a question in between", async () => {
+    const api = await manager([say("Jordan has one open task.")]);
+    expect(await api.send("tell jordan to prep the SAT packets by thursday")).toBe("Added “Prep the SAT packets” for Jordan for tomorrow (#1).");
+    expect(await api.send("anything open for jordan?")).toMatch(/Prep the SAT packets/);
+    expect(await api.send("make it friday instead")).toBe("Moved “Prep the SAT packets” to Fri.");
+    expect(await api.send("did jordan prep the packets yet?")).toBe("Not yet. “Prep the SAT packets” is still on Jordan’s list for Fri (#1).");
+  });
+});
+
+describe("long conversations, 2026-12-13", () => {
+  it("answers “what was the first thing I asked you today?” from the transcript", async () => {
+    let now = new Date("2026-11-17T18:00:00Z");
+    const api = await manager([say("Hi!"), say("Sure."), say("Okay.")], () => now);
+    await api.send("hello there");
+    now = new Date("2026-11-18T16:00:00Z");
+    expect(await api.send("what was the first thing I asked you today?")).toBe("This is your first text today.");
+    await api.send("remind me to call the Lees friday at 4");
+    await api.send("whats our cancellation policy");
+    expect(await api.send("what was the first thing I asked you today?")).toBe("Your first text today was “what was the first thing I asked you today?”");
+    expect(await api.send("what was the last thing i said")).toBe("Your last text was “what was the first thing I asked you today?”");
+    expect(await api.send("what was the first thing I said yesterday")).toBe("Your first text yesterday was “hello there”");
   });
 });

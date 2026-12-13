@@ -197,9 +197,14 @@ export function createWebTools(deps: WebToolDeps): ToolDefinition[] {
         examples: [{ label: "Competitor prices", input: { question: "What do tutoring centers near us charge per hour?" } }],
         execute: async (input, ctx) => {
           const company = await deps.companyContext(ctx);
+          // "when is the next SAT date" answered with a date that had passed (live 2026-12-13): search with the
+          // current year and tell the model which day it is.
+          const today = ctx.now.toISOString().slice(0, 10);
+          const year = Number(today.slice(0, 4));
+          const upcoming = /\b(?:next|upcoming|when|dates?|deadlines?|schedule)\b/i.test(input.question) && !/\b20\d\d\b/.test(input.question);
           try {
-            return await research.run({
-              question: input.question,
+            const out = await research.run({
+              question: upcoming ? `${input.question} ${year} ${year + 1}` : input.question,
               queries: input.queries,
               location: company.location,
               businessType: company.businessType,
@@ -207,6 +212,9 @@ export function createWebTools(deps: WebToolDeps): ToolDefinition[] {
               signal: ctx.signal,
               log: tracer(ctx, { question: input.question }),
             });
+            return upcoming
+              ? { ...out, notes: [...out.notes, `Today is ${today}. Dates before today have already passed; give the next one after today.`] }
+              : out;
           } catch (err) {
             throw toToolError(err, "research");
           }

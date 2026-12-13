@@ -25,7 +25,7 @@ export class InMemorySessionStore implements SessionStore, ProcessedMessageStore
   private readonly sessions = new Map<string, ChatMessage[]>();
   private readonly processed = new Map<string, AgentTurnResult>();
 
-  constructor(private readonly maxMessages = 40) {}
+  constructor(private readonly maxMessages = 240) {}
 
   get(key: SessionKey): ChatMessage[] {
     return [...(this.sessions.get(keyString(key)) ?? [])];

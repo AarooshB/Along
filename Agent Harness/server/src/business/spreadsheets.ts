@@ -73,6 +73,8 @@ export interface SpreadsheetProvider {
   verifyAppend(input: AppendInput, output: WriteResult, ctx: SheetContext): Promise<ToolVerification>;
   verifyUpdate(input: UpdateInput, output: WriteResult, ctx: SheetContext): Promise<ToolVerification>;
   recover(ctx: SheetContext): ArtifactRef | undefined;
+  /** The id of the one workbook a name refers to (for the execution ledger). */
+  workbookId?(named: string | undefined, ctx: SheetContext): string | undefined;
 }
 
 const key = (value: string) => value.normalize("NFKC").trim().toLowerCase();
@@ -168,6 +170,33 @@ function storedValue(value: SpreadsheetCell, format: SheetFormat): SpreadsheetCe
 function sameRows(actual: SpreadsheetCell[][], expected: SpreadsheetCell[][], format: SheetFormat): boolean {
   return actual.length === expected.length && actual.every((row, i) => row.length === expected[i].length &&
     row.every((value, j) => value === storedValue(expected[i][j], format)));
+}
+
+const UNPAID_Q = /\b(?:unpaid|outstanding|owed?|owing|overdue|not (?:yet )?paid|still (?:due|unpaid)|haven['’]?t paid|hasn['’]?t paid|balance due)\b/i;
+const PAID_Q = /\b(?:how much|who|what|total)\b[^?]*\b(?:has|have|was|were|got|already|been)\s+(?:been\s+)?paid\b|\bpaid (?:so far|already|in total)\b/i;
+const PAID_COLUMN = /^(?:paid|is paid|payment status|status|paid\?|settled)$/i;
+const YES = ["true", "yes", "y", "paid"];
+const NO = ["false", "no", "n", "unpaid"];
+
+/**
+ * "how much is still unpaid?" summed every row (live 2026-12-13: $210 and $0 instead of $120): the model left
+ * out the Paid filter. When the question is about unpaid (or paid) money and the sheet has a Paid/Status
+ * column the model did not filter on, filter it in code.
+ */
+async function paidFilter(provider: SpreadsheetProvider, input: SheetQuery, ctx: ToolContext): Promise<SheetQuery> {
+  const text = ctx.conversation?.userMessage ?? "";
+  const unpaid = UNPAID_Q.test(text);
+  if (!unpaid && !PAID_Q.test(text)) return input;
+  let headers: string[];
+  try {
+    headers = (await provider.query({ workbook: input.workbook, tab: input.tab, limit: 1 }, ctx)).headers;
+  } catch {
+    return input;
+  }
+  const column = headers.find((h) => PAID_COLUMN.test(h.trim()));
+  if (!column || (input.filters ?? []).some((f) => f.column.trim().toLowerCase() === column.trim().toLowerCase())) return input;
+  const exclude = (unpaid ? YES : NO).map((value) => ({ column, op: "neq" as const, value }));
+  return { ...input, filters: [...(input.filters ?? []).slice(0, 6 - exclude.length), ...exclude].slice(0, 6) };
 }
 
 export class LocalSpreadsheetProvider implements SpreadsheetProvider {
@@ -355,12 +384,21 @@ export class LocalSpreadsheetProvider implements SpreadsheetProvider {
     return loaded;
   }
 
-  private async load(input: { workbook?: string; tab?: string }, ctx: SheetContext) {
+  /** The id of the one workbook a name refers to, or undefined when none or several match. */
+  workbookId(named: string | undefined, ctx: SheetContext): string | undefined {
+    const matches = this.matching(named, ctx);
+    return matches.length === 1 ? matches[0].id : undefined;
+  }
+
+  private matching(named: string | undefined, ctx: SheetContext) {
     const available = this.workspace.list(ctx.actor).filter(isWorkbook);
-    const named = input.workbook;
     const exact = named ? available.filter((item) => item.id === named || key(item.name) === key(named)) : available;
     const stem = exact.length || !named ? exact : available.filter((item) => basename(item.name) === basename(named));
-    const matches = stem.length || !named ? stem : available.filter((item) => basename(item.name).includes(basename(named)));
+    return stem.length || !named ? stem : available.filter((item) => basename(item.name).includes(basename(named)));
+  }
+
+  private async load(input: { workbook?: string; tab?: string }, ctx: SheetContext) {
+    const matches = this.matching(input.workbook, ctx);
     if (!matches.length) throw new ServiceError("not_found", "No matching spreadsheet is available in this company's workspace.");
     if (matches.length > 1) throw new ToolInputError("Choose a spreadsheet by its exact name or ID. Available: " +
       matches.slice(0, 10).map((item) => item.name).join(", ") + ".");
@@ -444,7 +482,7 @@ export function registerSpreadsheetTools(registry: ToolRegistry, provider: Sprea
     allowedRoles: ["manager"], inputSchema: readOptions, outputSchema: queryResult,
     metadata: { ...read, source: "spreadsheet", keywords: ["find", "read", "revenue", "payments", "sum", "average", "filter", "sort", "unpaid", "count"] },
     intent: (text) => SHEET.test(text) && /\b(read|find|show|calculate|what|who|total|average|compare|filter|revenue|rows)\b/i.test(text),
-    execute: (input, ctx) => provider.query(input, ctx),
+    execute: async (input, ctx) => provider.query(ctx.source === "agent" ? await paidFilter(provider, input, ctx) : input, ctx),
     calculationValues: ({ aggregates }) => aggregates.flatMap((metric) => metric.value === null ? [] : [metric.value]),
     formatForModel: modelQuery,
   }));
@@ -462,6 +500,10 @@ export function registerSpreadsheetTools(registry: ToolRegistry, provider: Sprea
     allowedRoles: ["manager"], inputSchema: append, outputSchema: writeResult, resultKind: "spreadsheet_update",
     metadata: { ...write, keywords: ["append", "add", "insert", "customer", "student"] },
     intent: (text) => requestsChange(text, /\b(add|append|insert|log|record|enter)\b/i),
+    // "add Sam, 120, no" right after "make a payments sheet" (live 2026-12-13).
+    followUpIntent: (text, prior) => prior.some((p) => SHEET.test(p)) && requestsChange(text, /^\s*(?:(?:and|also|now|then|ok(?:ay)?|pls|please)[,\s]+)*(?:add|append|insert|put|enter|log)\b/i, /./),
+    // Live 2026-12-13: the same row appended under "Attendance Tracker" and its id counted as two writes.
+    ledgerInput: (input, ctx) => ({ ...input, workbook: provider.workbookId?.(input.workbook, ctx) ?? input.workbook }),
     execute: (input, ctx) => provider.append(input, ctx),
     verify: (input, output, ctx) => provider.verifyAppend(input, output, ctx),
     recover: (input, ctx) => {
@@ -474,8 +516,10 @@ export function registerSpreadsheetTools(registry: ToolRegistry, provider: Sprea
     allowedRoles: ["manager"], inputSchema: update, outputSchema: writeResult, resultKind: "spreadsheet_update",
     metadata: { ...write, approval: "always", keywords: ["change", "cell", "edit", "overwrite", "update"] },
     intent: (text) => requestsChange(text, /\b(edit|change|set|update|replace|overwrite|correct)\b/i),
+    followUpIntent: (text, prior) => prior.some((p) => SHEET.test(p)) && requestsChange(text, /^\s*(?:(?:and|also|now|then|ok(?:ay)?|pls|please)[,\s]+)*(?:edit|change|set|update|mark|correct)\b/i, /./),
     approvalSummary: (input) => "Change " + input.column + " in row " + input.row + " of " + input.workbook +
       " from " + JSON.stringify(input.expected) + " to " + JSON.stringify(input.value) + ".",
+    ledgerInput: (input, ctx) => ({ ...input, workbook: provider.workbookId?.(input.workbook, ctx) ?? input.workbook }),
     execute: (input, ctx) => provider.update(input, ctx),
     verify: (input, output, ctx) => provider.verifyUpdate(input, output, ctx),
     recover: (_, ctx) => {

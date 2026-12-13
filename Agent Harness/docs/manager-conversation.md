@@ -8,17 +8,43 @@ The manager texts one Photon number. The Interaction Interface (`MODE=manager`) 
 
 | Order | Route | Example text | Source |
 | --- | --- | --- | --- |
-| 1 | Confirmation | `CONFIRM 1A2B3C4D`, `CANCEL 1A2B3C4D` | pending profile edit in `photon_manager_proposals` |
-| 2 | Preference | “Remember that we prioritize weekend sessions” | long-term memory (`memory/`) |
-| 3 | Task read | “What tasks do I have?”, “What tasks does Jamie have?” | `reads.ts` → `list_tickets` |
-| 4 | Schedule read | “What’s the schedule?”, “Who’s working Saturday?”, “When am I working?” | `reads.ts` → `get_schedule` |
-| 5 | Task write | “need to order whiteboards”, “remind me to call the Johnsons tomorrow at 4”, “done with the whiteboards”, “move that to Wednesday” | `taskCapture.ts` → `create_ticket` / `update_ticket` |
-| 6 | Team schedule | “I got 3 employees A, B and C, A is off Tuesday … I can cover” | `teamSchedule.ts` → `generate_schedule` |
-| 7 | Appointment | “Move Sarah’s appointment to 4 PM” | not supported; says so |
-| 8 | Acknowledgement | “thanks”, “ok”, “yes” when the last reply asked nothing | short reply, no model |
-| 9 | Model loop | tasks for other people, roster schedules, policy questions, anything else | `agent.ts` with the guards in `actions.ts` |
+| 1 | Approval / confirmation | `APPROVE 1A2B3C4D`, `CONFIRM 1A2B3C4D`, `CANCEL 1A2B3C4D` | business approvals, `photon_manager_proposals` |
+| 2 | Send a draft | “send it”, “go ahead and send it” right after an email draft | `email_drafts` → `email_send` (waits for APPROVE) |
+| 3 | Share a file | “send it here”, “send me the PDF”, “try again” right after a file | latest workspace file |
+| 4 | Preference | “Remember that we prioritize weekend sessions” | long-term memory (`memory/`) |
+| 5 | Conversation recall | “what was the first thing I asked you today?”, “what was the last thing I said” | stored transcript (timestamps) |
+| 6 | Capabilities | “what can you do?”, “help” | what's switched on |
+| 7 | Contact change | “our phone number is 310-555-0199”, “change our address to …” | proposal, saved after `CONFIRM` |
+| 8 | Task read | “What tasks do I have?”, “what does jamie have” | `reads.ts` → `list_tickets` |
+| 9 | Skill read | “who can tutor science?” | roster skills |
+| 10 | Schedule read | “Who’s working Saturday?”, “when is maya working” | `reads.ts` → `get_schedule` |
+| 11 | Task write | “need to order whiteboards”, “jot down …”, “Jamie needs to …”, “have jordan call …”, “done with …”, “move that to Wed”, “for next week” (after a task reply), “did I pay the tutors yet?”, “never mind the landlord thing” | `taskCapture.ts` → `create_ticket` / `update_ticket` |
+| 12 | Team schedule | “I got 3 employees A, B and C, A is off Tuesday … I can cover” | `teamSchedule.ts` → `generate_schedule` |
+| 13 | Appointment | “Move Sarah’s appointment to 4 PM” | not supported; says so |
+| 14 | Acknowledgement | “thanks”, “ok”, “yes” when the last reply asked nothing | short reply, no model |
+| 15 | Model loop | anything else: documents, sheets, email drafts, policy questions, research | `agent.ts` with the guards in `actions.ts` |
+
+Routes 5–14 are skipped when the text clearly asks for a business tool (a document, sheet or email).
 
 Every route still runs tools through the registry, so role checks and company scoping apply.
+
+## Long conversations
+
+The manager thread is one long conversation. The last 240 stored messages are kept (`SqliteSessionStore`), and
+`shapeHistory` (`harness/contextBudget.ts`) decides what the model sees each turn:
+
+- the last 8 turns word for word;
+- tool results older than the last 2 turns replaced with a one-line placeholder (the call itself stays). Old tool
+  output is most of a prompt's growth and mostly noise to a 4B model ("observation masking": Lindenbauer et al.,
+  *The Complexity Trap*, 2025; Anthropic, *Effective context engineering for AI agents*);
+- turns before that folded into an "Earlier in this conversation" note: the manager's words and the final reply,
+  clipped, oldest first, keeping how the conversation started when it is full. Code writes it, not a model,
+  so it can't invent anything;
+- earlier days come from the memory digests, and `search_memory` searches the whole transcript.
+
+Grounding checks ("did the manager say this?") still look at only the last 20 messages. State that must
+never be forgotten (tasks, schedules, files, sheets, drafts, approvals) lives in stores, not in the prompt.
+`bench/live-manager/long.json` is a 31-text day that asks about early details at the end.
 
 ## Write policy
 

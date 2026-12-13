@@ -1,4 +1,4 @@
-import { requestedWrite } from "./toolSelection";
+import { requestedWrite, writeRequested } from "./toolSelection";
 import { randomUUID } from "node:crypto";
 import type { ServiceHttpExchange } from "../contracts";
 import { z } from "zod";
@@ -52,6 +52,11 @@ export interface ToolDefinition<TInput = any, TOutput = any> {
   available?(): boolean;
   /** Trusted user text only. Strong match for selection and authorization of business writes. */
   intent?(text: string): boolean;
+  /**
+   * A write asked for in a follow-up that names no target ("add Sam, 120, no" right after "make a payments
+   * sheet"). Gets one trusted user clause and the user's previous messages; still needs an affirmative request.
+   */
+  followUpIntent?(text: string, priorUserTexts: string[]): boolean;
   execute(input: TInput, ctx: ToolContext): Promise<TOutput> | TOutput;
   /**
    * Selection signal for read tools: does this company's own data mention what the user is asking
@@ -70,6 +75,8 @@ export interface ToolDefinition<TInput = any, TOutput = any> {
   reconcileKey?(input: TInput): unknown;
   /** Optional provider-scoped stable operation identity, such as an immutable email draft ID. */
   idempotencyKey?(input: TInput): string;
+  /** Canonical form of the input for the execution ledger (e.g. a sheet named two ways → its id). */
+  ledgerInput?(input: TInput, ctx: ToolContext): TInput | Promise<TInput>;
   onReplay?(output: TOutput): TOutput;
   approvalSummary?(input: TInput, ctx: ToolContext): string | Promise<string>;
   /**
@@ -395,6 +402,17 @@ export class ToolRegistry {
     return this.approvals?.cancel(token, ctx) ?? false;
   }
 
+  /** Bare "approve" / "cancel": acts only when exactly one action is pending for this caller and conversation. */
+  async resolveOnly(action: "approve" | "cancel", ctx: ToolContext): Promise<{ pending: number; result?: ToolExecutionResult }> {
+    if (ctx.signal?.aborted || !this.approvals?.takeOnly) return { pending: 0 };
+    const { pending, call, key } = this.approvals.takeOnly(ctx, action);
+    if (!call || !key || action === "cancel") return { pending };
+    const result = await this.dispatch(call.tool, call.input, {
+      ...ctx, source: call.source, conversation: call.conversation, idempotencyKey: `approval:${key}`,
+    }, undefined, true);
+    return { pending, result };
+  }
+
   /**
    * Never re-run a write whose earlier identical attempt (an earlier turn, same caller and payload)
    * may have applied. Ask the tool's read-only `recover` hook first: found → report the earlier
@@ -505,7 +523,7 @@ export class ToolRegistry {
       }
       input = parsed.data;
       if (tool.mutating && tool.metadata.business && !approved &&
-          ctx.source === "agent" && !requestedWrite(ctx.conversation?.userMessage ?? "", tool.intent)) {
+          ctx.source === "agent" && !writeRequested(tool, ctx.conversation?.userMessage ?? "", ctx.conversation?.priorUserMessages ?? [])) {
         permission = "denied";
         return fail("permission_denied", "This operation needs a request from the user in their current message.");
       }
@@ -555,7 +573,9 @@ export class ToolRegistry {
       };
 
       if (tool.mutating) {
-        const digest = operationDigest(input);
+        let keyed: unknown = input;
+        try { keyed = tool.ledgerInput ? await tool.ledgerInput(input, ctx) : input; } catch { /* the call reports its own error */ }
+        const digest = operationDigest(keyed);
         const providerKey = tool.idempotencyKey?.(input);
         const requestKey = providerKey
           ? ["provider", providerKey]

@@ -10,9 +10,9 @@ import { checkSchedulingReply } from "../tools/scheduleTool";
 import { groundedIntakePeriod } from "../tools/scheduleFromMessagesTool";
 import { prepareManagerSchedule } from "./scheduleIntent";
 import { resolveAssignee } from "../tools/ticketTools";
-import { addDays, dateInTimezone, nextMonday, weekdayOf } from "../util/dates";
+import { addDays, dateInTimezone, nextMonday, WEEKDAYS, weekdayOf } from "../util/dates";
 import { staffingOn, weekView } from "./reads";
-import { taskSaved } from "./voice";
+import { hours, taskSaved } from "./voice";
 import type { Proposal } from "./store";
 
 const REQUEST_START = String.raw`(?:^|[.!?]\s*)(?:(?:please|actually|also|hey)[,\s]+)*(?:(?:(?:can|could|would|will) you|(?:i|we) (?:want|need) you to|let['’]s)\s+(?:please\s+)?)?`;
@@ -168,7 +168,7 @@ export function managerActions(rt: Runtime, profile: CompanyProfile, text: strin
         args = request;
       }
     } else if (tool.name === "update_company_profile") {
-      assertPatchGrounded(input as CompanyProfilePatch, grounded);
+      assertPatchGrounded(input as CompanyProfilePatch, grounded, profile);
     }
     // Drafts are saved now with the checked arguments; only profile edits wait for CONFIRM.
     if (scheduling) return { input: args, verified: true };
@@ -240,6 +240,17 @@ export function managerActions(rt: Runtime, profile: CompanyProfile, text: strin
     const lookup = profileResult?.output as ProfileLookupResult | undefined;
     if (lookup?.status === "found" && lookup.topicLookup && results.length === 1) {
       const topic = lookup.topicLookup;
+      // "hours on saturday" (even misspelled): just that day, from the stored hours (live 2026-12-13).
+      const asked = /\b(?:hours?|open|close[ds]?|closing)\b/i.test(text) ? /\b(mon|tue|wed|thu|fri|sat|sun)[a-z]*\b/i.exec(text)?.[1]?.toLowerCase() : undefined;
+      const day = asked ? WEEKDAYS.find((d) => d.startsWith(asked)) : undefined;
+      if (topic.status === "found" && day) {
+        const entry = profile.operatingHours.find((h) => h.day === day);
+        const name = day.charAt(0).toUpperCase() + day.slice(1);
+        return {
+          reply: entry?.open && entry.close ? `${name}: open ${hours(entry.open, entry.close)}.` : `We’re closed on ${name}s.`,
+          reason: "rendered one day of the stored hours",
+        };
+      }
       return {
         reply: topic.status === "found"
           ? topic.matches.map((m) => `${m.title}: ${m.details}`).join("\n")
@@ -254,7 +265,8 @@ export function managerActions(rt: Runtime, profile: CompanyProfile, text: strin
       };
     }
     if (COMPLETION.test(reply)) {
-      const failed = results.filter((result) => !result.ok).at(-1);
+      // Loop-guard refusals (call_limit) are written for the model; never show them to the manager.
+      const failed = results.filter((result) => !result.ok && result.errorType !== "call_limit").at(-1);
       return {
         reply: failed?.error ? cleanToolError(failed.error) : "Hmm, I didn’t actually save anything there. What should I change?",
         reason: "discarded an unsupported completion claim",
@@ -268,7 +280,7 @@ export function managerActions(rt: Runtime, profile: CompanyProfile, text: strin
   return { authorize, selectReply, proposal: () => multiple ? undefined : proposal };
 }
 
-function proposalText(proposal: Proposal): string {
+export function proposalText(proposal: Proposal): string {
   const args = proposal.args as Record<string, unknown>;
   const preview = proposal.tool === "create_ticket" || proposal.tool === "update_ticket"
     ? [

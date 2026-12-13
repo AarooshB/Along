@@ -54,7 +54,10 @@ export function assertTitleGrounded(title: string, ctx: ToolContext): void {
   if (convo.lastAssistantMessage?.trim().endsWith("?")) sources.push(convo.lastAssistantMessage);
   const said = stems(sources.join(" "));
   const titleStems = [...stems(title)];
-  if (titleStems.length > 0 && titleStems.some((s) => said.has(s))) return;
+  // Most of the title must be the user's own words: "add another task to explore" must not become
+  // "Explore new tutoring options" (live 2026-12-13). One added word ("Call the Johnson *parents*") is fine.
+  const grounded = titleStems.filter((s) => said.has(s)).length;
+  if (titleStems.length > 0 && grounded > 0 && titleStems.length - grounded <= Math.max(1, Math.floor(titleStems.length / 3))) return;
   throw new ToolInputError(
     `The task title "${title}" is not based on anything the user said in this request. ` +
       `Do not guess. Ask the user what the task is and who should do it.`,

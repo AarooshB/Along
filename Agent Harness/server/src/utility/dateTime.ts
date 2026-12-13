@@ -270,7 +270,55 @@ function weekdayPhrase(p: string, today: string): ResolvedDate | undefined {
   }
 }
 
+/** US holidays by rule: [month, day] for fixed dates, [month, weekday (0=Sun), nth (-1 = last)] otherwise. */
+const HOLIDAYS: Array<[RegExp, string, (year: number) => string]> = [
+  [/^(?:new year'?s?(?: day)?)$/, "New Year's Day", (y) => iso(y, 1, 1)],
+  [/^(?:mlk|martin luther king(?: jr\.?)?)(?: day)?$/, "Martin Luther King Jr. Day", (y) => nthWeekday(y, 1, 1, 3)],
+  [/^(?:presidents'? day|washington'?s birthday)$/, "Presidents' Day", (y) => nthWeekday(y, 2, 1, 3)],
+  [/^valentine'?s(?: day)?$/, "Valentine's Day", (y) => iso(y, 2, 14)],
+  [/^memorial day$/, "Memorial Day", (y) => nthWeekday(y, 5, 1, -1)],
+  [/^juneteenth$/, "Juneteenth", (y) => iso(y, 6, 19)],
+  [/^(?:(?:the )?(?:4th|fourth) of july|independence day|july (?:4th|4|fourth))$/, "Independence Day", (y) => iso(y, 7, 4)],
+  [/^labor day$/, "Labor Day", (y) => nthWeekday(y, 9, 1, 1)],
+  [/^(?:columbus|indigenous peoples'?) day$/, "Columbus / Indigenous Peoples' Day", (y) => nthWeekday(y, 10, 1, 2)],
+  [/^halloween$/, "Halloween", (y) => iso(y, 10, 31)],
+  [/^veterans'? day$/, "Veterans Day", (y) => iso(y, 11, 11)],
+  [/^thanksgiving(?: day)?$/, "Thanksgiving", (y) => nthWeekday(y, 11, 4, 4)],
+  [/^christmas eve$/, "Christmas Eve", (y) => iso(y, 12, 24)],
+  [/^(?:christmas|xmas)(?: day)?$/, "Christmas Day", (y) => iso(y, 12, 25)],
+  [/^new year'?s eve$/, "New Year's Eve", (y) => iso(y, 12, 31)],
+];
+
+function iso(y: number, m: number, d: number): string {
+  return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
+function nthWeekday(y: number, month: number, weekday: number, nth: number): string {
+  if (nth > 0) {
+    const first = new Date(Date.UTC(y, month - 1, 1)).getUTCDay();
+    return iso(y, month, 1 + ((weekday - first + 7) % 7) + (nth - 1) * 7);
+  }
+  const lastDay = new Date(Date.UTC(y, month, 0));
+  return iso(y, month, lastDay.getUTCDate() - ((lastDay.getUTCDay() - weekday + 7) % 7));
+}
+
+/** "thanksgiving", "thanksgiving this year", "next christmas", "labor day 2027": this year's, or the next one. */
+function holiday(p: string, today: string): ResolvedDate | undefined {
+  const m = /^(?:(this year'?s|next year'?s|next|this|last year'?s)\s+)?(.+?)(?:\s+(this year|next year|(\d{4})))?$/.exec(p);
+  if (!m) return undefined;
+  const rule = HOLIDAYS.find(([re]) => re.test(m[2]));
+  if (!rule) return undefined;
+  const year = Number(today.slice(0, 4));
+  const which = (m[1] ?? m[3] ?? "").replace(/'?s$/, "");
+  const explicit = m[4] ? Number(m[4]) : /next year/.test(which) ? year + 1 : /last year/.test(which) ? year - 1 : /this year/.test(which) ? year : undefined;
+  let date = rule[2](explicit ?? year);
+  if (explicit === undefined && date < today) date = rule[2](year + 1);
+  return { date, explanation: `${rule[1]} ${date.slice(0, 4)}` };
+}
+
 function base(p: string, today: string): ResolvedDate | undefined {
+  const named = holiday(p, today);
+  if (named) return named;
   switch (p) {
     case "today":
     case "now":

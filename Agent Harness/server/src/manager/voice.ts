@@ -117,17 +117,38 @@ export function firstName(name: string): string {
 
 const FILLER = [
   /\s*(?:Is there )?anything else (?:I can (?:help|assist) (?:you )?with|you(?:['’]d| would) like(?: me)? to (?:do|know))(?: today)?\??\s*$/i,
-  /\s*(?:Please )?(?:let me know|feel free to (?:ask|reach out|let me know))(?: if)?[^.!?\n]*[.!]?\s*$/i,
+  // The whole closing sentence, so "If you'd like X, just let me know." doesn't leave "…just" behind.
+  /(?:^|(?<=[.!?\n]))[^.!?\n]*\b(?:let me know|feel free to (?:ask|reach out|let me know))\b[^.!?\n]*[.!]?\s*$/i,
   /\s*How (?:else )?can I (?:help|assist)(?: you)?(?: today)?\?\s*$/i,
   /\s*I(?:['’]m| am) here to help[^.!?\n]*[.!]?\s*$/i,
+  /(?:^|(?<=[.!?\n]))[^.!?\n]*\b(?:(?:I['’]m|I am) (?:happy|glad) to help|if you need (?:help with )?anything else)\b[^.!?\n]*[.!]?\s*$/i,
 ];
 const SYSTEM_CHECK = /⚠️ System check: (\S+) did not complete \((?:\w+: )?(?:Invalid arguments for "[^"]+": )?([\s\S]*?)\)\. Nothing was saved by that action\./;
 /** Any wording of “I can’t do that without your explicit request/confirmation”. */
 export const REFUSAL = /\b(?:can(?:no|['’])?t|cannot|unable to|not able to|won['’]t|need (?:your|an?))\b[^.?!]{0,80}\b(?:without|until|before)\b[^.?!]{0,40}\b(?:request|confirmation|confirm|permission|approval|instruction|go-?ahead)s?\b|\b(?:explicit|direct) (?:request|confirmation|permission|approval|instruction)s?\b|\bneed (?:your |an? |explicit )?(?:permission|confirmation|approval|go-?ahead)\b/i;
+/** Approval talk about emails, files or the company profile is not a task refusal (live 2026-12-13). */
+const NOT_TASK_TOPIC = /\b(?:e-?mails?|drafts?|send(?:ing)?|documents?|pdf|files?|spreadsheets?|sheets?|profile|phone|address|website|polic(?:y|ies)|hours|pric(?:e|es|ing)|schedules?)\b/i;
 /** What we say instead: a clear next step, never a loop. */
 export const ASK_FOR_TASK = "What should the task say? Just text it, like “remind me to pay students Friday at 8am”.";
 
 const OPENERS = /^(?:Certainly|Absolutely|Of course|Sure thing|Great question)[!,.]\s+/i;
+// Receipts are written for logs: drop internal ids and revisions on the phone (live 2026-12-13).
+const RECEIPTS: Array<[RegExp, string]> = [
+  [/\s*\(file [0-9a-f-]{36}, revision \d+\)/gi, ""],
+  [/\bSaved email draft [0-9a-f-]{36} to ([^\n]+?)\.?\n/gi, "Drafted this email to $1 (not sent yet):\n"],
+  [/^Subject ([^\n]+)$/gm, "Subject: $1"],
+  [/The mock mailbox accepted the send \(receipt [^)]+\)\. No email was delivered\./gi, "Sent ✅ (this is the practice mailbox, so nothing actually went out)."],
+  [/\b(Created [^\n]+?) and verified it opens\./gi, "$1 ✅"],
+  [/^Send this email draft to ([^\n]+?)\.$/gm, "Ready to send to $1:"],
+  [/Waiting for your approval\. Reply APPROVE ([A-F\d]{32}) or CANCEL \1 within 15 minutes\./g,
+    "Reply APPROVE to send it or CANCEL to drop it (good for 15 minutes). Code if you have several waiting: $1"],
+];
+
+/** Business receipts without ids; the rest of the text (approval codes, previews) stays exact. */
+export function tidyReceipts(text: string): string {
+  return RECEIPTS.reduce((out, [pattern, replacement]) => out.replace(pattern, replacement), text);
+}
+
 const ROBOTIC: Array<[RegExp, string]> = [
   [/\bWould you like me to proceed with [^?]*\?/gi, "Want me to go ahead?"],
   [/\bI(?:['’]m| am) sorry, but\s+/gi, ""],
@@ -137,7 +158,8 @@ const ROBOTIC: Array<[RegExp, string]> = [
 
 /** Remove filler and robotic phrasing; keep the content. Code-rendered replies pass through unchanged in substance. */
 export function humanize(reply: string): string {
-  if (REFUSAL.test(reply)) return ASK_FOR_TASK;
+  // Only a task refusal becomes the task prompt; approval talk about emails or profile edits is not about tasks.
+  if (REFUSAL.test(reply) && !NOT_TASK_TOPIC.test(reply)) return ASK_FOR_TASK;
   const failed = SYSTEM_CHECK.exec(reply) ?? /^(.*?) did not complete\. (?:Invalid arguments for "[^"]+": )?([\s\S]+)$/i.exec(reply);
   if (failed) {
     // A write failed: the model's text around it is unverified, keep only a question it asked.
@@ -146,6 +168,7 @@ export function humanize(reply: string): string {
     reply = [`Heads up, that didn’t save. ${reason}`, ...(/\?$/.test(before) ? [before] : [])].join("\n");
   }
   let text = reply.replace(/\*\*(.+?)\*\*/g, "$1").replace(/^#+\s+/gm, "").replace(/^\s*[-*]\s+/gm, "• ").trim();
+  text = tidyReceipts(text);
   for (const [pattern, replacement] of ROBOTIC) text = text.replace(pattern, replacement);
   text = text.replace(OPENERS, "");
   for (let i = 0; i < 2; i++) for (const pattern of FILLER) text = text.replace(pattern, "");

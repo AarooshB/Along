@@ -11,7 +11,7 @@ import { INLINE_CHAT_CHARS, MAX_INTAKE_CHARS } from "../scheduling/intake/limits
 import { looksLikeThread } from "../scheduling/intake/transcript";
 import { managerActions } from "./actions";
 import { routeInCode, sourceId } from "./routes";
-import { friendlyTimes, humanize, REFUSAL } from "./voice";
+import { friendlyTimes, humanize, REFUSAL, tidyReceipts } from "./voice";
 import { ManagerStore, type ManagerAttachment, type ManagerConnection, type ManagerMessage, type Receipt, type TurnStatus } from "./store";
 
 export type { ManagerConnection } from "./store";
@@ -180,6 +180,7 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
         return void res.json(finish(actor, input, id, routed.status ?? "completed", routed.reply, {
           toolResult: routed.toolResult,
           attachments: routed.attachments,
+          proposal: routed.proposal,
         }));
       }
       const actions = managerActions(rt, profile, input.text);
@@ -233,7 +234,7 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
 
 function managerReply(rt: Runtime, result: AgentTurnResult): string {
   // Preserve the exact business preview and the evidence rendered by the execution pipeline.
-  if (result.toolResults.some(({ tool }) => rt.registry.get(tool)?.metadata.business)) return result.reply;
+  if (result.toolResults.some(({ tool }) => rt.registry.get(tool)?.metadata.business)) return tidyReceipts(result.reply);
   return humanize(friendlyTimes(result.reply));
 }
 

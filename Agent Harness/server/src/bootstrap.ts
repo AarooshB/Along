@@ -92,6 +92,8 @@ export interface RuntimeOverrides {
   /** A dedicated manager process provisions a single explicit seed, or opens an existing DB. */
   companySeeds?: CompanySeed[];
   managerOnly?: boolean;
+  /** Local debugging only (scripts/live-manager.ts): keep message text in traces. */
+  redactTraces?: boolean;
   /** Web provider / network fakes for tests and the offline evaluation. */
   external?: ExternalOverrides;
   business?: BusinessOverrides;
@@ -211,9 +213,10 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     promptBudgetBytes: config.ollama.numCtx * 1.5,
     maxOutputTokens: 1200,
     dynamicToolSelection: config.dynamicToolSelection,
-    redactTraces: config.business?.enabled || overrides.managerOnly || config.adapters.action === "http" || config.adapters.memory === "http",
+    redactTraces: overrides.redactTraces ?? (config.business?.enabled || overrides.managerOnly || config.adapters.action === "http" || config.adapters.memory === "http"),
     selectionHints: (actor) => local.profiles.selectionHints(actor.companyId),
-    sessions: new SqliteSessionStore(db, 40, clock),
+    // Enough stored turns for the "earlier in this conversation" note; the model sees older ones folded (shapeHistory).
+    sessions: new SqliteSessionStore(db, 240, clock),
     buildContext: createContextBuilder({
       companyProfile: services.companyProfile,
       defaultTimezone: config.defaultTimezone,

@@ -21,13 +21,15 @@ import type { ArtifactRef } from "../business/workspace";
 import type { Actor, CompanyProfile, ScheduleResult, Ticket } from "../contracts";
 import { parseToolApprovalCommand, resolveToolApproval } from "../harness/approvalCommands";
 import type { ToolExecutionResult } from "../harness/types";
+import { renderToolOutcome } from "../harness/outcomes";
 import { extractManagerPreference, PHOTON_MANAGER_CHANNEL } from "../memory";
 import { dateInTimezone } from "../util/dates";
-import { friendlyTimes, humanize, join, taskSaved } from "./voice";
-import { bestMatches, taskCommand } from "./taskCapture";
+import { due, firstName, friendlyTimes, humanize, join, taskSaved, tidyReceipts } from "./voice";
+import { bareDue, bestMatches, taskCommand, type TaskCommand } from "./taskCapture";
 import { confirmedReply, isAppointmentRequest } from "./actions";
-import { answerSchedule, answerTasks, scheduleQuery, taskQuery } from "./reads";
-import type { ManagerAttachment, ManagerStore, TurnStatus } from "./store";
+import { answerSchedule, answerSkill, answerTasks, scheduleQuery, skillQuery, taskQuery } from "./reads";
+import type { ManagerAttachment, ManagerStore, Proposal, TurnStatus } from "./store";
+import { randomBytes } from "node:crypto";
 import { asksForSchedule, mentionsSchedule, parseTeam, planTeamSchedule, teamScheduleReply, teamScheduleRequest } from "./teamSchedule";
 
 export const SESSION_ID = PHOTON_MANAGER_CHANNEL;
@@ -55,6 +57,8 @@ export interface RouteResult {
   toolResult?: ToolExecutionResult;
   /** Files the listener sends after the reply. */
   attachments?: ManagerAttachment[];
+  /** A profile change waiting for CONFIRM <token>. */
+  proposal?: Proposal;
 }
 
 type Route = (turn: Turn) => Promise<RouteResult | undefined>;
@@ -71,7 +75,7 @@ const businessApproval: Route = async (turn) => {
   const command = parseToolApprovalCommand(turn.text);
   if (!command || !turn.rt.config.business?.enabled) return undefined;
   const outcome = await resolveToolApproval(turn.rt.registry, command, directContext(turn));
-  return { reply: outcome.reply, status: outcome.state === "failed" ? "failed" : "completed", toolResult: outcome.toolResult };
+  return { reply: tidyReceipts(outcome.reply), status: outcome.state === "failed" ? "failed" : "completed", toolResult: outcome.toolResult };
 };
 
 const confirmation: Route = async (turn) => {
@@ -119,6 +123,13 @@ const taskRead: Route = async (turn) => {
   return { reply: await answerTasks(query, { registry: turn.rt.registry, actor: turn.actor, profile: turn.profile, ctx: directContext(turn) }) };
 };
 
+const skillRead: Route = async ({ rt, actor, text }) => {
+  const skill = skillQuery(text);
+  if (!skill) return undefined;
+  const reply = answerSkill(skill, await rt.services.employees.listEmployees(rt.serviceContext(actor)));
+  return reply ? { reply } : undefined;
+};
+
 const scheduleRead: Route = async (turn) => {
   const query = isAppointmentRequest(turn.text) ? undefined : scheduleQuery(turn.text);
   if (!query) return undefined;
@@ -136,7 +147,14 @@ const taskWrite: Route = async (turn) => {
   const today = dateInTimezone(rt.clock(), profile.timezone);
   // “yes” to our own “Want me to add “X” to your list?” is done in code, so it can’t loop.
   const offered = OFFER.exec(turn.lastAssistantText?.trim() ?? "")?.[1];
-  const command = offered && YES.test(text.trim()) ? { kind: "add" as const, title: offered } : taskCommand(text, today);
+  // "for next week" / "friday" right after a task reply moves that task (live 2026-12-13).
+  // The task from the last two replies ("make it wednesday instead" after a question in between).
+  const lastTask = (turn.assistantTexts ?? []).slice(-2).reverse()
+    .map((reply) => /#(\d+)\)?[.!]?\s*$/.exec(reply.trim())?.[1]).find(Boolean);
+  const followUpDue = lastTask ? bareDue(text, today) : undefined;
+  const command: TaskCommand | undefined = offered && YES.test(text.trim()) ? { kind: "add" as const, title: offered }
+    : taskCommand(text, today) ??
+      (followUpDue?.dueDate ? { kind: "move" as const, target: { id: Number(lastTask) }, dueDate: followUpDue.dueDate, ...(followUpDue.dueTime ? { dueTime: followUpDue.dueTime } : {}) } : undefined);
   if (!command) return undefined;
   const ctx = {
     ...directContext(turn),
@@ -155,9 +173,14 @@ const taskWrite: Route = async (turn) => {
   if (command.kind === "add") {
     const roster = await rt.services.employees.listEmployees(rt.serviceContext(actor));
     const me = roster.find((employee) => employee.id === actor.employeeId);
-    if (!me) return undefined;
-    const { kind: _kind, ...fields } = command;
-    const result = await rt.registry.execute("create_ticket", { ...fields, assignee: me.name }, ctx);
+    // Someone else's task only when the name is a real teammate ("Jamie" → Jamie Fox); otherwise the model asks.
+    const named = command.assignee?.toLowerCase();
+    const owner = named
+      ? roster.filter((e) => e.name.toLowerCase() === named || e.name.toLowerCase().split(/\s+/)[0] === named)
+      : me ? [me] : [];
+    if (owner.length !== 1) return undefined;
+    const { kind: _kind, assignee: _assignee, ...fields } = command;
+    const result = await rt.registry.execute("create_ticket", { ...fields, assignee: owner[0].name }, ctx);
     if (!result.ok) return failed(result);
     return { reply: taskSaved("create_ticket", result.output as Parameters<typeof taskSaved>[1], voice), toolResult: result };
   }
@@ -173,7 +196,19 @@ const taskWrite: Route = async (turn) => {
     const mentioned = (turn.assistantTexts ?? []).flatMap((reply) => [...reply.matchAll(/#(\d+)\b/g)].map((m) => Number(m[1])));
     const lastId = [...mentioned].reverse().find((id) => open.some((ticket) => ticket.id === id));
     matches = lastId ? open.filter((ticket) => ticket.id === lastId) : open.length === 1 ? open : [];
-  } else matches = bestMatches(target.words, open);
+  } else matches = bestMatches(target.words, command.kind === "check" ? all : open);
+
+  if (command.kind === "check") {
+    // Only answer from a matching task. "did I tell you about …" and the like go to the model.
+    if (matches.length !== 1) return undefined;
+    const [ticket] = matches;
+    return { reply: ticket.status === "done"
+      ? `Yep, you checked off “${ticket.title}” already.`
+      : `Not yet. “${ticket.title}” is still on ${ticket.assigneeEmployeeId === actor.employeeId ? "your" : `${firstName(ticket.assignee)}’s`} list${due(ticket, today)} (#${ticket.id}).` };
+  }
+  if (command.kind === "drop" && !matches.length && "words" in target) {
+    return { reply: `There’s nothing like “${target.words}” on your list, so there’s nothing to remove.` };
+  }
 
   if (!matches.length) {
     if ("id" in target) return { reply: `I couldn’t find task #${target.id} on your list.` };
@@ -188,11 +223,12 @@ const taskWrite: Route = async (turn) => {
     return { reply: ["Which one?", ...matches.slice(0, 5).map((ticket) => `• ${ticket.title} #${ticket.id}`)].join("\n") };
   }
   const [ticket] = matches;
-  const change = command.kind === "done"
+  const change = command.kind === "done" || command.kind === "drop"
     ? { ticketId: ticket.id, status: "done" }
     : { ticketId: ticket.id, dueDate: command.dueDate, ...(command.dueTime ? { dueTime: command.dueTime } : {}) };
   const result = await rt.registry.execute("update_ticket", change, ctx);
   if (!result.ok) return failed(result);
+  if (command.kind === "drop") return { reply: `Okay, took “${ticket.title}” off your list.`, toolResult: result };
   return { reply: taskSaved("update_ticket", result.output as Parameters<typeof taskSaved>[1], voice), toolResult: result };
 };
 
@@ -201,8 +237,13 @@ const teamSchedule: Route = async (turn) => {
   const listedTeam = parseTeam(text);
   if (listedTeam) store.saveTeam(listedTeam);
   const team = listedTeam ?? store.team();
+  // Days off or "I can cover" only make sense for a schedule (live 2026-12-13).
+  const plansShifts = (t: string) => listedTeam ? (() => {
+    const plan = planTeamSchedule(t, listedTeam, profile, rt.clock());
+    return plan.off.size > 0 || plan.only.size > 0 || plan.managerCovers;
+  })() : false;
   const wantsSchedule = listedTeam
-    ? mentionsSchedule(text) || priorUserTexts.slice(-3).some(mentionsSchedule)
+    ? mentionsSchedule(text) || priorUserTexts.slice(-3).some(mentionsSchedule) || plansShifts(text)
     : asksForSchedule(text);
   if (listedTeam && !wantsSchedule) {
     return { reply: `Got it, your team is ${join(listedTeam)}. Whenever you want a schedule, just tell me who’s off which days.` };
@@ -218,6 +259,55 @@ const teamSchedule: Route = async (turn) => {
   const output = result.output as ScheduleResult;
   if (plan.managerCovers && output.draftId != null) store.markCovered(output.draftId);
   return { reply: teamScheduleReply(plan, { id: output.draftId, result: output }), toolResult: result };
+};
+
+// "our phone number is 310-555-0199, update that", "change our address to 9 Elm St": the change is built in code
+// from the stored location and waits for CONFIRM, like every profile edit (live 2026-12-13: the model rewrote
+// the whole profile and the save failed).
+const CONTACT = /^(?:(?:hey|ok(?:ay)?|so|fyi|also|btw)[,\s]+)*(?:(?:our|the|my)\s+(?:business\s+|company\s+|new\s+|main\s+)*(phone(?: number)?|number|address)\s+(?:is(?: now)?|changed to|should be|will be)|(?:please\s+)?(?:update|change|set)\s+(?:our|the|my)\s+(?:business\s+|company\s+)?(phone(?: number)?|number|address)\s+to)\s+(.+?)(?:\s*[,.;]?\s*(?:(?:please\s+)?(?:update|change|save|fix) (?:that|it|this)|thanks?|thx)(?: please)?)?[.!]*$/i;
+
+const contactUpdate: Route = async ({ rt, actor, profile, text }) => {
+  const match = CONTACT.exec(text.trim());
+  if (!match || !rt.registry.isAllowed("update_company_profile", actor, SESSION_ID)) return undefined;
+  const field = /address/i.test(match[1] ?? match[2]) ? "address" : "phone";
+  const value = match[3].trim();
+  if (field === "phone" && (value.replace(/\D/g, "").length < 7 || !/^[+()\d\s.-]+(?:\s*(?:x|ext\.?)\s*\d+)?$/i.test(value))) return undefined;
+  // "the address is wrong" is not an address: a street address has a number and a word.
+  if (field === "address" && !(/\d/.test(value) && /[a-z]{2,}/i.test(value) && value.length >= 8)) return undefined;
+  const [first, ...rest] = profile.locations ?? [];
+  const location = first ? { ...first, [field]: value } : field === "address" ? { name: profile.businessName, address: value } : undefined;
+  if (!location) return { reply: "I don’t have a location on file to attach that number to yet. What’s the address?" };
+  const proposal: Proposal = {
+    token: randomBytes(4).toString("hex").toUpperCase(), tool: "update_company_profile",
+    args: { locations: [location, ...rest] }, now: rt.clock().toISOString(),
+    conversation: { userMessage: text, priorUserMessages: [] },
+  };
+  const before = first?.[field];
+  return {
+    reply: `Change our ${field === "phone" ? "phone number" : "address"}${before ? ` from ${before}` : ""} to ${value}?\n` +
+      `This changes what I tell everyone, so reply CONFIRM ${proposal.token} to save it (good for 15 minutes).`,
+    proposal,
+  };
+};
+
+// "what can you do?", "help": what's actually switched on, in plain words (live 2026-12-13: the model
+// listed tool names and left out documents, sheets and email).
+const CAPABILITIES = /^(?:(?:hey|so|ok(?:ay)?)[,\s]+)*(?:what (?:can|do) you do|what (?:are you|r u) (?:able to do|for|good at)|what can (?:i|we) (?:ask|text) you(?: to do)?|help|how do (?:i|you) (?:use|work)(?: (?:this|you))?|what are your (?:features|capabilities)|what all can you do)[?!. ]*$/i;
+
+const capabilities: Route = async ({ rt, actor, text }) => {
+  if (!CAPABILITIES.test(text.trim())) return undefined;
+  const has = (tool: string) => rt.registry.isAllowed(tool, actor, SESSION_ID) && rt.registry.isAvailable(tool);
+  return { reply: [
+    "Here’s what I can do:",
+    "• Tasks: “remind me to call the Lees Friday at 4”, “Jamie needs to order markers”, “done with the markers”",
+    "• Schedules: “make next week’s schedule”, “who’s working Tuesday?”, “Maya is off Thursday”",
+    "• Company info: hours, prices and policies (“what’s our cancellation policy?”)",
+    ...(has("create_document") ? ["• Documents: “make a one-page PDF onboarding guide”. I’ll send the file here"] : []),
+    ...(has("sheet_create") ? ["• Spreadsheets: “make a payments sheet…”, “add Sam, 120, unpaid”, “how much is unpaid?”"] : []),
+    ...(has("email_draft") ? ["• Email: I draft it, and nothing sends until you reply APPROVE"] : []),
+    ...(has("research") ? ["• Look things up online: “when is the next SAT date?”"] : []),
+    "• Math and dates: “what’s 15% of 2,400?”, “how many weeks until June 1?”",
+  ].join("\n") };
 };
 
 const appointment: Route = async ({ text }) => isAppointmentRequest(text)
@@ -260,16 +350,68 @@ function wantedFile(text: string, files: ArtifactRef[]): ArtifactRef | undefined
   return files.find(match);
 }
 
-const shareFile: Route = async ({ rt, actor, text }) => {
+// "try again" / "didn't get it" right after a file went out: send the same file again (live 2026-12-13).
+const RESEND = /^(?:(?:hm+|hmm|uh|um|ok|nope|no|sorry)[,.!\s]+)*(?:try (?:that |it )?again|again|resend(?: it)?|send (?:it |that )?again|i didn['’]?t (?:get|receive|see) (?:it|that|the (?:file|pdf|doc))|(?:it|that|the file) didn['’]?t (?:come through|send|arrive|work|go through)|nothing came through|didn['’]?t come through|not received)[.!?]*$/i;
+const FILE_REPLY = /^(?:Here['’]s \S|Created .+ ✅|Created .+ and verified it opens|Saved .+\.(?:csv|xlsx|pdf|docx|md|txt)\b)/im;
+
+const shareFile: Route = async ({ rt, actor, text, lastAssistantText }) => {
   const workspace = rt.business?.workspace;
-  if (!workspace || !asksForFile(text) || !canReadArtifacts(rt, actor, SESSION_ID, "file_read")) return undefined;
-  const file = wantedFile(text, workspace.list(actor));
+  const resend = RESEND.test(text.trim()) && FILE_REPLY.test(lastAssistantText ?? "");
+  if (!workspace || !(resend || asksForFile(text)) || !canReadArtifacts(rt, actor, SESSION_ID, "file_read")) return undefined;
+  const file = resend ? workspace.list(actor)[0] : wantedFile(text, workspace.list(actor));
   if (!file) return { reply: "I don't have a file like that yet. Ask me to make one, like \"make a PDF report of my open tasks\"." };
   return { reply: `Here's ${file.name}.`, attachments: [{ id: file.id, name: file.name, mimeType: file.mimeType }] };
 };
 
-const EXACT_ROUTES: Route[] = [businessApproval, confirmation, shareFile, preference];
-const LEGACY_ROUTES: Route[] = [taskRead, scheduleRead, taskWrite, teamSchedule, appointment, acknowledgement];
+// "send it" / "go ahead and send" right after a draft: request approval for that draft (live 2026-12-13).
+const SEND_DRAFT = /^(?:(?:ok(?:ay)?|yes|yeah|yep|sure|cool|great|perfect|looks good)[,!.\s]+)?(?:(?:go ahead and|please|pls|you can)\s+)?send (?:it|that|this|the (?:email|draft|e-?mail))(?:\s+(?:out|now|off|please|pls))*[.!]*$/i;
+const DRAFT_REPLY = /\b(?:Drafted this email|Saved email draft|email draft)\b/i;
+
+const sendDraft: Route = async (turn) => {
+  const { rt, text, lastAssistantText } = turn;
+  if (!rt.config.business?.enabled || !SEND_DRAFT.test(text.trim()) || !DRAFT_REPLY.test(lastAssistantText ?? "")) return undefined;
+  if (!rt.registry.isAllowed("email_send", turn.actor, SESSION_ID)) return undefined;
+  const drafts = await rt.registry.execute("email_drafts", {}, directContext(turn));
+  const latest = drafts.ok ? (drafts.output as Array<{ id: string }>)[0] : undefined;
+  if (!latest) return { reply: "I can’t find that draft anymore. Ask me to draft it again?" };
+  const result = await rt.registry.execute("email_send", { draftId: latest.id }, {
+    ...directContext(turn), idempotencyKey: `photon-send:${turn.id}`,
+    conversation: { userMessage: text, priorUserMessages: turn.priorUserTexts.slice(-3), lastAssistantMessage: lastAssistantText },
+  });
+  return { reply: tidyReceipts(renderToolOutcome(result)), status: result.ok || result.status === "awaiting_approval" ? "completed" : "failed", toolResult: result };
+};
+
+/**
+ * "what was the first thing I asked you today?" (live 2026-12-13, long conversation: the model named a recent
+ * question instead). Answered from the stored, timestamped transcript.
+ */
+const RECALL = /^(?:so\s+|and\s+|hey\s+|wait\s+)?(?:what(?:['’]s| was| were| is)? (?:the )?(first|last|previous|latest) (?:thing|question|message|text|request)s? (?:i |that i )?(?:asked|said|sent|texted|told|wanted)(?: (?:you|for))?|what did i (?:ask|say|text|send)(?: you)? (first|last))(?: (today|yesterday|this morning))?\s*\??$/i;
+
+async function conversationRecall(turn: Turn): Promise<RouteResult | undefined> {
+  const match = RECALL.exec(turn.text.trim());
+  const memory = turn.rt.memory;
+  if (!match || !memory) return undefined;
+  const which = (match[1] ?? match[2]).toLowerCase();
+  const when = match[3]?.toLowerCase();
+  const tz = turn.profile.timezone;
+  const today = dateInTimezone(turn.rt.clock(), tz);
+  const day = when === "yesterday" ? dateInTimezone(new Date(turn.rt.clock().getTime() - 86_400_000), tz) : today;
+  const mine = memory.transcript.list(turn.actor.companyId, PHOTON_MANAGER_CHANNEL, { limit: 1000 })
+    .filter((m) => m.senderKind === "person" && m.senderUserId === turn.actor.userId && m.text.trim() &&
+      m.messageId !== sourceId(turn.messageId));
+  const pool = which === "first" || when ? mine.filter((m) => dateInTimezone(new Date(m.sentAt), tz) === day) : mine;
+  const label = when === "yesterday" ? "yesterday" : which === "first" ? "today" : "";
+  if (!pool.length) {
+    return { reply: when !== "yesterday" && (which === "first" || when) ? "This is your first text today." : `I don’t have any texts from you ${label || "before this"}.` };
+  }
+  const pick = which === "first" ? pool[0] : pool.at(-1)!;
+  const quote = pick.text.trim().replace(/\s+/g, " ");
+  const clipped = quote.length > 300 ? `${quote.slice(0, 299)}…` : quote;
+  return { reply: `Your ${which === "first" ? "first" : "last"} text${label ? ` ${label}` : ""} was “${clipped}”` };
+}
+
+const EXACT_ROUTES: Route[] = [businessApproval, confirmation, sendDraft, shareFile, preference];
+const LEGACY_ROUTES: Route[] = [conversationRecall, capabilities, contactUpdate, taskRead, skillRead, scheduleRead, taskWrite, teamSchedule, appointment, acknowledgement];
 const EXPLICIT_TASK = /^(?:(?:please|hey|also)[,\s]+)*(?:(?:can|could|would|will) you\s+)?(?:remind me\b|(?:add|create|make|set|put)\s+(?:(?:a|an|another|new)\s+)*(?:task|ticket|reminder|to-?do)\b|(?:task|ticket|reminder|to-?do)\s*[:\-–])/i;
 
 function requestsBusinessWorkflow({ rt, text }: Turn): boolean {

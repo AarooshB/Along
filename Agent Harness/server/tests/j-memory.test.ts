@@ -453,7 +453,8 @@ describe("J Photon manager preferences", () => {
       expect(prompt).toContain("Earlier in this conversation");
       expect(prompt).toContain(oldText);
       expect(prompt).not.toContain(question);
-      expect(model.requests[0].messages.slice(1).some((message) => message.content.includes(oldText))).toBe(false);
+      // Not replayed verbatim; older turns reach the model only folded (digest, or the shortened earlier-turns note).
+      expect(model.requests[0].messages.slice(1).some((message) => message.role !== "system" && message.content.includes(oldText))).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

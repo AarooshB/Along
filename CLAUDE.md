@@ -81,3 +81,18 @@ Each project has its own guide. Follow it when you edit:
 - 2026-12-01: `reliability-autonomy` sends created documents and spreadsheets to the iPhone as Photon
   attachments, and "send it here" re-sends the latest file. `./launch.sh` and these docs were added to
   every branch.
+- 2026-12-13: local live testing. `npx tsx scripts/live-manager.ts bench/live-manager/conversations.json`
+  (in `Agent Harness/`) texts the real model through the manager app on a throwaway database. It never
+  touches the iPhone thread. See `Agent Harness/bench/live-manager/README.md`. Run it before handing the owner texts.
+  Fixed from that run, each with a regression test: quoted texts, leaked guard text, follow-up due dates
+  ("for next week"), tasks for teammates ("Jamie needs to…", "have jordan…"), "jot down", "did I … yet?",
+  "never mind …", made-up task titles, someone's tasks/shifts ("what does jamie have", "when is maya working"),
+  "who can tutor science", one day's hours, team texts with days off, sheet row follow-ups, email with no
+  address, "send it" → approval, bare APPROVE/CANCEL, "try again" resends a file, phone/address changes
+  (CONFIRM), "what can you do", holidays and "weeks until", web for exam dates/books, receipts without ids,
+  and an unparseable tool call no longer fails the turn.
+- 2026-12-13: long conversations. The model now sees the last 8 turns word for word, old tool output as a
+  placeholder, and older turns folded into a short "Earlier in this conversation" note written by code (not the
+  model). 240 messages are stored. See `Agent Harness/docs/manager-conversation.md` → *Long conversations*.
+  Also: "how much is unpaid?" filters the Paid column in code, and "what was the first thing I asked you today?"
+  is answered from the transcript. Test it with `bench/live-manager/long.json`.

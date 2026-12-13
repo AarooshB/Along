@@ -98,7 +98,7 @@ export function createCompanyProfileTools(service: CompanyProfileService, opts: 
         if (Object.values(patch).every((v) => v === undefined)) {
           throw new ToolInputError("Nothing new to save: every value sent is already in the profile.");
         }
-        assertPatchGrounded(patch, ctx);
+        assertPatchGrounded(patch, ctx, current);
       }
       const profile = await service.updateCompanyProfile(serviceCtx(ctx), patch);
       return { updatedFields: Object.keys(patch).filter((k) => patch[k as keyof CompanyProfilePatch] !== undefined), profile };
@@ -128,12 +128,20 @@ export function createCompanyProfileTools(service: CompanyProfileService, opts: 
  * time in operating hours must have been mentioned. Model-drafted policies the
  * user never stated are rejected, so they can't become "verified" facts.
  */
-export function assertPatchGrounded(patch: CompanyProfilePatch, ctx: ToolContext): void {
+export function assertPatchGrounded(patch: CompanyProfilePatch, ctx: ToolContext, current?: CompanyProfile | null): void {
   const text = userAuthoredText(ctx);
   const numbers = new Set(numericFacts(text));
   const problems: string[] = [];
+  // A value that is already stored is not a new fact: changing only the phone resends the location's
+  // existing name and address (live 2026-12-13).
+  const stored = new Set([
+    ...(current?.locations ?? []).flatMap((l) => [l.name, l.address, l.phone ?? ""]),
+    ...(current?.companyPolicies ?? []).map((p) => p.details),
+    ...(current?.relevantBusinessInformation ?? []).map((i) => i.details),
+    current?.businessName ?? "", current?.businessType ?? "", current?.description ?? "",
+  ].filter(Boolean).map((v) => v.trim()));
   const check = (label: string, value: string | null | undefined) => {
-    if (value && (groundedShare(value, text) < 0.6 || numericFacts(value).some((number) => !numbers.has(number)))) {
+    if (value && !stored.has(value.trim()) && (groundedShare(value, text) < 0.6 || numericFacts(value).some((number) => !numbers.has(number)))) {
       problems.push(`${label} ("${value.slice(0, 80)}")`);
     }
   };

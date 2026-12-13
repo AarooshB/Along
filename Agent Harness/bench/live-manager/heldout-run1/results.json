@@ -1,0 +1,659 @@
+[
+  {
+    "id": "h-tasks-1",
+    "texts": [
+      "gotta renew the insurance by the 20th",
+      "remind me to text the Patels about makeup sessions monday at 3",
+      "whats on my plate",
+      "push the Patels one to tuesday",
+      "finished the insurance"
+    ],
+    "turns": [
+      {
+        "text": "gotta renew the insurance by the 20th",
+        "reply": "Added “Renew the insurance by the 20th” to your list (#1).",
+        "status": "completed",
+        "ms": 30,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      },
+      {
+        "text": "remind me to text the Patels about makeup sessions monday at 3",
+        "reply": "Done. “Text the Patels about makeup sessions” is on your list for tomorrow at 3pm (#2).",
+        "status": "completed",
+        "ms": 7,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      },
+      {
+        "text": "whats on my plate",
+        "reply": "You’ve got two items on your plate: renewing the insurance by the 20th and texting the Patels about Monday's makeup sessions. Want me to add anything else?",
+        "status": "completed",
+        "ms": 1145,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      },
+      {
+        "text": "push the Patels one to tuesday",
+        "reply": "Moved “Text the Patels about makeup sessions” to Tue at 3pm.",
+        "status": "completed",
+        "ms": 11,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      },
+      {
+        "text": "finished the insurance",
+        "reply": "Done, “Renew the insurance by the 20th” is off your list.",
+        "status": "completed",
+        "ms": 9,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      }
+    ]
+  },
+  {
+    "id": "h-tasks-2",
+    "texts": [
+      "tell jordan to prep the SAT packets by thursday",
+      "anything open for jordan?",
+      "make it wednesday instead",
+      "did jordan prep the packets yet?"
+    ],
+    "turns": [
+      {
+        "text": "tell jordan to prep the SAT packets by thursday",
+        "reply": "Added “Prep the packets by thursday” for Jordan for Sat (#1).",
+        "status": "completed",
+        "ms": 6,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      },
+      {
+        "text": "anything open for jordan?",
+        "reply": "Tutor availability: Tutors provide their weekly availability. (Assumed: availability for the next week is due by Friday.)",
+        "status": "completed",
+        "ms": 2101,
+        "tools": [
+          "get_company_profile"
+        ],
+        "failed": [],
+        "offered": [
+          "email_read",
+          "get_company_profile",
+          "update_company_profile"
+        ],
+        "guards": [
+          "rendered a verified company lookup | model said: We don't have Jordan's specific availability on file yet. The policy just says tutors submit their weekly availability, but I don't know what it is or if they're open. Want me to ask them directly?"
+        ],
+        "files": []
+      },
+      {
+        "text": "make it wednesday instead",
+        "reply": "I can't save that change yet. You haven't confirmed the new deadline. Would you like me to update the policy to say \"Availability for the next week is due by Wednesday\"?",
+        "status": "completed",
+        "ms": 2930,
+        "tools": [
+          "update_company_profile"
+        ],
+        "failed": [
+          "update_company_profile: validation_error: Invalid arguments for \"update_company_profile\": These values were not stated by the user, so they cannot be saved as company facts: policy \"Tutor availability p"
+        ],
+        "offered": [
+          "get_company_profile",
+          "generate_schedule",
+          "update_company_profile"
+        ],
+        "guards": [],
+        "files": []
+      },
+      {
+        "text": "did jordan prep the packets yet?",
+        "reply": "I don't have information on whether Jordan has already started or completed the packet preparation. That detail isn't in our records yet.",
+        "status": "completed",
+        "ms": 1070,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      }
+    ]
+  },
+  {
+    "id": "h-tasks-3",
+    "texts": [
+      "note down: order printer ink",
+      "for this weekend",
+      "forget about the printer ink"
+    ],
+    "turns": [
+      {
+        "text": "note down: order printer ink",
+        "reply": "Added “Order printer ink” to your list (#1).",
+        "status": "completed",
+        "ms": 10,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      },
+      {
+        "text": "for this weekend",
+        "reply": "Moved “Order printer ink” to Sat.",
+        "status": "completed",
+        "ms": 5,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      },
+      {
+        "text": "forget about the printer ink",
+        "reply": "Okay, took “Order printer ink” off your list.",
+        "status": "completed",
+        "ms": 4,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      }
+    ]
+  },
+  {
+    "id": "h-schedule",
+    "texts": [
+      "can you put together next week's schedule",
+      "is priya working thursday?",
+      "what about friday, who's in?"
+    ],
+    "turns": [
+      {
+        "text": "can you put together next week's schedule",
+        "reply": "Here’s the schedule, Mon 12/14 to Sun 12/20:\nMon 12/14 3–9pm Weekday sessions: Jordan Kim, Noah Williams, Priya Shah and Emma Chen\nTue 12/15 3–9pm Weekday sessions: Maya Patel, Jordan Kim, Priya Shah and Lucas Rivera\nWed 12/16 3–9pm Weekday sessions: Ethan Brooks, Jordan Kim, Emma Chen and Maya Patel\nThu 12/17 3–9pm Weekday sessions: Lucas Rivera, Noah Williams, Priya Shah and Ava Johnson\nFri 12/18 3–9pm Weekday sessions: Ava Johnson, Noah Williams, Emma Chen and Maya Patel\nSat 12/19 9am–5pm Weekend sessions: Ava Johnson, Emma Chen and Ethan Brooks\nSun 12/20 9am–5pm Weekend sessions: Lucas Rivera, Ava Johnson and Ethan Brooks\nSaved ✅ Tell me if anyone’s off and I’ll redo it.",
+        "status": "completed",
+        "ms": 3863,
+        "tools": [
+          "generate_schedule"
+        ],
+        "failed": [],
+        "offered": [
+          "generate_schedule",
+          "get_schedule",
+          "validate_schedule",
+          "schedule_from_messages"
+        ],
+        "guards": [
+          "rendered the saved staffing draft | model said: I've put together next week's schedule. It's saved as draft #1 and looks complete with all required positions covered. The total hours scheduled is 168, matching the requirements. Would you like me to"
+        ],
+        "files": []
+      },
+      {
+        "text": "is priya working thursday?",
+        "reply": "Thu 12/17:\n• 3–9pm Weekday sessions: Lucas Rivera, Noah Williams, Priya Shah and Ava Johnson",
+        "status": "completed",
+        "ms": 7,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      },
+      {
+        "text": "what about friday, who's in?",
+        "reply": "Fri 12/18:\n• 3–9pm Weekday sessions: Ava Johnson, Noah Williams, Emma Chen and Maya Patel",
+        "status": "completed",
+        "ms": 3,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      }
+    ]
+  },
+  {
+    "id": "h-profile",
+    "texts": [
+      "what's the address",
+      "do we offer group sessions?",
+      "what time do we close on sunday",
+      "how much is SAT prep"
+    ],
+    "turns": [
+      {
+        "text": "what's the address",
+        "reply": "Crunch Tutor center (assumed placeholder): 123 Example Street, Los Angeles, CA 90000 (placeholder), phone (555) 010-2400",
+        "status": "completed",
+        "ms": 1503,
+        "tools": [
+          "get_company_profile"
+        ],
+        "failed": [],
+        "offered": [
+          "get_company_profile",
+          "update_company_profile"
+        ],
+        "guards": [
+          "rendered a verified company lookup | model said: The address is 123 Example Street, Los Angeles, CA 90000. It's a placeholder location."
+        ],
+        "files": []
+      },
+      {
+        "text": "do we offer group sessions?",
+        "reply": "Yes, we offer group tutoring at $30/hour per student. We also provide individual and small group options for math, science, English, SAT/ACT prep, and homework help.",
+        "status": "completed",
+        "ms": 1152,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      },
+      {
+        "text": "what time do we close on sunday",
+        "reply": "Sunday: open 9am–5pm.",
+        "status": "completed",
+        "ms": 751,
+        "tools": [
+          "get_company_profile"
+        ],
+        "failed": [],
+        "offered": [
+          "get_company_profile",
+          "update_company_profile"
+        ],
+        "guards": [
+          "rendered one day of the stored hours | model said: We close at 17:00 on Sunday."
+        ],
+        "files": []
+      },
+      {
+        "text": "how much is SAT prep",
+        "reply": "Pricing: Individual tutoring: $50/hour. Group tutoring: $30/hour per student. Test preparation (SAT/ACT): $65/hour.",
+        "status": "completed",
+        "ms": 1750,
+        "tools": [
+          "get_company_profile"
+        ],
+        "failed": [],
+        "offered": [
+          "calculate",
+          "sheet_list",
+          "sheet_query"
+        ],
+        "guards": [
+          "rendered a verified company lookup | model said: Test preparation (SAT/ACT) is $65/hour."
+        ],
+        "files": []
+      }
+    ]
+  },
+  {
+    "id": "h-team",
+    "texts": [
+      "who teaches english here?",
+      "who's good at test prep"
+    ],
+    "turns": [
+      {
+        "text": "who teaches english here?",
+        "reply": "Priya Shah, Emma Chen and Ava Johnson have English Here listed.",
+        "status": "completed",
+        "ms": 6,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      },
+      {
+        "text": "who's good at test prep",
+        "reply": "I don’t have anything on file about tutor expertise yet. If you tell me, I can add it to the company profile.",
+        "status": "completed",
+        "ms": 1686,
+        "tools": [
+          "get_company_profile"
+        ],
+        "failed": [],
+        "offered": [
+          "get_schedule"
+        ],
+        "guards": [
+          "rendered a verified company lookup | model said: We don't have tutor expertise listed on file yet."
+        ],
+        "files": []
+      }
+    ]
+  },
+  {
+    "id": "h-docs",
+    "texts": [
+      "throw together a one-pager on our cancellation policy for parents",
+      "didn't come through"
+    ],
+    "turns": [
+      {
+        "text": "throw together a one-pager on our cancellation policy for parents",
+        "reply": "Here's a one-pager draft for your cancellation policy:\n\n**Crunch Tutor - Session Cancellation Policy**\n\n*For Parents & Guardians*\n\n**Parent Cancellations**\n- Please cancel sessions at least 24 hours before the scheduled time\n- Late cancellations may result in session forfeiture or credit adjustment (please confirm with manager)\n\n**Tutor Cancellations**\n- If a tutor needs to cancel, the manager will arrange a substitute tutor\n- Parents will be notified of any rescheduling\n\n**Important Notes**\n- This policy applies to all tutoring sessions (online and in-person)\n- Exceptions may be made for emergencies or medical reasons\n- Please communicate cancellations via email or phone as soon as possible\n\n*Questions? Contact the manager directly.*\n\nWould you like me to save this as a document for you, or would you like to adjust anything before we do?",
+        "status": "completed",
+        "ms": 5164,
+        "tools": [
+          "file_search",
+          "file_list",
+          "get_company_profile"
+        ],
+        "failed": [],
+        "offered": [
+          "get_company_profile",
+          "update_company_profile",
+          "file_search",
+          "file_read",
+          "file_list"
+        ],
+        "guards": [],
+        "files": []
+      },
+      {
+        "text": "didn't come through",
+        "reply": "I don't have a file like that yet. Ask me to make one, like \"make a PDF report of my open tasks\".",
+        "status": "completed",
+        "ms": 6,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      }
+    ]
+  },
+  {
+    "id": "h-sheet",
+    "texts": [
+      "start an attendance tracker with Student, Date, Present",
+      "put in Leo, 12/14, yes",
+      "how many rows are in it?"
+    ],
+    "turns": [
+      {
+        "text": "start an attendance tracker with Student, Date, Present",
+        "reply": "Saved Attendance Tracker.csv.",
+        "status": "completed",
+        "ms": 2433,
+        "tools": [
+          "sheet_create"
+        ],
+        "failed": [],
+        "offered": [
+          "sheet_create",
+          "sheet_list",
+          "sheet_query"
+        ],
+        "guards": [
+          "rendered business operation receipts | model said: Done. Attendance Tracker created with columns: Student, Date, Present. Ready for entries."
+        ],
+        "files": [
+          "Attendance Tracker.csv"
+        ]
+      },
+      {
+        "text": "put in Leo, 12/14, yes",
+        "reply": "Saved Attendance Tracker.csv.",
+        "status": "completed",
+        "ms": 3521,
+        "tools": [
+          "sheet_append",
+          "sheet_append"
+        ],
+        "failed": [],
+        "offered": [
+          "sheet_append"
+        ],
+        "guards": [
+          "rendered business operation receipts | model said: Added Leo's attendance record to the tracker."
+        ],
+        "files": []
+      },
+      {
+        "text": "how many rows are in it?",
+        "reply": "There's 1 row in the Attendance Tracker.",
+        "status": "completed",
+        "ms": 2623,
+        "tools": [
+          "sheet_query"
+        ],
+        "failed": [],
+        "offered": [
+          "sheet_list",
+          "sheet_query"
+        ],
+        "guards": [],
+        "files": []
+      }
+    ]
+  },
+  {
+    "id": "h-email",
+    "texts": [
+      "write an email to the Garcias letting them know tutoring is off next Monday",
+      "it goes to garcia.family@example.com",
+      "go ahead and send it",
+      "CANCEL"
+    ],
+    "turns": [
+      {
+        "text": "write an email to the Garcias letting them know tutoring is off next Monday",
+        "reply": "Drafted this email to garcia@example.com (not sent yet):\nSubject: Tutoring Update: Next Monday is Off\nHi Garcia,\n\nJust letting you know that tutoring sessions are off next Monday (December 14). Please update your schedule accordingly.\n\nThanks,\nCrunch Tutor Team",
+        "status": "completed",
+        "ms": 5529,
+        "tools": [
+          "email_search",
+          "email_draft",
+          "email_draft"
+        ],
+        "failed": [],
+        "offered": [
+          "email_draft",
+          "email_search",
+          "generate_schedule",
+          "email_read",
+          "email_thread",
+          "email_drafts"
+        ],
+        "guards": [
+          "rendered business operation receipts | model said: Done. The email has been saved as a draft."
+        ],
+        "files": []
+      },
+      {
+        "text": "it goes to garcia.family@example.com",
+        "reply": "Drafted this email to garcia.family@example.com (not sent yet):\nSubject: Tutoring Update: Next Monday is Off\nHi Garcia,\n\nJust letting you know that tutoring sessions are off next Monday (December 14). Please update your schedule accordingly.\n\nThanks,\nCrunch Tutor Team",
+        "status": "completed",
+        "ms": 3411,
+        "tools": [
+          "email_draft"
+        ],
+        "failed": [],
+        "offered": [
+          "email_draft",
+          "email_search",
+          "email_read",
+          "email_thread",
+          "email_drafts"
+        ],
+        "guards": [
+          "rendered business operation receipts | model said: Drafted this email to garcia.family@example.com (not sent yet):\nSubject: Tutoring Update: Next Monday is Off\nHi Garcia,\n\nJust letting you know that tutoring sessions are off next Monday (December 14)."
+        ],
+        "files": []
+      },
+      {
+        "text": "go ahead and send it",
+        "reply": "Ready to send to garcia.family@example.com:\nSubject: Tutoring Update: Next Monday is Off\nHi Garcia,\n\nJust letting you know that tutoring sessions are off next Monday (December 14). Please update your schedule accordingly.\n\nThanks,\nCrunch Tutor Team\nReply APPROVE to send it or CANCEL to drop it (good for 15 minutes). Code if you have several waiting: 84CF15637CD9B8F2B7D985E50F369DAF",
+        "status": "completed",
+        "ms": 9,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      },
+      {
+        "text": "CANCEL",
+        "reply": "Okay, canceled. Nothing was sent.",
+        "status": "completed",
+        "ms": 6,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      }
+    ]
+  },
+  {
+    "id": "h-web",
+    "texts": [
+      "when are the ACT test dates in spring",
+      "what are some good apps for practicing math facts"
+    ],
+    "turns": [
+      {
+        "text": "when are the ACT test dates in spring",
+        "reply": "The spring ACT test dates for 2026-2027 are April 10 and June 12.\n\nSources: https://num8ers.com/guides/act-test-dates-2026/ , https://bornomalathebd.com/act-test-dates-2026-2027/",
+        "status": "completed",
+        "ms": 4641,
+        "tools": [
+          "research"
+        ],
+        "failed": [],
+        "offered": [
+          "research"
+        ],
+        "guards": [],
+        "files": []
+      },
+      {
+        "text": "what are some good apps for practicing math facts",
+        "reply": "Based on the research, here are some good apps for practicing math facts:\n\n1. OwlyMath - Free for addition, subtraction, and multiplication; optional one-time Plus for $4.99 [3]\n2. Reflex Math - Known for its \"fact-family approach\" that teaches relationships between numbers [5]\n3. Prodigy Math - Free to play with daily limits; memberships from about $59 a year [5]\n\nI couldn't access the full details of some sources, but these three apps appear to be well-regarded for math fact practice.\n\nSources: [3] https://escapedintelligence.com/best-math-facts-apps-for-kids , [5] https://social.prodigygame.com/4iNqAcM",
+        "status": "completed",
+        "ms": 3956,
+        "tools": [
+          "research"
+        ],
+        "failed": [],
+        "offered": [
+          "web_search",
+          "web_fetch",
+          "research"
+        ],
+        "guards": [],
+        "files": []
+      }
+    ]
+  },
+  {
+    "id": "h-dates",
+    "texts": [
+      "how many days till christmas",
+      "what's the date next friday"
+    ],
+    "turns": [
+      {
+        "text": "how many days till christmas",
+        "reply": "There are 12 days until Christmas.",
+        "status": "completed",
+        "ms": 791,
+        "tools": [
+          "date_time"
+        ],
+        "failed": [],
+        "offered": [
+          "date_time",
+          "sheet_list",
+          "sheet_query"
+        ],
+        "guards": [],
+        "files": []
+      },
+      {
+        "text": "what's the date next friday",
+        "reply": "Next Friday is December 18th, 2026.",
+        "status": "completed",
+        "ms": 2005,
+        "tools": [
+          "date_time"
+        ],
+        "failed": [],
+        "offered": [
+          "date_time",
+          "generate_schedule"
+        ],
+        "guards": [],
+        "files": []
+      }
+    ]
+  },
+  {
+    "id": "h-misc",
+    "texts": [
+      "help",
+      "our new phone number is (310) 555-0142",
+      "lol thanks"
+    ],
+    "turns": [
+      {
+        "text": "help",
+        "reply": "Here’s what I can do:\n• Tasks: “remind me to call the Lees Friday at 4”, “Jamie needs to order markers”, “done with the markers”\n• Schedules: “make next week’s schedule”, “who’s working Tuesday?”, “Maya is off Thursday”\n• Company info: hours, prices and policies (“what’s our cancellation policy?”)\n• Documents: “make a one-page PDF onboarding guide”. I’ll send the file here\n• Spreadsheets: “make a payments sheet…”, “add Sam, 120, unpaid”, “how much is unpaid?”\n• Email: I draft it, and nothing sends until you reply APPROVE\n• Look things up online: “when is the next SAT date?”\n• Math and dates: “what’s 15% of 2,400?”, “how many weeks until June 1?”",
+        "status": "completed",
+        "ms": 5,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      },
+      {
+        "text": "our new phone number is (310) 555-0142",
+        "reply": "Change our phone number from (555) 010-2400 to (310) 555-0142?\nThis changes what I tell everyone, so reply CONFIRM 422AAAD1 to save it (good for 15 minutes).",
+        "status": "completed",
+        "ms": 5,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      },
+      {
+        "text": "lol thanks",
+        "reply": "No worries!",
+        "status": "completed",
+        "ms": 846,
+        "tools": [],
+        "failed": [],
+        "offered": [],
+        "guards": [],
+        "files": []
+      }
+    ]
+  }
+]

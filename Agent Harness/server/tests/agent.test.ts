@@ -261,3 +261,77 @@ describe("trimHistory", () => {
     expect(trimHistory(h, 10)).toHaveLength(6);
   });
 });
+
+describe("unparseable tool calls (live 2026-12-13)", () => {
+  it("answers once without tools instead of failing the turn", async () => {
+    const { LLMError } = await import("../src/harness/types");
+    const { harness, llm } = setup([
+      () => { throw new LLMError("The model produced a tool call that Ollama could not parse, twice (Ollama 500: XML syntax error).", true); },
+      (req) => { expect(req.tools ?? []).toEqual([]); return say("It's about 24 weeks away."); },
+    ]);
+    const r = await harness.handleMessage(turn("parse", "how many weeks until june 1"));
+    expect(r.reply).toBe("It's about 24 weeks away.");
+    expect(llm.callCount).toBe(2);
+  });
+});
+
+describe("long conversations (2026-12-13)", () => {
+  it("keeps recent turns verbatim, masks old tool output and folds older turns into a note", async () => {
+    const { shapeHistory, OMITTED_RESULT } = await import("../src/harness/contextBudget");
+    const history: ChatMessage[] = [];
+    for (let i = 1; i <= 12; i++) {
+      history.push({ role: "user", content: `question ${i}` });
+      history.push({ role: "assistant", content: "", toolCalls: [{ id: `c${i}`, name: "get_weather", arguments: { city: "X" } }] });
+      history.push({ role: "tool", toolCallId: `c${i}`, toolName: "get_weather", content: `{"forecast":"big result ${i}"}` });
+      history.push({ role: "assistant", content: `answer ${i}` });
+    }
+    const { recent, earlier } = shapeHistory(history, { verbatimTurns: 8, toolTurns: 2 });
+    expect(recent[0]).toEqual({ role: "user", content: "question 5" });
+    const tools = recent.filter((m) => m.role === "tool").map((m) => m.content);
+    expect(tools.slice(0, 6).every((c) => c === OMITTED_RESULT)).toBe(true);
+    expect(tools.slice(6)).toEqual(['{"forecast":"big result 11"}', '{"forecast":"big result 12"}']);
+    expect(earlier).toContain("you: question 1\nme: answer 1");
+    expect(earlier).toContain("you: question 4\nme: answer 4");
+    expect(earlier).not.toContain("question 5");
+    expect(earlier).not.toContain("big result");
+  });
+
+  it("keeps how the conversation started when the note is full", async () => {
+    const { shapeHistory } = await import("../src/harness/contextBudget");
+    const history: ChatMessage[] = Array.from({ length: 80 }, (_, i) => [
+      { role: "user" as const, content: `message number ${i} ${"x".repeat(100)}` },
+      { role: "assistant" as const, content: `reply ${i}` },
+    ]).flat();
+    const { earlier } = shapeHistory(history, { earlierChars: 1500 });
+    expect(earlier).toContain("message number 0 ");
+    expect(earlier).toContain("message number 71 ");
+    expect(earlier).toMatch(/turns left out/);
+    expect(earlier!.length).toBeLessThanOrEqual(1600);
+  });
+
+  it("sends the folded note to the model as a second system message", async () => {
+    const script = Array.from({ length: 11 }, (_, i) => say(`answer ${i}`));
+    const { harness, llm } = setup(script);
+    for (let i = 0; i < 11; i++) await harness.handleMessage(turn("long", `question ${i}`));
+    const last = llm.requests.at(-1)!.messages;
+    expect(last[1].role).toBe("system");
+    expect(last[1].content).toContain("you: question 0\nme: answer 0");
+    expect(last.filter((m) => m.role === "user").map((m) => m.content)[0]).toBe("question 2");
+  });
+});
+
+describe("grounding window in long conversations (2026-12-13)", () => {
+  it("tools only treat the last 20 user messages as what the user said", async () => {
+    let seen: string[] = [];
+    const registry = new ToolRegistry().register(defineTool({
+      name: "save_note", description: "Save a note", inputSchema: z.object({ text: z.string() }),
+      execute: ({ text }, ctx) => { seen = ctx.conversation?.priorUserMessages ?? []; return { text }; },
+    }));
+    const script = [...Array.from({ length: 30 }, (_, i) => say(`ok ${i}`)), callTools(["save_note", { text: "x" }]), say("Saved.")];
+    const harness = new AgentHarness({ llm: new MockLLMClient(script), registry, buildContext: "SYSTEM", llmRetries: 0 });
+    for (let i = 0; i < 30; i++) await harness.handleMessage(turn("ground", `message ${i}`));
+    await harness.handleMessage(turn("ground", "save a note"));
+    expect(seen).toHaveLength(20);
+    expect(seen[0]).toBe("message 10");
+  });
+});

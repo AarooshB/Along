@@ -202,8 +202,10 @@ describe("business manager conversation", () => {
     expect(request.status).toBe(200);
     expect(request.body.reply).toContain(args.to);
     expect(request.body.reply).not.toContain("I've sent");
-    const command = request.body.reply.match(/\bAPPROVE [A-F0-9]{32}\b/)?.[0];
-    expect(command).toBeDefined();
+    expect(request.body.reply).toMatch(/Reply APPROVE to send it or CANCEL to drop it/);
+    const code = request.body.reply.match(/\b[A-F0-9]{32}\b/)?.[0];
+    expect(code).toBeDefined();
+    const command = `APPROVE ${code}`;
     expect(execute).not.toHaveBeenCalled();
     expect(await rt.services.tickets.listTickets(rt.serviceContext(await rt.resolveActor(connection.userId)))).toEqual([]);
     expect((await send(command!, "cross-thread", "another-thread")).status).toBe(409);
@@ -284,6 +286,164 @@ describe("business manager conversation", () => {
       expect(turn.attachments.map((a) => a.id), text).toEqual([id]);
       expect(turn.reply).toMatch(/^Here's /);
     }
+  });
+
+  // Live failure (2026-12-13): the manager wrapped the whole text in quotes. Quoted spans never count as a
+  // request, so sheet_create was not offered, and the refusal written for the model became the reply.
+  const sheetArgs = {
+    name: "Payments", format: "csv", columns: ["Student", "Amount", "Paid"],
+    rows: [["Sam", 120, "no"], ["Priya", 90, "yes"]],
+  };
+  async function managerTurn(llm: MockLLMClient, text: string) {
+    const rt = testRuntime(llm, {
+      config: { business: { ...config.business, enabled: true } },
+      companySeeds: [seedOf(COMPANIES.tutoring)], managerOnly: true, memoryAutoConsolidate: false,
+    });
+    const fetch = await serve(rt, await createManagerApp(rt, connection));
+    const response = await fetch("/api/manager/messages", {
+      method: "POST", headers: { authorization: `Bearer ${connection.apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: "manager-thread", messageId: "quoted", sender: connection.phone, text, sentAt: FIXED_NOW.toISOString() }),
+    });
+    return (await response.json()) as { reply: string; attachments: { name: string }[] };
+  }
+
+  it("treats a text wrapped entirely in quotes as the manager's own request (live 2026-12-13)", async () => {
+    const llm = new MockLLMClient([callTools(["sheet_create", sheetArgs]), say("I've created the Payments sheet. Sam still owes 120.")]);
+    const turn = await managerTurn(llm, `"Make a payments sheet with Sam 120 unpaid and Priya 90 paid, then tell me what's outstanding"`);
+    expect(llm.requests[0].tools?.map((t) => t.name)).toContain("sheet_create");
+    expect(turn.attachments.map((a) => a.name)).toEqual(["Payments.csv"]);
+  });
+
+  it("never shows the manager a refusal written for the model (live 2026-12-13)", async () => {
+    const llm = new MockLLMClient([callTools(["sheet_create", sheetArgs]), say("Done! I've created the Payments sheet.")]);
+    const turn = await managerTurn(llm, "how much do Sam and Priya owe?");
+    expect(turn.reply).not.toMatch(/not available for this request|Answer with the other tools/i);
+    expect(turn.attachments).toEqual([]);
+  });
+
+  async function managerChat(llm: MockLLMClient) {
+    const rt = testRuntime(llm, {
+      config: { business: { ...config.business, enabled: true, email: "mock" } },
+      companySeeds: [seedOf(COMPANIES.tutoring)], managerOnly: true, memoryAutoConsolidate: false,
+    });
+    const fetch = await serve(rt, await createManagerApp(rt, connection));
+    let n = 0;
+    return async (text: string) => (await (await fetch("/api/manager/messages", {
+      method: "POST", headers: { authorization: `Bearer ${connection.apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: "manager-thread", messageId: `chat-${++n}`, sender: connection.phone, text, sentAt: FIXED_NOW.toISOString() }),
+    })).json()) as { reply: string; attachments: { name: string }[] };
+  }
+  const offeredTo = (llm: MockLLMClient, i: number) => llm.requests[i].tools?.map((t) => t.name) ?? [];
+
+  it("doesn't add the same row twice in one turn when the model names the sheet two ways", async () => {
+    const llm = new MockLLMClient([
+      callTools(["sheet_create", { name: "Attendance Tracker", format: "csv", columns: ["Student", "Date", "Present"], rows: [] }]), say("Made it."),
+      callTools(["sheet_append", { workbook: "Attendance Tracker", rows: [["Leo", "12/14", "yes"]] }]),
+      callTools(["sheet_append", { workbook: "Attendance Tracker.csv", rows: [["Leo", "12/14", "yes"]] }]),
+      say("Added Leo."),
+      callTools(["sheet_query", { workbook: "Attendance Tracker", metrics: [{ column: "Student", op: "count" }] }]),
+      (req) => say(`Rows: ${/"value":(\d+)/.exec(req.messages.at(-1)!.content)?.[1]}`),
+    ]);
+    const send = await managerChat(llm);
+    await send("start an attendance tracker with Student, Date, Present");
+    await send("put in Leo, 12/14, yes");
+    expect((await send("how many rows are in the tracker sheet?")).reply).toBe("Rows: 1");
+  });
+
+  it("filters out paid rows for “how much is still unpaid?” when the model forgets (live 2026-12-13: $210, $0)", async () => {
+    const llm = new MockLLMClient([
+      callTools(["sheet_create", { name: "Student Payments", format: "csv", columns: ["Student", "Amount", "Paid"], rows: [["Sam", 120, false], ["Priya", 90, true], ["Leo", 40, "no"]] }]), say("Made it."),
+      callTools(["sheet_query", { workbook: "Student Payments", metrics: [{ column: "Amount", op: "sum" }] }]),
+      (req) => say(`Unpaid: ${/"value":(\d+)/.exec(req.messages.at(-1)!.content)?.[1]}`),
+      callTools(["sheet_query", { workbook: "Student Payments", metrics: [{ column: "Amount", op: "sum" }] }]),
+      (req) => say(`Total: ${/"value":(\d+)/.exec(req.messages.at(-1)!.content)?.[1]}`),
+    ]);
+    const send = await managerChat(llm);
+    await send("make a spreadsheet of student payments: Sam 120 unpaid, Priya 90 paid, Leo 40 unpaid");
+    expect((await send("how much is still unpaid on the payments sheet?")).reply).toBe("Unpaid: 160");
+    expect((await send("what's the total of all payments on the sheet")).reply).toBe("Total: 250");
+  });
+
+  it("offers sheet_append for “add Sam, 120, no …” right after making the sheet (live 2026-12-13)", async () => {
+    const llm = new MockLLMClient([
+      callTools(["sheet_create", { name: "Student Payments", format: "csv", columns: ["Student", "Amount", "Paid"], rows: [] }]), say("Made it."),
+      callTools(["sheet_append", { workbook: "Student Payments", rows: [["Sam", 120, "no"], ["Priya", 90, "yes"]] }]), say("Added both."),
+    ]);
+    const send = await managerChat(llm);
+    expect((await send("make a spreadsheet of student payments with columns Student, Amount, Paid")).reply).toBe("Saved Student Payments.csv.");
+    const added = await send("add Sam, 120, no and Priya, 90, yes");
+    expect(offeredTo(llm, 2)).toContain("sheet_append");
+    expect(added.reply).not.toMatch(/empty response|lost track/i);
+  });
+
+  it("keeps the model's answer after the receipt when the text also asks a question (live 2026-12-13)", async () => {
+    const llm = new MockLLMClient([callTools(["sheet_create", sheetArgs]), say("I've created the Payments sheet. Sam still owes $120.")]);
+    const send = await managerChat(llm);
+    const turn = await send("Make a payments sheet with Sam 120 unpaid and Priya 90 paid, then tell me what's outstanding");
+    expect(turn.reply).toBe("Saved Payments.csv.\nSam still owes $120.");
+  });
+
+  it("asks for a missing recipient instead of showing a validation error, then drafts from the follow-up (live #13)", async () => {
+    const llm = new MockLLMClient([
+      callTools(["email_draft", { subject: "Sessions canceled", body: "Hi, sessions are canceled this week." }]),
+      say("Who should I send it to? What's the parent's email address?"),
+      callTools(["email_draft", { to: ["parent@example.com"], subject: "Sessions canceled", body: "Hi, sessions are canceled this week." }]),
+      say("Drafted."),
+    ]);
+    const send = await managerChat(llm);
+    expect((await send("draft an email to a parent saying sessions are canceled")).reply).toBe("Who should I send it to? What's the parent's email address?");
+    const drafted = await send("send it to parent@example.com");
+    expect(offeredTo(llm, 2)).toContain("email_draft");
+    expect(drafted.reply).toMatch(/^Drafted this email to parent@example.com \(not sent yet\):/);
+    const approval = await send("send it");
+    expect(approval.reply).toMatch(/^Ready to send to parent@example.com:/);
+    expect(approval.reply).toMatch(/Reply APPROVE to send it or CANCEL to drop it/);
+    // A bare "approve" acts on the one pending send; a second one finds nothing left.
+    expect((await send("approve")).reply).toBe("Sent ✅ (this is the practice mailbox, so nothing actually went out).");
+    expect((await send("approve")).reply).toBe("There’s nothing waiting for approval right now.");
+    expect(llm.callCount).toBe(4);
+  });
+
+  it("sends the file again for “try again” right after sending it (live 2026-12-13)", async () => {
+    const llm = new MockLLMClient([
+      callTools(["create_document", { title: "Onboarding guide", format: "pdf", sections: [{ heading: "Welcome", content: "Welcome to the team." }] }]),
+      say("Done."),
+    ]);
+    const send = await managerChat(llm);
+    const made = await send("make a one page pdf onboarding guide for new tutors");
+    expect(made.attachments.map((a) => a.name)).toEqual(["onboarding-guide.pdf"]);
+    const again = await send("try again");
+    expect(again.attachments.map((a) => a.name)).toEqual(["onboarding-guide.pdf"]);
+    expect(llm.callCount).toBe(2);
+  });
+
+  it("never drafts to an address the manager didn't give (held-out live: garcia@example.com was invented)", async () => {
+    const llm = new MockLLMClient([
+      callTools(["email_draft", { to: ["garcia@example.com"], subject: "No tutoring Monday", body: "Tutoring is off next Monday." }]),
+      say("What's the Garcias' email address?"),
+    ]);
+    const send = await managerChat(llm);
+    const turn = await send("write an email to the Garcias letting them know tutoring is off next Monday");
+    expect(turn.reply).toBe("What's the Garcias' email address?");
+    const toolMessage = llm.requests[1].messages.find((m) => m.role === "tool");
+    expect(toolMessage?.content).toMatch(/was not given by the user/);
+  });
+
+  it("bare APPROVE / CANCEL act only when exactly one action is waiting", async () => {
+    const llm = new MockLLMClient([
+      callTools(["email_draft", { to: ["a@example.com"], subject: "One", body: "First." }]), say("Drafted."),
+      callTools(["email_draft", { to: ["b@example.com"], subject: "Two", body: "Second." }]), say("Drafted."),
+    ]);
+    const send = await managerChat(llm);
+    await send("draft an email to a@example.com saying first");
+    await send("send it");
+    await send("draft an email to b@example.com saying second");
+    await send("send it");
+    expect((await send("approve")).reply).toBe("You have 2 actions waiting. Reply with the code from the one you mean, like APPROVE <code>.");
+    const { parseToolApprovalCommand } = await import("../src/harness/approvalCommands");
+    expect(parseToolApprovalCommand("cancel")).toEqual({ action: "cancel" });
+    expect(parseToolApprovalCommand("don't send it")).toEqual({ action: "cancel" });
+    expect(parseToolApprovalCommand("cancel the order")).toBeUndefined();
   });
 
   it("recognizes file requests narrowly", () => {

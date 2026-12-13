@@ -6,6 +6,19 @@ export interface SelectionInput {
   companyHints?: string;
   /** Read tools whose data probe found the request's terms in this company's own data. */
   probeHits?: ReadonlySet<string>;
+  /** The user's earlier messages, oldest first (follow-up writes). */
+  priorUserTexts?: string[];
+}
+
+/** The current message asks for this write, directly or as a follow-up to the user's last two messages. */
+export function writeRequested(
+  tool: { intent?: (text: string) => boolean; followUpIntent?: (text: string, prior: string[]) => boolean },
+  text: string, priorUserTexts: string[],
+): boolean {
+  if (requestedWrite(text, tool.intent)) return true;
+  const followUp = tool.followUpIntent;
+  const prior = priorUserTexts.slice(-2);
+  return !!followUp && prior.length > 0 && requestedWrite(text, (clause) => followUp(clause, prior));
 }
 
 /** Small synonym groups let requests match the capability without naming a tool. */
@@ -47,6 +60,10 @@ function mentions(word: string, request: Set<string>): boolean {
 /** Only affirmative, user-authored action clauses can authorize a model-proposed write. */
 export function requestedWrite(text: string, intent?: (text: string) => boolean): boolean {
   if (!intent) return false;
+  // A text wrapped entirely in one pair of quotes is the user's own request (live 2026-12-13), not quoted
+  // material inside a request. Quotes inside a larger text still never authorize a write.
+  const whole = /^\s*(?:"([^"\n]+)"|“([^”]+)”)\s*$/.exec(text);
+  if (whole) text = whole[1] ?? whole[2];
   const instructions = text.replace(/```[\s\S]*?```|“[^”]*”|"[^"\n]*"|^>.*$/gm, " ")
     // "Mr. Ahmed" is one clause: abbreviation dots are not sentence ends.
     .replace(/\b(Mr|Mrs|Ms|Mx|Dr|Prof|St|Jr|Sr|vs|etc|e\.g|i\.e)\./gi, "$1");
@@ -73,7 +90,7 @@ export function rankTools(registry: ToolRegistry, eligible: string[], turn: Sele
     }
     if (isSimpleAcknowledgement(turn.text)) continue;
     const { category, keywords, business, effect } = tool.metadata;
-    const intent = business && effect !== "none" ? requestedWrite(turn.text, tool.intent) : tool.intent?.(turn.text) ?? false;
+    const intent = business && effect !== "none" ? writeRequested(tool, turn.text, turn.priorUserTexts ?? []) : tool.intent?.(turn.text) ?? false;
     // A follow-up cannot grant new write authority. Its explicit request still needs to match the tool.
     if (business && effect !== "none" && !intent) continue;
     if (business && !dynamic) {

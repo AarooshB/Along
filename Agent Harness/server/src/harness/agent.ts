@@ -4,7 +4,7 @@ import { guardReply, type ReplyGuardResult } from "./replyGuard";
 import { checkCitations, sameUrl, sourcesFromOutput, urlsIn } from "./citationGuard";
 import { InMemorySessionStore, type ProcessedMessageStore, type SessionStore } from "./sessionStore";
 import { isSimpleAcknowledgement, rankTools, requestedWrite } from "./toolSelection";
-import { budgetContext, payloadBytes } from "./contextBudget";
+import { budgetContext, payloadBytes, shapeHistory } from "./contextBudget";
 import { operationDigest } from "./executionLedger";
 import { parseToolApprovalCommand, resolveToolApproval } from "./approvalCommands";
 import { renderToolOutcome, summarizeToolResult, turnStatus } from "./outcomes";
@@ -43,6 +43,9 @@ export type ContextBuilder = (input: {
 }) => Promise<TurnContext> | TurnContext;
 
 /** A tool call the harness runs in code before the first model call. */
+/** User messages that count as "the user said it" for grounding guards. */
+const GROUNDING_TURNS = 20;
+
 export interface RoutedCall {
   name: string;
   arguments: unknown;
@@ -110,6 +113,11 @@ export interface HandleMessageInput {
   /** Persist the complete exchange in the caller's transaction. */
   saveTurn?: (result: AgentTurnResult, messages: ChatMessage[]) => void;
 }
+
+/** A sentence that reports doing something (receipts already say that, verified). */
+const SUCCESS_WORDS = /\b(?:created|saved|made|drafted|done|generated|added|exported|built|prepared|wrote|sent|attached|here(?:['’]s| is) (?:the|your))\b/i;
+/** The request also asks for information back ("…then tell me what's outstanding"). */
+const ASKS_FOR_INFO = /\b(?:tell me|let me know|what(?:['’]s| is| are)?|how (?:much|many)|which|who|show me)\b|\?\s*$/i;
 
 const FINAL_ANSWER_NUDGE =
   "You have reached the tool-call limit for this request. Do not call any more tools. " +
@@ -275,6 +283,7 @@ export class AgentHarness {
         : undefined;
       const selection = rankTools(this.registry, eligible, {
         text: userText, recentTools, companyHints: this.selectionHints?.(actor) ?? actor.companyId.replace(/[-_]/g, " "), probeHits,
+        priorUserTexts: history.filter((m) => m.role === "user").map((m) => m.content),
       }, this.dynamicToolSelection, Boolean(focus));
       let offered = selection.offered;
       let fallbackUsed = false;
@@ -310,7 +319,8 @@ export class AgentHarness {
       const conversation = {
         userMessage: userText,
         lastAssistantMessage: lastAssistant?.content,
-        priorUserMessages: history.filter((m) => m.role === "user").map((m) => m.content),
+        // Grounding checks ("did the user say this?") look at recent messages only, as before history grew.
+        priorUserMessages: history.filter((m) => m.role === "user").map((m) => m.content).slice(-GROUNDING_TURNS),
       };
       const project = (message: ChatMessage): ChatMessage =>
         message.role === "user" && this.projectUserMessage
@@ -318,11 +328,12 @@ export class AgentHarness {
           : message;
       const modelHistory = history.map(project)
         .flatMap((message) => { const seen = input.viewHistory ? input.viewHistory(message) : message; return seen ? [seen] : []; });
+      const shaped = shapeHistory(modelHistory);
       const modelUser = project(turnMessages[0]);
       const system: ChatMessage = { role: "system", content: ctx.systemPrompt };
       const buildRequest = (final = false): LLMRequest => ({
         ...budgetContext({
-          system, user: modelUser, history: modelHistory, current: turnMessages.slice(1),
+          system, user: modelUser, history: shaped.recent, earlier: shaped.earlier, current: turnMessages.slice(1),
           tools: final ? [] : this.registry.toLLMTools(actor, offered),
           bytes: this.promptBudgetBytes,
           final: final ? { role: "system", content: FINAL_ANSWER_NUDGE } : undefined,
@@ -525,7 +536,7 @@ export class AgentHarness {
             if (response.content.trim()) turnMessages.splice(-1, 0, { role: "assistant", content: response.content });
             continue;
           }
-          reply = response.content.trim() || "(The model returned an empty response.)";
+          reply = response.content.trim() || "Sorry, I lost track of that one. Can you say it another way?";
           break;
         }
 
@@ -569,17 +580,28 @@ export class AgentHarness {
 
       signal?.throwIfAborted();
       if (this.replyGuard) {
+        // A loop-guard refusal (call_limit) never ran: it has no receipt, and its text is written for the model.
         const business = toolResults.filter((result, i) => {
           const def = this.registry.get(result.tool);
-          return def?.metadata.business && def.mutating &&
+          return def?.metadata.business && def.mutating && result.errorType !== "call_limit" &&
             (result.ok || result.status === "uncertain" || result.status === "awaiting_approval" ||
               !toolResults.slice(i + 1).some((later) => later.tool === result.tool && later.ok));
         });
-        const failedReads = toolResults.filter((r, i) => !r.ok && !this.registry.get(r.tool)?.mutating &&
+        const failedReads = toolResults.filter((r, i) => !r.ok && r.errorType !== "call_limit" && !this.registry.get(r.tool)?.mutating &&
           !toolResults.slice(i + 1).some((later) => later.tool === r.tool && later.ok));
-        const selected = business.length
-          ? { reply: [...new Set([...business, ...failedReads].map(renderToolOutcome))].join("\n"), reason: "rendered business operation receipts" }
-          : input.selectReply?.(reply, toolResults);
+        // The model rejected its own malformed write and asked the user for what's missing
+        // ("I need the parent's email address…?"): that question is the answer, not the validation text.
+        const askedForDetails = business.length > 0 && business.every((r) => !r.ok && r.errorType === "validation_error") &&
+          /\?\s*$/.test(reply.trim()) && !SUCCESS_WORDS.test(reply);
+        // "make the sheet, then tell me what's outstanding": keep the model's answer after the verified receipts.
+        const answer = business.length && business.every((r) => r.ok && r.status !== "uncertain") && ASKS_FOR_INFO.test(userText)
+          ? reply.split(/(?<=[.!?])\s+|\n+/).filter((s) => s.trim() && !SUCCESS_WORDS.test(s) && !/\b(?:can(?:no|['’])?t|unable|let me know|want me to|would you like|anything else)\b/i.test(s)).join(" ")
+          : "";
+        const selected = askedForDetails
+          ? { reply, reason: "model asked for missing details" }
+          : business.length
+            ? { reply: [...new Set([...business, ...failedReads].map(renderToolOutcome)), ...(answer ? [answer] : [])].join("\n"), reason: "rendered business operation receipts" }
+            : input.selectReply?.(reply, toolResults);
         const checked = selected?.reason ? selected : this.checkToolReply?.(reply, toolResults, userText);
         const guarded = checked?.reason ? checked : guardReply(reply, toolResults, (t) => !!this.registry.get(t)?.mutating);
         if (guarded.reason) {
@@ -663,6 +685,12 @@ export class AgentHarness {
       } catch (err) {
         req.signal?.throwIfAborted();
         const retryable = (err as { retryable?: unknown })?.retryable === true;
+        // A tool call Ollama can't parse keeps failing the same way (live 2026-12-13: "how many weeks until
+        // june 1" ended the turn). Last resort: one plain-text answer with no tools, over the same context.
+        if (retryable && attempt >= this.llmRetries && req.tools?.length && /could not parse/i.test(String((err as Error)?.message))) {
+          record({ type: "llm_retry", iteration, attempt: attempt + 1, message: "Tool call unparseable; answering without tools." });
+          return await this.llm.chat({ ...req, tools: [] });
+        }
         if (!retryable || attempt >= this.llmRetries) throw err;
         record({
           type: "llm_retry",

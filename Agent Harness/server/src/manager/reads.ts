@@ -20,7 +20,7 @@ const CHANGE = /\b(?:add|assign|cancel|change|close|create|delete|draft|edit|fil
 const QUESTION_START = /^(?:(?:hey|hi|ok|okay|so|and|also|please|um)[,\s]+)*(?:what|what['’]?s|whats|which|who|who['’]?s|whos|when|how many|how['’]?s|hows|any|anything|show|list|see|view|tell me|give me|send me|pull up|let me see|can (?:you|i) (?:see|show|list|tell|pull|get|send)|could you (?:show|list|tell|pull|send)|do i|do we|is there|are there|am i|is|are|my|our|the|this|next|today|tomorrow)\b/i;
 
 // "to do" with a space only counts as a list ("what did I ask Nora to do?" is not a task-list question).
-const TASK_NOUN = /\b(?:tasks?|todos?|to-dos?|to do list|to-do list|task list|tickets?|reminders|(?:my|the|our) list)\b/i;
+const TASK_NOUN = /\b(?:tasks?|todos?|to-dos?|to do list|to-do list|task list|tickets?|reminders|(?:my|the|our) (?:list|plate))\b/i;
 const MINE = /\b(?:my|mine|i have|i['’]ve got|i got|do i|for me|on me|assigned to me)\b/i;
 const DONE = /\b(?:done|completed|finished|closed)\b/i;
 const ASSIGNEE = /\b(?:does|do|has|have|for|assigned to)\s+([a-z][a-z'’-]+(?:\s+[a-z][a-z'’-]+)?)/i;
@@ -31,7 +31,7 @@ const NOT_A_NAME = new Set([
 ]);
 
 const SCHEDULE = /\b(?:schedule[ds]?|shifts?|staffing|rota|who(?:['’]s| is| are)?\s+(?:working|on|in|tutoring|scheduled|covering)|(?:am i|is \w+|are \w+) working|working (?:today|tonight|tomorrow|on|this|next))\b/i;
-const SCHEDULE_EXCLUDE = /\b(?:appointments?|bookings?|calendar|conflicts?|valid(?:ate)?|can['’]?t|cannot|unavailable|off|only|instead|swap|again|from (?:the |these |those |my )?(?:staff )?(?:texts|messages))\b/i;
+const SCHEDULE_EXCLUDE = /\bon (?:the|our|my) (?:team|staff)\b|\b(?:can|could|knows? how to|able to) (?:tutor|teach|help with|do|cover)\b|\b(?:appointments?|bookings?|calendar|conflicts?|valid(?:ate)?|can['’]?t|cannot|unavailable|off|only|instead|swap|again|from (?:the |these |those |my )?(?:staff )?(?:texts|messages))\b/i;
 const MY_SCHEDULE = /\b(?:my|am i|i['’]m|do i|for me)\b/i;
 const DAY_NAMES: Record<string, Weekday> = {
   mon: "monday", monday: "monday", tue: "tuesday", tues: "tuesday", tuesday: "tuesday",
@@ -46,8 +46,16 @@ export interface TaskQuery {
   done: boolean;
 }
 
+// "what does jamie have", "what's on jordan's plate": someone's open tasks (live 2026-12-13).
+const PERSON_TASKS = /^(?:so\s+|and\s+)?(?:what(?:['’]s| is)? on ([a-z]+)['’]s (?:plate|list)|what (?:does|has) ([a-z]+) (?:have|got|get)(?: (?:to do|left|going on|on (?:her|his|their) (?:plate|list)))?|(?:is there )?anything (?:open|due|left|pending) for ([a-z]+)|what(?:['’]s| is) ([a-z]+) (?:working on|got going))\s*\??$/i;
+
 export function taskQuery(text: string): TaskQuery | undefined {
   const t = text.trim();
+  const person = PERSON_TASKS.exec(t);
+  if (person) {
+    const name = (person[1] ?? person[2] ?? person[3] ?? person[4]).toLowerCase();
+    if (!NOT_A_NAME.has(name)) return { mine: false, assignee: name, done: false };
+  }
   if (!TASK_NOUN.test(t) || CHANGE.test(t) || /#\s*\d/.test(t) || looksLikeThread(t)) return undefined;
   if (!QUESTION_START.test(t) && !/\?\s*$/.test(t)) return undefined;
   const mine = MINE.test(t);
@@ -59,14 +67,22 @@ export function taskQuery(text: string): TaskQuery | undefined {
 export interface ScheduleQuery {
   mine: boolean;
   day?: string;
+  /** "when is maya working", "is jordan working tuesday", "maya's shifts" */
+  person?: string;
 }
+
+const PERSON_SCHEDULE = /\b(?:when (?:is|does) ([a-z]+) (?:working|work|on)|is ([a-z]+) (?:working|on|in|scheduled)|([a-z]+)['’]s (?:shifts?|schedule|hours))\b/i;
 
 export function scheduleQuery(text: string): ScheduleQuery | undefined {
   const t = text.trim();
   if (!SCHEDULE.test(t) || SCHEDULE_EXCLUDE.test(t) || CHANGE.test(t) || looksLikeThread(t)) return undefined;
   if (!QUESTION_START.test(t) && !/\?\s*$/.test(t)) return undefined;
   const day = DAY.exec(t)?.[1]?.toLowerCase();
-  return { mine: MY_SCHEDULE.test(t), ...(day ? { day } : {}) };
+  const m = PERSON_SCHEDULE.exec(t);
+  const person = (m?.[1] ?? m?.[2] ?? m?.[3])?.toLowerCase();
+  const named = person && !NOT_A_NAME.has(person) && !DAY.test(person) && !/^(?:week|weekend|month|team|staff|company)$/.test(person) &&
+    !["my", "your", "who", "anyone", "everyone", "somebody", "someone"].includes(person) ? person : undefined;
+  return { mine: !named && MY_SCHEDULE.test(t), ...(day ? { day } : {}), ...(named ? { person: named } : {}) };
 }
 
 interface ReadDeps {
@@ -126,6 +142,22 @@ export async function answerSchedule(query: ScheduleQuery, { registry, actor, pr
   }
   const draft = result.output as ScheduleDraft;
   const today = dateInTimezone(ctx.now, profile.timezone);
+  if (query.person) {
+    const who = titleCase(query.person);
+    let id: string | undefined;
+    for (const shift of draft.result.assignments) {
+      const i = shift.employeeNames.findIndex((name) => name.toLowerCase() === query.person || name.toLowerCase().split(/\s+/)[0] === query.person);
+      if (i >= 0) { id = shift.employeeIds[i]; break; }
+    }
+    if (!id) return `${who} isn’t on the latest schedule.`;
+    if (query.day) {
+      const date = resolveDay(query.day, draft, today);
+      const shifts = draft.result.assignments.filter((s) => s.date === date && s.employeeIds.includes(id!));
+      if (shifts.length) return `Yes, ${who} works ${shortDate(date)} ${shifts.map((s) => hours(s.start, s.end)).join(" and ")}.`;
+      return staffingOn(draft, date, id, false, who);
+    }
+    return weekView(draft, id, false, who);
+  }
   const filter = query.mine ? actor.employeeId : undefined;
   if (query.mine && !filter) return "You’re not on the schedule. It only lists your team’s shifts.";
   const covered = !filter && !!managerCovers?.(draft.id);
@@ -134,7 +166,7 @@ export async function answerSchedule(query: ScheduleQuery, { registry, actor, pr
 }
 
 /** One day of a draft. Shared with the agent reply guard. */
-export function staffingOn(draft: ScheduleDraft, date: string, employeeId?: string, covered = false): string {
+export function staffingOn(draft: ScheduleDraft, date: string, employeeId?: string, covered = false, who?: string): string {
   const { result } = draft;
   const firstDay = result.weekStart ?? draft.weekStart;
   if (!firstDay) return "That schedule has no dates on it. Text “make next week’s schedule” to redo it.";
@@ -146,7 +178,7 @@ export function staffingOn(draft: ScheduleDraft, date: string, employeeId?: stri
     (!employeeId || shift.employeeIds.includes(employeeId)));
   const allGaps = employeeId ? [] : result.unfilledShifts.filter((shift) => shift.date === date);
   const gaps = covered ? [] : allGaps;
-  if (employeeId && !shifts.length) return `You’re off ${shortDate(date)}.`;
+  if (employeeId && !shifts.length) return who ? `${who} is off ${shortDate(date)}.` : `You’re off ${shortDate(date)}.`;
   if (!shifts.length && !allGaps.length) return `Nothing scheduled ${shortDate(date)}.`;
   const you = (shift: { start: string; end: string }) =>
     covered && allGaps.some((gap) => gap.start === shift.start && gap.end === shift.end) ? " + you" : "";
@@ -159,7 +191,7 @@ export function staffingOn(draft: ScheduleDraft, date: string, employeeId?: stri
   ].join("\n");
 }
 
-export function weekView(draft: Pick<ScheduleDraft, "id" | "weekStart" | "result">, employeeId?: string, covered = false): string {
+export function weekView(draft: Pick<ScheduleDraft, "id" | "weekStart" | "result">, employeeId?: string, covered = false, who?: string): string {
   const { result } = draft;
   const start = result.weekStart ?? draft.weekStart;
   const end = result.periodEnd ?? (start ? addDays(start, 6) : undefined);
@@ -167,18 +199,18 @@ export function weekView(draft: Pick<ScheduleDraft, "id" | "weekStart" | "result
   const shifts = result.assignments
     .filter((shift) => !employeeId || shift.employeeIds.includes(employeeId))
     .sort((a, b) => a.date.localeCompare(b.date) || a.start.localeCompare(b.start));
-  if (employeeId && !shifts.length) return `You don’t have any shifts ${range}.`;
+  if (employeeId && !shifts.length) return who ? `${who} has no shifts ${range}.` : `You don’t have any shifts ${range}.`;
   const gaps = employeeId || covered ? [] : result.unfilledShifts;
   const you = (shift: { date: string; start: string; end: string }) => covered &&
     result.unfilledShifts.some((gap) => gap.date === shift.date && gap.start === shift.start && gap.end === shift.end) ? " + you" : "";
   const lines = shifts.slice(0, 14).map((shift) =>
-    `${dayLabel(shift.date)} ${hours(shift.start, shift.end)}${shift.label ? ` ${shift.label}` : ""}: ${employeeId ? "you" : join(shift.employeeNames) || "nobody yet"}${you(shift)}`);
+    `${dayLabel(shift.date)} ${hours(shift.start, shift.end)}${shift.label ? ` ${shift.label}` : ""}: ${employeeId ? who ?? "you" : join(shift.employeeNames) || "nobody yet"}${you(shift)}`);
   const gapLines = gaps.slice(0, 5).map((gap) => {
     const roles = gap.missingRoles?.map((m) => `${m.required - m.assigned} ${m.role}`).join(", ");
     return `Still open: ${dayLabel(gap.date)} ${hours(gap.start, gap.end)} needs ${gap.required - gap.assigned} more${roles ? ` (${roles})` : ""}`;
   });
   return [
-    employeeId ? `Your shifts, ${range}:` : `Here’s the schedule, ${range}:`,
+    employeeId ? `${who ? `${who}’s` : "Your"} shifts, ${range}:` : `Here’s the schedule, ${range}:`,
     ...lines,
     ...(shifts.length > 14 ? [`…plus ${shifts.length - 14} more shifts.`] : []),
     ...gapLines,
@@ -210,4 +242,23 @@ function dayLabel(date: string): string {
 
 function titleCase(text: string): string {
   return text.replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+/** "who can tutor science?", "who on the team teaches math" → the skill asked about. */
+const SKILL_QUESTION = /^(?:so\s+)?who(?:['’]s| is)?(?: on (?:the|our|my) (?:team|staff))?\s+(?:can|could|is able to|knows how to|teaches|tutors|does|(?:is )?(?:good|great|best) (?:at|with)|handles)\s+(?:tutor\s+|teach\s+|do\s+|help with\s+|cover\s+)?([a-z][a-z /&+-]{1,30}?)\s*\??$/i;
+
+export function skillQuery(text: string): string | undefined {
+  return SKILL_QUESTION.exec(text.trim())?.[1]?.trim()
+    .replace(/\s+(?:here|for us|at (?:the )?(?:center|crunch(?: tutor)?)|on (?:the|our) team|right now|these days)$/i, "") || undefined;
+}
+
+/**
+ * Teammates whose listed skills match; answered from the roster, never guessed. Undefined when the word is not
+ * a skill anyone has ("who can cover Saturday?"), so the question goes on to the other routes or the model.
+ */
+export function answerSkill(skill: string, roster: Array<{ name: string; skills?: string[] }>): string | undefined {
+  const wanted = skill.toLowerCase().replace(/^(?:the\s+)?/, "");
+  const people = roster.filter((e) => (e.skills ?? []).some((s) => s.toLowerCase() === wanted || s.toLowerCase().startsWith(wanted) || wanted.startsWith(s.toLowerCase())));
+  if (!people.length) return undefined;
+  return `${join(people.map((e) => e.name))} ${people.length === 1 ? "has" : "have"} ${titleCase(skill)} listed.`;
 }

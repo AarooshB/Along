@@ -99,6 +99,11 @@ export interface ApprovalStore {
   request(record: { tool: string; input: unknown; ctx: ToolContext; summary: string }): ApprovalRequest;
   take(token: string, ctx: ToolContext): ApprovalCall | undefined;
   cancel(token: string, ctx: ToolContext): boolean;
+  /**
+   * A bare "approve" / "cancel" from the same caller in the same conversation: claims the pending action
+   * only when exactly one is waiting. `key` stands in for the token in the idempotency key.
+   */
+  takeOnly?(ctx: ToolContext, action: "approve" | "cancel"): { pending: number; call?: ApprovalCall; key?: string };
 }
 
 interface ApprovalLimits {
@@ -173,6 +178,18 @@ export class SqliteApprovalStore implements ApprovalStore {
       RETURNING payload
     `).get(tokenDigest(token), ...scope(ctx), ctx.now.getTime()) as { payload: string } | undefined;
     return row ? JSON.parse(row.payload) as ApprovalCall : undefined;
+  }
+
+  takeOnly(ctx: ToolContext, _action: "approve" | "cancel"): { pending: number; call?: ApprovalCall; key?: string } {
+    return this.db.transaction(() => {
+      const rows = this.db.prepare(`
+        SELECT token_hash AS key, payload FROM tool_approvals
+        WHERE company_id = ? AND user_id = ? AND session_id = ? AND expires_at > ?
+      `).all(...scope(ctx), ctx.now.getTime()) as Array<{ key: string; payload: string }>;
+      if (rows.length !== 1) return { pending: rows.length };
+      this.db.prepare("DELETE FROM tool_approvals WHERE token_hash = ?").run(rows[0].key);
+      return { pending: 1, call: JSON.parse(rows[0].payload) as ApprovalCall, key: rows[0].key };
+    }).immediate();
   }
 
   cancel(token: string, ctx: ToolContext): boolean {

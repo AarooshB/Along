@@ -1,0 +1,14 @@
+[
+  { "id": "h-tasks-1", "texts": ["gotta renew the insurance by the 20th", "remind me to text the Patels about makeup sessions monday at 3", "whats on my plate", "push the Patels one to tuesday", "finished the insurance"] },
+  { "id": "h-tasks-2", "texts": ["tell jordan to prep the SAT packets by thursday", "anything open for jordan?", "make it wednesday instead", "did jordan prep the packets yet?"] },
+  { "id": "h-tasks-3", "texts": ["note down: order printer ink", "for this weekend", "forget about the printer ink"] },
+  { "id": "h-schedule", "texts": ["can you put together next week's schedule", "is priya working thursday?", "what about friday, who's in?"] },
+  { "id": "h-profile", "texts": ["what's the address", "do we offer group sessions?", "what time do we close on sunday", "how much is SAT prep"] },
+  { "id": "h-team", "texts": ["who teaches english here?", "who's good at test prep"] },
+  { "id": "h-docs", "texts": ["throw together a one-pager on our cancellation policy for parents", "didn't come through"] },
+  { "id": "h-sheet", "texts": ["start an attendance tracker with Student, Date, Present", "put in Leo, 12/14, yes", "how many rows are in it?"] },
+  { "id": "h-email", "texts": ["write an email to the Garcias letting them know tutoring is off next Monday", "it goes to garcia.family@example.com", "go ahead and send it", "CANCEL"] },
+  { "id": "h-web", "texts": ["when are the ACT test dates in spring", "what are some good apps for practicing math facts"] },
+  { "id": "h-dates", "texts": ["how many days till christmas", "what's the date next friday"] },
+  { "id": "h-misc", "texts": ["help", "our new phone number is (310) 555-0142", "lol thanks"] }
+]

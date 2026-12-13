@@ -63,6 +63,24 @@ const bareSubject = (subject: string) => subject.replace(/^(?:re|fwd?):\s*/i, ""
  * A draft to one sender with that sender's subject is a reply even when the model omits replyTo.
  * Link it only when exactly one thread matches, so the draft stays in that conversation.
  */
+/**
+ * A recipient the model supplies must come from the user's own messages or the mailbox. Live 2026-12-13:
+ * "write an email to the Garcias" was drafted to an invented garcia@example.com.
+ */
+async function assertRecipientsGiven(provider: EmailProvider, input: EmailDraftInput, ctx: ToolContext): Promise<void> {
+  if (input.replyTo || !input.to?.length) return;
+  const said = [...(ctx.conversation?.priorUserMessages ?? []), ctx.conversation?.userMessage ?? ""].join("\n").toLowerCase();
+  for (const address of input.to) {
+    const a = address.toLowerCase();
+    if (said.includes(a)) continue;
+    const known = (await provider.search(a, 5, ctx)).some((mail) => mail.from.toLowerCase() === a);
+    if (!known) {
+      throw new ToolInputError(`The address ${address} was not given by the user and is not in the mailbox. ` +
+        "Do not guess addresses: ask the user for the recipient's email address.");
+    }
+  }
+}
+
 async function linkReply(provider: EmailProvider, input: EmailDraftInput, ctx: EmailContext): Promise<EmailDraftInput> {
   if (input.replyTo || input.to?.length !== 1 || !input.subject) return input;
   const sender = input.to[0].toLowerCase();
@@ -255,7 +273,13 @@ export function registerEmailTools(registry: ToolRegistry, provider: EmailProvid
     inputSchema: draftInput, outputSchema: draftSchema, allowedRoles: roles, resultKind: "email_draft", available,
     metadata: { ...common, access: "draft", effect: "local_draft", keywords: ["draft", "compose", "reply", "outreach"] },
     intent: isDraftIntent,
-    execute: async (input, ctx) => provider.createDraft(await linkReply(provider, input, ctx), ctx),
+    // "send it to parent@example.com" after "draft an email to a parent…" asked who it goes to (live 2026-12-13).
+    followUpIntent: (text, prior) => prior.some(isDraftIntent) && /[^\s@]+@[^\s@]+\.[a-z]{2,}/i.test(text) &&
+      /^\s*(?:(?:it|that)\s+(?:goes|should go)\s+to|(?:send|address|make)\s+(?:it|that)\s+(?:to|for)|to\b|for\b|[^\s@]+@)/i.test(text),
+    execute: async (input, ctx) => {
+      if (ctx.source === "agent") await assertRecipientsGiven(provider, input, ctx);
+      return provider.createDraft(await linkReply(provider, input, ctx), ctx);
+    },
     verify: async (_, draft, ctx) => {
       const saved = await provider.getDraft(draft.id, ctx);
       return canonicalJson(saved) === canonicalJson(draft)

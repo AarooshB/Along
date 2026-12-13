@@ -210,6 +210,7 @@ export function createDateTimeTool(deps: DateTimeToolDeps) {
             ...(found.time ? { time: found.time } : {}),
             label: found.label,
             days: diffDays(today, found.target),
+            weeks: Math.round((diffDays(today, found.target) / 7) * 10) / 10,
           };
         }
         case "hours": {

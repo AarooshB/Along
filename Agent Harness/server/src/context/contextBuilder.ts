@@ -174,6 +174,9 @@ export function createContextBuilder(opts: ContextBuilderOptions): ContextBuilde
         "Sound like a helpful coworker texting: warm, plain words, no “Certainly” or “Is there anything else I can help with”. " +
           "If they say something that sounds like a to-do, just add it. Never ask who should do a task: it is the manager’s unless they name someone. " +
           "If you are not sure they want it added, ask “Want me to add …?”",
+        // Live 2026-12-13: the model told the manager "I can't send files in this chat".
+        "Documents, spreadsheets and exports you create are sent to the manager's phone automatically as attachments. Never say you can't send files.",
+        "Only list what you can do from the tools you have. Never mention tool names or function names.",
       );
     if (chatType === "group")
       rules.push(

@@ -42,7 +42,9 @@ export function guardReply(
   // or doesn't admit the failure.
   if (failedOnly.length > 0 && (claimsSuccess || !FAILURE_LANGUAGE.test(reply))) {
     const first = failedOnly[0];
-    return { reply: `${first.tool.replaceAll("_", " ")} did not complete. ${truncate(first.error ?? "", 200)}`.trim(), reason: `unacknowledged ${first.tool} failure` };
+    // Loop-guard refusals (call_limit) are instructions to the model, never user-facing text.
+    const detail = first.errorType === "call_limit" ? "" : truncate(first.error ?? "", 200);
+    return { reply: `${first.tool.replaceAll("_", " ")} did not complete. ${detail}`.trim(), reason: `unacknowledged ${first.tool} failure` };
   }
 
   // Case 2: the reply claims a change but no state-changing tool succeeded this turn.

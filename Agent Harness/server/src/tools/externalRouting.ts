@@ -27,7 +27,15 @@ const WEAK_EXTERNAL =
 const INTERNAL =
   /\b(?:tasks?|tickets?|to-?dos?|reminders?|shifts?|schedules?|drafts?|roster|availability|polic(?:y|ies)|(?:our|my) (?:hours|prices|pricing|rates|staff|team|tutors|employees|students|customers|address|phone)|phone numbers?|emails?)\b/i;
 
-const external = (text: string) => STRONG_EXTERNAL.test(text) || (WEAK_EXTERNAL.test(text) && !INTERNAL.test(text));
+/** Public facts no company record holds: exam dates, holidays, books and resources (live 2026-12-13). */
+const PUBLIC_INFO =
+  /\b(?:(?:sat|psat|act|ap|gre|gmat|lsat|mcat|toefl|ielts|state|standardi[sz]ed) (?:tests?|exams?|test dates?|exam dates?|dates?|scores?|registration|deadlines?)|(?:test|exam|registration) (?:dates?|deadlines?)|(?:the )?(?:next|upcoming) (?:sat|act|psat|ap exam)|federal holidays?|public holidays?|school holidays?|weather|forecast|(?:prep|text|work|practice) ?books?|study (?:guides?|resources)|(?:books?|apps?|resources|websites?|curriculums?|courses?) (?:for|to help|on)|recommend(?:ed|ations?)? (?:books?|apps?|resources|tools?|websites?)|(?:best|good|top|popular) (?:\w+ ){0,3}(?:books?|apps?|resources|tools?|websites?|software|curriculums?))\b/i;
+
+/** Business data the user keeps here (files, sheets, mail): never the web. */
+const OWN_DATA = /\b(?:our|my) (?:files?|sheets?|spreadsheets?|docs?|documents?|inbox|emails?|drafts?|records?)\b|\b(?:inbox|uploaded|spreadsheet|workbook)\b/i;
+
+const external = (text: string) => !OWN_DATA.test(text) &&
+  (STRONG_EXTERNAL.test(text) || PUBLIC_INFO.test(text) || (WEAK_EXTERNAL.test(text) && !INTERNAL.test(text)));
 
 /** An explicit request to go and get outside information. */
 const RESEARCH_VERB =
@@ -45,7 +53,10 @@ const MATH =
   /\d[\d,.]*\s*(?:%|percent)|\d\s*(?:[+*×÷^]|\sx\s)\s*\$?\d|\d\s[-/]\s\$?\d|\b(?:calculate|compute|percent(?:age)?|convert|interest|loan payment|markup|margin|average of|sum of|total of|how much is)\b/i;
 
 const DATES =
-  /\b(?:how many (?:days|weeks|months|hours|business days)|(?:days?|weeks?) (?:until|till|left|since|from now|after|before|between)|(?:until|till) (?:our|the|my) next|how long (?:until|till|since|ago)|what(?:'s| is)? (?:the )?(?:date|day) (?:is it|today)|what day (?:is|was|will)|today'?s date|current (?:date|time)|what time is it|are we open (?:now|right now)|open right now|in \d+ (?:days|weeks|months)|next (?:scheduled|event|deadline))\b/i;
+  /\b(?:how many (?:days|weeks|months|hours|business days)|(?:days?|weeks?) (?:until|till|left|since|from now|after|before|between)|(?:until|till) (?:our|the|my) next|how long (?:until|till|since|ago)|what(?:'s| is)? (?:the )?(?:date|day) (?:is it|today)|what day (?:is|was|will)|today'?s date|current (?:date|time)|what time is it|are we open (?:now|right now)|open right now|in \d+ (?:days|weeks|months)|next (?:scheduled|event|deadline)|thanksgiving|christmas|xmas|memorial day|labor day|independence day|(?:4th|fourth) of july|juneteenth|halloween|veterans'? day|presidents'? day|mlk day|martin luther king day|new year'?s(?: day| eve)?|valentine'?s day)\b/i;
+
+const DATE_UNTIL = /^(?:so\s+)?(?:how many (?:days|weeks|months)|how long|(?:days|weeks) left)\s+(?:is it\s+|are there\s+|do we have\s+)?(?:until|till|til|to|before)\s+(?!(?:our|the|my) next\b)([a-z0-9 '’,/.-]{2,40}?)\s*\??$/i;
+const DATE_OF = /^(?:so\s+)?(?:what (?:day|date) is|when is|what's the date (?:of|for)?|what date is)\s+((?:this year'?s |next year'?s |next )?(?:thanksgiving|christmas(?: eve)?|xmas|memorial day|labor day|independence day|(?:the )?(?:4th|fourth) of july|juneteenth|halloween|veterans'? day|presidents'? day|mlk day|martin luther king(?: jr\.?)? day|new year'?s(?: day| eve)?|valentine'?s day)(?: this year| next year| \d{4})?)\s*\??$/i;
 
 const WEB_TOOLS = ["research", "web_search", "web_fetch"];
 const usedWeb = (recent: string[]) => recent.some((t) => WEB_TOOLS.includes(t));
@@ -88,9 +99,14 @@ export function routeExternal({ text, offeredTools }: { text: string; offeredToo
   const onlyLink = !!url && text.replace(URL_IN_TEXT, "").trim().length < 15;
   if (url && offered("web_fetch") && (onlyLink || READ_VERB.test(text))) return [{ name: "web_fetch", arguments: { url } }];
   if (url) return undefined;
-  if (offered("research") && external(text) && RESEARCH_VERB.test(text) && !UNNAMED_SUBJECT.test(text)) {
+  if (offered("research") && external(text) && (RESEARCH_VERB.test(text) || PUBLIC_INFO.test(text)) && !UNNAMED_SUBJECT.test(text)) {
     return [{ name: "research", arguments: { question: text.trim().slice(0, 300) } }];
   }
+  // "how many weeks until june 1", "days till christmas", "what day is thanksgiving": exact, run before the model.
+  const until = offered("date_time") ? DATE_UNTIL.exec(text.trim()) : null;
+  if (until) return [{ name: "date_time", arguments: { op: "until", date: until[1].trim() } }];
+  const day = offered("date_time") ? DATE_OF.exec(text.trim()) : null;
+  if (day) return [{ name: "date_time", arguments: { op: "resolve", text: day[1].trim() } }];
   if (offered("calculate")) {
     const expression = extractExpression(text);
     if (expression) return [{ name: "calculate", arguments: { expression } }];

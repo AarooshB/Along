@@ -1,0 +1,201 @@
+{
+  "_notice": "DEMO DATA. Business facts come from the Crunch Tutor company profile. The staff names, availability, timezone, address, phone and the cancellation and availability policies are ASSUMED placeholders. Replace them with real data before using this for a real business.",
+  "profile": {
+    "companyId": "crunch-tutor",
+    "dataClassification": "fictional_demo",
+    "businessName": "Crunch Tutor",
+    "businessType": "Education and tutoring (hourly tutoring services)",
+    "description": "Crunch Tutor is a small tutoring business with 10 employees that provides personalized academic support to elementary, middle, and high school students. It offers both online and in-person tutoring sessions. Goals: reduce administrative workload, improve scheduling efficiency, retain students, and grow the customer base without hiring additional administrative staff.",
+    "timezone": "America/Los_Angeles",
+    "operatingHours": [
+      { "day": "monday", "open": "15:00", "close": "21:00" },
+      { "day": "tuesday", "open": "15:00", "close": "21:00" },
+      { "day": "wednesday", "open": "15:00", "close": "21:00" },
+      { "day": "thursday", "open": "15:00", "close": "21:00" },
+      { "day": "friday", "open": "15:00", "close": "21:00" },
+      { "day": "saturday", "open": "09:00", "close": "17:00" },
+      { "day": "sunday", "open": "09:00", "close": "17:00" }
+    ],
+    "locations": [
+      {
+        "name": "Crunch Tutor center (assumed placeholder)",
+        "address": "123 Example Street, Los Angeles, CA 90000 (placeholder)",
+        "phone": "(555) 010-2400"
+      }
+    ],
+    "companyPolicies": [
+      {
+        "topic": "pricing",
+        "title": "Pricing",
+        "details": "Individual tutoring: $50/hour. Group tutoring: $30/hour per student. Test preparation (SAT/ACT): $65/hour."
+      },
+      {
+        "topic": "billing",
+        "title": "Invoices and payments",
+        "details": "Parents receive invoices and payment reminders. The Administrative Coordinator manages payments and follows up on unpaid invoices."
+      },
+      {
+        "topic": "booking",
+        "title": "Booking sessions",
+        "details": "Parents book tutoring sessions for their children. The manager assigns students to tutors based on subject expertise and availability."
+      },
+      {
+        "topic": "tutor_availability",
+        "title": "Tutor availability",
+        "details": "Tutors provide their weekly availability. (Assumed: availability for the next week is due by Friday.)"
+      },
+      {
+        "topic": "session_reports",
+        "title": "Session summaries and progress reports",
+        "details": "Tutors submit session summaries and student progress reports, and parents are kept informed about student progress."
+      },
+      {
+        "topic": "cancellations",
+        "title": "Session cancellation (assumed)",
+        "details": "Assumed policy: parents should cancel at least 24 hours before a session. The manager arranges a substitute tutor when a tutor cancels."
+      }
+    ],
+    "relevantBusinessInformation": [
+      { "topic": "services", "details": "Math, science, and English tutoring; SAT and ACT preparation; homework assistance; individual and small group tutoring." },
+      { "topic": "students", "details": "Elementary, middle, and high school students. Sessions are online or in person." },
+      { "topic": "team_structure", "details": "Owner/Manager oversees operations, finances, hiring, and customer relationships. The Administrative Coordinator manages scheduling, payments, and parent communications. 8 tutors conduct sessions, track student progress, and report availability." },
+      { "topic": "company_size", "details": "10 employees: 1 owner/manager, 1 administrative coordinator, 8 tutors." },
+      { "topic": "operational_challenges", "details": "Scheduling conflicts and cancellations, finding substitute tutors, tracking tutor hours and payroll, following up on unpaid invoices, matching new students with available tutors, keeping parents informed about student progress." },
+      { "topic": "business_goals", "details": "Reduce administrative workload, improve scheduling efficiency, retain students, and grow the customer base without hiring additional administrative staff." }
+    ]
+  },
+  "employees": [
+    {
+      "id": "ct-owner", "name": "Alex Morgan", "role": "Owner/Manager", "maxHours": 0,
+      "skills": [], "availability": []
+    },
+    {
+      "id": "ct-admin", "name": "Jamie Fox", "role": "Administrative Coordinator", "maxHours": 0,
+      "skills": [], "availability": []
+    },
+    {
+      "id": "ct-t1", "name": "Maya Patel", "role": "Tutor", "maxHours": 25, "minPreferredHours": 10,
+      "skills": ["Math", "Test prep"],
+      "availability": [
+        { "day": "monday", "start": "15:00", "end": "21:00" },
+        { "day": "tuesday", "start": "15:00", "end": "21:00" },
+        { "day": "wednesday", "start": "15:00", "end": "21:00" },
+        { "day": "thursday", "start": "15:00", "end": "21:00" },
+        { "day": "friday", "start": "15:00", "end": "21:00" }
+      ]
+    },
+    {
+      "id": "ct-t2", "name": "Jordan Kim", "role": "Tutor", "maxHours": 25, "minPreferredHours": 10,
+      "skills": ["Science", "Math"],
+      "availability": [
+        { "day": "monday", "start": "15:00", "end": "21:00" },
+        { "day": "tuesday", "start": "15:00", "end": "21:00" },
+        { "day": "wednesday", "start": "15:00", "end": "21:00" },
+        { "day": "thursday", "start": "15:00", "end": "21:00" },
+        { "day": "saturday", "start": "09:00", "end": "17:00" }
+      ]
+    },
+    {
+      "id": "ct-t3", "name": "Priya Shah", "role": "Tutor", "maxHours": 25, "minPreferredHours": 10,
+      "skills": ["English", "Test prep"],
+      "availability": [
+        { "day": "monday", "start": "15:00", "end": "21:00" },
+        { "day": "tuesday", "start": "15:00", "end": "21:00" },
+        { "day": "wednesday", "start": "15:00", "end": "21:00" },
+        { "day": "thursday", "start": "15:00", "end": "21:00" },
+        { "day": "friday", "start": "15:00", "end": "21:00" }
+      ]
+    },
+    {
+      "id": "ct-t4", "name": "Lucas Rivera", "role": "Tutor", "maxHours": 25, "minPreferredHours": 10,
+      "skills": ["Math", "Science"],
+      "availability": [
+        { "day": "tuesday", "start": "15:00", "end": "21:00" },
+        { "day": "wednesday", "start": "15:00", "end": "21:00" },
+        { "day": "thursday", "start": "15:00", "end": "21:00" },
+        { "day": "friday", "start": "15:00", "end": "21:00" },
+        { "day": "sunday", "start": "09:00", "end": "17:00" }
+      ]
+    },
+    {
+      "id": "ct-t5", "name": "Emma Chen", "role": "Tutor", "maxHours": 30, "minPreferredHours": 10,
+      "skills": ["English"],
+      "availability": [
+        { "day": "monday", "start": "15:00", "end": "21:00" },
+        { "day": "wednesday", "start": "15:00", "end": "21:00" },
+        { "day": "friday", "start": "15:00", "end": "21:00" },
+        { "day": "saturday", "start": "09:00", "end": "17:00" },
+        { "day": "sunday", "start": "09:00", "end": "17:00" }
+      ]
+    },
+    {
+      "id": "ct-t6", "name": "Noah Williams", "role": "Tutor", "maxHours": 24, "minPreferredHours": 10,
+      "skills": ["Science"],
+      "availability": [
+        { "day": "monday", "start": "15:00", "end": "21:00" },
+        { "day": "tuesday", "start": "15:00", "end": "21:00" },
+        { "day": "wednesday", "start": "15:00", "end": "21:00" },
+        { "day": "thursday", "start": "15:00", "end": "21:00" },
+        { "day": "friday", "start": "15:00", "end": "21:00" }
+      ]
+    },
+    {
+      "id": "ct-t7", "name": "Ava Johnson", "role": "Tutor", "maxHours": 30, "minPreferredHours": 10,
+      "skills": ["Math", "English"],
+      "availability": [
+        { "day": "thursday", "start": "15:00", "end": "21:00" },
+        { "day": "friday", "start": "15:00", "end": "21:00" },
+        { "day": "saturday", "start": "09:00", "end": "17:00" },
+        { "day": "sunday", "start": "09:00", "end": "17:00" }
+      ]
+    },
+    {
+      "id": "ct-t8", "name": "Ethan Brooks", "role": "Tutor", "maxHours": 30, "minPreferredHours": 10,
+      "skills": ["Test prep", "Math"],
+      "availability": [
+        { "day": "monday", "start": "15:00", "end": "21:00" },
+        { "day": "wednesday", "start": "15:00", "end": "21:00" },
+        { "day": "saturday", "start": "09:00", "end": "17:00" },
+        { "day": "sunday", "start": "09:00", "end": "17:00" }
+      ]
+    }
+  ],
+  "schedulingConstraints": { "maxConsecutiveDays": 6 },
+  "shiftTemplates": [
+    {
+      "label": "Weekday sessions", "days": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+      "start": "15:00", "end": "21:00", "requiredEmployees": 4,
+      "requiredRoles": [
+        { "role": "Tutor", "skills": ["Math"], "count": 1 },
+        { "role": "Tutor", "skills": ["Science"], "count": 1 },
+        { "role": "Tutor", "skills": ["English"], "count": 1 },
+        { "role": "Tutor", "count": 1 }
+      ]
+    },
+    {
+      "label": "Weekend sessions", "days": ["saturday", "sunday"],
+      "start": "09:00", "end": "17:00", "requiredEmployees": 3,
+      "requiredRoles": [
+        { "role": "Tutor", "skills": ["Math"], "count": 1 },
+        { "role": "Tutor", "skills": ["English"], "count": 1 },
+        { "role": "Tutor", "skills": ["Test prep"], "count": 1 }
+      ]
+    }
+  ],
+  "testUsers": [
+    { "userId": "crunch-manager", "displayName": "Alex Morgan (Owner/Manager)", "role": "manager", "employeeId": "ct-owner" },
+    { "userId": "crunch-employee", "displayName": "Maya Patel (Tutor)", "role": "employee", "employeeId": "ct-t1" }
+  ],
+  "contacts": [
+    { "phone": "+13105550401", "userId": "crunch-manager" },
+    { "phone": "+13105550402", "employeeId": "ct-admin" },
+    { "phone": "+13105550403", "userId": "crunch-employee" },
+    { "phone": "+13105550404", "employeeId": "ct-t2" },
+    { "phone": "+13105550405", "employeeId": "ct-t3" },
+    { "phone": "+13105550406", "employeeId": "ct-t4" },
+    { "phone": "+13105550407", "employeeId": "ct-t5" },
+    { "phone": "+13105550408", "employeeId": "ct-t6" },
+    { "phone": "+13105550409", "employeeId": "ct-t7" },
+    { "phone": "+13105550410", "employeeId": "ct-t8" }
+  ]
+}

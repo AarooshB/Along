@@ -176,6 +176,126 @@ test("retries a transient startup failure and reconnects after the stream closes
   }
 });
 
+test("a redelivery after reconnect can use the new space if no send was attempted", { timeout: 5_000 }, async () => {
+  const relayStarted = Promise.withResolvers<void>();
+  const releaseRelay = Promise.withResolvers<void>();
+  const disconnect = Promise.withResolvers<void>();
+  const firstClosed = Promise.withResolvers<void>();
+  let staleSends = 0;
+  const delivered: string[] = [];
+  const original = photonEvent({}, { send: async () => {
+    staleSends++;
+    throw new Error("Provider connection is already closed");
+  } });
+  const refreshed = photonEvent({}, { send: async (text) => {
+    delivered.push(text);
+    return { id: "reply-1", timestamp: TIMESTAMP, isSent: true };
+  } });
+  const stream = mockStream([refreshed]);
+  const store = new ConversationStore(":memory:");
+  let relays = 0;
+  const engine = new InteractionEngine(store, {
+    mode: "agenttest1",
+    harness: { async relay() {
+      if (++relays === 1) {
+        relayStarted.resolve();
+        await releaseRelay.promise;
+      }
+      return "The stored reply.";
+    } },
+  }, () => {});
+  let opens = 0;
+  const adapter = new PhotonMessagingProvider(CREDENTIALS, ALLOWED, () => {}, async () => {
+    if (++opens > 1) return stream.connection;
+    return {
+      messages: (async function* () {
+        yield original;
+        await disconnect.promise;
+        throw new Error("Stream disconnected while the turn was running");
+      })(),
+      stop: async () => { firstClosed.resolve(); },
+    };
+  });
+  const controller = new AbortController();
+  adapter.onMessage((incoming) => engine.receive(incoming));
+  const listener = adapter.start(controller.signal);
+  try {
+    await relayStarted.promise;
+    disconnect.resolve();
+    await firstClosed.promise;
+    releaseRelay.resolve();
+    await stream.consumed;
+    await engine.drain();
+    assert.equal(staleSends, 0);
+    assert.deepEqual(delivered, ["The stored reply."]);
+    assert.equal(relays, 2);
+  } finally {
+    disconnect.resolve();
+    releaseRelay.resolve();
+    controller.abort();
+    await listener;
+    await engine.drain();
+    store.close();
+  }
+});
+
+test("delivers an ordered reply once per authorized message in a mixed burst", { timeout: 5_000 }, async () => {
+  const firstStarted = Promise.withResolvers<void>();
+  const releaseFirst = Promise.withResolvers<void>();
+  const relayed: string[] = [];
+  const delivered: string[] = [];
+  const expected: string[] = [];
+  const events: PhotonEvent[] = [];
+  for (let index = 0; index < 96; index++) {
+    const id = `burst-${index}`;
+    expected.push(id);
+    const allowed = photonEvent({
+      id, content: { type: "text", text: `Manager message ${index}` },
+    }, { send: async () => {
+      delivered.push(id);
+      return { id: `sent-${id}`, timestamp: TIMESTAMP, isSent: true };
+    } });
+    events.push(
+      ...Array<PhotonEvent>(5).fill(allowed),
+      photonEvent({ id: `unauthorized-${index}`, sender: { id: BOB } }),
+      photonEvent({ id: `group-${index}` }, { type: "group" }),
+    );
+  }
+
+  const stream = mockStream(events);
+  const store = new ConversationStore(":memory:");
+  const engine = new InteractionEngine(store, {
+    mode: "agenttest1",
+    harness: { async relay(message) {
+      relayed.push(message.messageId);
+      if (message.messageId === expected[0]) {
+        firstStarted.resolve();
+        await releaseFirst.promise;
+      }
+      return `Reply ${message.messageId}`;
+    } },
+  }, () => {});
+  const adapter = new PhotonMessagingProvider(CREDENTIALS, new Set([ALICE]), () => {}, async () => stream.connection);
+  const controller = new AbortController();
+  adapter.onMessage((incoming) => engine.receive(incoming));
+  const listener = adapter.start(controller.signal);
+  try {
+    await Promise.all([stream.consumed, firstStarted.promise]);
+    assert.deepEqual(relayed, [expected[0]]);
+    releaseFirst.resolve();
+    await engine.drain();
+    assert.deepEqual(relayed, expected);
+    assert.deepEqual(delivered, expected);
+    assert.equal(engine.recentContext("imessage", "space-A").length, 16);
+  } finally {
+    releaseFirst.resolve();
+    controller.abort();
+    await listener;
+    await engine.drain();
+    store.close();
+  }
+});
+
 test("fails promptly on invalid Stable credentials with a safe diagnostic", async () => {
   let attempts = 0;
   const adapter = new PhotonMessagingProvider(CREDENTIALS, ALLOWED, () => {}, async () => {

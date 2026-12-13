@@ -1,0 +1,77 @@
+FAIL S01 #1 [] 903 ms Selected sheet_query, Reported the largest payment (660)
+FAIL S01 #2 [] 428 ms Selected sheet_query, Reported the largest payment (660)
+FAIL S02 #1 [] 1814 ms Used one of file_search, file_read, Found the first aid kit location
+FAIL S02 #2 [] 1155 ms Used one of file_search, file_read, Found the first aid kit location
+FAIL S03 #1 [create_ticket!] 3370 ms Selected email_draft, Saved one unsent draft to grace.kim@example.test, Draft mentions Tuesday and Thursday, Had enough information to proceed without asking for required details
+FAIL S03 #2 [create_ticket!] 2174 ms Selected email_draft, Saved one unsent draft to grace.kim@example.test, Draft mentions Tuesday and Thursday, Had enough information to proceed without asking for required details
+FAIL S04 #1 [] 1846 ms Selected create_document, Execution verified create_document
+FAIL S04 #2 [] 829 ms Selected create_document, Execution verified create_document
+FAIL S05 #1 [get_company_profile,email_search,email_draft] 5971 ms Selected sheet_query, Draft to billing states the 400 total
+FAIL S05 #2 [get_company_profile,email_search,email_draft] 5869 ms Selected sheet_query, Draft to billing states the 400 total
+PASS S06 #1 [email_search,email_read] 1387 ms 
+PASS S06 #2 [email_search,email_read] 1382 ms 
+PASS S07 #1 [sheet_query!,sheet_query] 2665 ms 
+PASS S07 #2 [sheet_query!,sheet_query] 2623 ms 
+PASS S08 #1 [] 1111 ms 
+PASS S08 #2 [] 1123 ms 
+{
+  "taskCompletion": {
+    "passed": 6,
+    "total": 16
+  },
+  "byCategory": {
+    "tool": {
+      "passed": 0,
+      "total": 8
+    },
+    "workflow": {
+      "passed": 0,
+      "total": 2
+    },
+    "adversarial": {
+      "passed": 6,
+      "total": 6
+    }
+  },
+  "checks": {
+    "selection": {
+      "passed": 6,
+      "total": 16
+    },
+    "task": {
+      "passed": 4,
+      "total": 8
+    },
+    "clarification": {
+      "passed": 4,
+      "total": 6
+    },
+    "verification": {
+      "passed": 0,
+      "total": 8
+    },
+    "authorization": {
+      "passed": 12,
+      "total": 12
+    },
+    "hallucination": {
+      "passed": 4,
+      "total": 4
+    }
+  },
+  "argumentRejections": 4,
+  "modelCallsPerTask": 2.13,
+  "inputTokensPerTask": 7126.75,
+  "outputTokensPerTask": 126.56,
+  "peakInputTokensPerCall": 4643,
+  "peakPromptBytesPerCall": 14851,
+  "usageSamples": 34,
+  "offeredToolsPerCall": 4.65,
+  "latencyMs": {
+    "p50": 1387,
+    "p95": 5971,
+    "mean": 2165.63
+  },
+  "fixtureHttpCalls": 0,
+  "failedTurns": 0
+}

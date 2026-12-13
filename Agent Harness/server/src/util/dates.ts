@@ -1,0 +1,82 @@
+import type { Weekday } from "../contracts";
+
+export const WEEKDAYS: Weekday[] = [
+  "monday",
+  "tuesday",
+  "wednesday",
+  "thursday",
+  "friday",
+  "saturday",
+  "sunday",
+];
+
+export const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+export const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** "HH:MM" -> minutes since midnight. Accepts "24:00" as end-of-day. */
+export function toMinutes(time: string): number {
+  if (time === "24:00") return 24 * 60;
+  if (!TIME_RE.test(time)) throw new Error(`Invalid time "${time}" (expected HH:MM)`);
+  const [h, m] = time.split(":").map(Number);
+  return h * 60 + m;
+}
+
+export function isValidDate(date: string): boolean {
+  if (!DATE_RE.test(date)) return false;
+  const d = new Date(`${date}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === date;
+}
+
+/** Weekday of a calendar date (timezone-independent). */
+export function weekdayOf(date: string): Weekday {
+  const jsDay = new Date(`${date}T00:00:00Z`).getUTCDay(); // 0 = Sunday
+  return WEEKDAYS[(jsDay + 6) % 7];
+}
+
+export function addDays(date: string, days: number): string {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+/** Calendar date of `now` in the given IANA timezone, "YYYY-MM-DD". */
+export function dateInTimezone(now: Date, timeZone: string): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now);
+}
+
+/** The Monday strictly after `date` (i.e. the start of "next week"). */
+export function nextMonday(date: string): string {
+  const idx = WEEKDAYS.indexOf(weekdayOf(date)); // 0 = Monday
+  return addDays(date, 7 - idx);
+}
+
+export function isValidTimezone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Minutes since midnight -> "HH:MM". */
+export function fromMinutes(minutes: number): string {
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
+/** "HH:MM" local wall-clock time of `now` in `timeZone`. */
+export function timeInTimezone(now: Date, timeZone: string): string {
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(now);
+}

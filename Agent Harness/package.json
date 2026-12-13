@@ -1,0 +1,62 @@
+{
+  "name": "agent-harness-playground",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Small-business agent harness (Ollama tool calling + Zod + SQLite) with company-scoped context, permissions and a React test dashboard.",
+  "scripts": {
+    "dev": "concurrently -n server,web -c blue,magenta \"npm:dev:server\" \"npm:dev:web\"",
+    "dev:imessage": "PORT=3002 concurrently -k -n solver,server,web -c yellow,blue,magenta \".venv/bin/python -m uvicorn --app-dir scheduling scheduler.api:app --host 127.0.0.1 --port 8001\" \"tsx watch server/src/index.ts\" \"vite --config web/vite.config.ts --port 5174 --strictPort --open\"",
+    "dev:server": "tsx watch server/src/index.ts",
+    "dev:web": "vite --config web/vite.config.ts",
+    "start": "tsx server/src/index.ts",
+    "start:manager": "tsx server/src/manager/index.ts",
+    "start:crunch": "PHOTON_DATA_MODE=fixture PHOTON_COMPANY_ID=crunch-tutor PHOTON_MANAGER_USER_ID=crunch-manager PHOTON_COMPANY_SEED=server/data/companies/crunch-tutor.json PHOTON_DB_PATH=.data/crunch-tutor.db tsx server/src/manager/index.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p web/tsconfig.json",
+    "build:web": "vite build --config web/vite.config.ts",
+    "smoke": "tsx scripts/smoke.ts",
+    "benchmark": "tsx scripts/benchmark.ts",
+    "engines:mock": "tsx scripts/mock-engines.ts",
+    "benchmark:scheduling": "tsx scripts/scheduling-benchmark.ts",
+    "benchmark:photon": "tsx scripts/evaluate-photon.ts",
+    "test:solver": ".venv/bin/python -m pytest scheduling/tests",
+    "benchmark:external": "tsx scripts/benchmark-external.ts"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.11.1",
+    "csv-parse": "^7.0.3",
+    "docx": "~9.6.0",
+    "express": "^5.3.0",
+    "jszip": "^3.10.2",
+    "pdfkit": "^0.19.1",
+    "saxes": "^6.0.0",
+    "unpdf": "~1.7.0",
+    "yauzl": "^3.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/express": "^5.0.6",
+    "@types/node": "^20.19.43",
+    "@types/pdfkit": "^0.17.7",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@types/yauzl": "^3.4.0",
+    "@vitejs/plugin-react": "^4.7.0",
+    "concurrently": "^9.2.5",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "vite": "^6.4.6",
+    "vitest": "^4.1.12"
+  },
+  "optionalDependencies": {
+    "playwright-core": "1.65.1"
+  }
+}

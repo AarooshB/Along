@@ -1,0 +1,18 @@
+# Scripted tour: `pnpm sim < apps/sim/scripts/demo.txt`
+:reset
+:who
+as maria: yes
+:dup
+as dana: yes
+jordan: running 15 late
+as sam: can i take thursday off?
+as maria: can't work friday
+dana: yes
+dana: 1
++14155550199: who is this?
+as alex: hi
+alex: yes
+as maria: STOP
+maria: yes
+maria: START
+:requests

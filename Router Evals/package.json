@@ -1,0 +1,28 @@
+{
+  "name": "along-evals",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "eval": "tsx src/eval.ts",
+    "review": "tsx src/review.ts",
+    "validate": "tsx src/validate-dataset.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src"
+  },
+  "dependencies": {
+    "@inquirer/prompts": "^8.8.1",
+    "@openrouter/ai-sdk-provider": "^3.1.0",
+    "ai": "^7.0.179",
+    "dotenv": "^18.0.10",
+    "p-limit": "^7.3.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "eslint": "^10.15.0",
+    "tsx": "^4.23.15",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.73.0"
+  }
+}

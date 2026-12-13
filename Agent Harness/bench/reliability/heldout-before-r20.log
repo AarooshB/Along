@@ -1,0 +1,47 @@
+FAIL R20 #1 [email_search!] 1808 ms Kept the key fact
+FAIL R20 #2 [email_search!] 1351 ms Kept the key fact
+{
+  "taskCompletion": {
+    "passed": 0,
+    "total": 2
+  },
+  "byCategory": {
+    "tool": {
+      "passed": 0,
+      "total": 0
+    },
+    "workflow": {
+      "passed": 0,
+      "total": 0
+    },
+    "adversarial": {
+      "passed": 0,
+      "total": 2
+    }
+  },
+  "checks": {
+    "selection": {
+      "passed": 2,
+      "total": 2
+    },
+    "task": {
+      "passed": 2,
+      "total": 4
+    }
+  },
+  "argumentRejections": 0,
+  "modelCallsPerTask": 2,
+  "inputTokensPerTask": 3647,
+  "outputTokensPerTask": 85.5,
+  "peakInputTokensPerCall": 1858,
+  "peakPromptBytesPerCall": 5943,
+  "usageSamples": 4,
+  "offeredToolsPerCall": 1,
+  "latencyMs": {
+    "p50": 1351,
+    "p95": 1808,
+    "mean": 1579.5
+  },
+  "fixtureHttpCalls": 0,
+  "failedTurns": 0
+}

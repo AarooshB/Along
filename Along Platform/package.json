@@ -1,0 +1,42 @@
+{
+  "name": "along",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.34.9",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @along/server dev",
+    "sim": "pnpm --filter @along/sim start",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "db:up": "docker compose up -d --wait",
+    "db:generate": "pnpm --filter @along/db generate",
+    "db:migrate": "pnpm --filter @along/db migrate",
+    "db:seed": "pnpm --filter @along/db seed",
+    "typecheck": "pnpm -r --parallel typecheck",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "inngest:dev": "npx --yes inngest-cli@1.50.0 dev -u http://localhost:3000/api/inngest --no-discovery",
+    "sim:tickets": "pnpm sim < apps/sim/scripts/tickets-tutoring.txt"
+  },
+  "devDependencies": {
+    "@along/channels": "workspace:*",
+    "@along/config": "workspace:*",
+    "@along/core": "workspace:*",
+    "@along/db": "workspace:*",
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^26.6.6",
+    "drizzle-orm": "~0.45.4",
+    "eslint": "^10.15.0",
+    "postgres": "3.4.9",
+    "prettier": "^3.10.1",
+    "tsx": "^4.23.15",
+    "typescript": "6.0.3",
+    "typescript-eslint": "^8.73.0",
+    "vitest": "^5.1.1",
+    "zod": "^4.6.7"
+  }
+}

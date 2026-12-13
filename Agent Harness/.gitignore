@@ -1,0 +1,12 @@
+dist/
+web/dist/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.env
+
+node_modules
+.venv/
+.pytest_cache/
+__pycache__/

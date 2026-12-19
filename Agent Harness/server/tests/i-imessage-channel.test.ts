@@ -393,3 +393,62 @@ describe("I channel attachments", () => {
     }
   });
 });
+
+describe("I channel artifact download", () => {
+  let close: (() => void) | undefined;
+  afterEach(() => close?.());
+
+  async function serve(rt: TestRuntime) {
+    const server = createApp(rt).listen(0);
+    await new Promise((r) => server.once("listening", r));
+    close = () => server.close();
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    return (path: string, init: RequestInit = {}) => fetch(base + path, init);
+  }
+
+  const BIZ = "biz-token";
+  const CHAN = "chan-key";
+  const artifactRt = () =>
+    testRuntime(new MockLLMClient([makePdf(), say("I made the PDF report.")]), {
+      config: {
+        business: { ...config.business, enabled: true, apiToken: BIZ },
+        scheduleIntake: { useModel: false },
+        imessage: { contacts: "", apiKey: CHAN, wakeWord: "along" },
+      },
+    });
+  // Channel calls present the channel key (route) and the business token (playground middleware).
+  const AUTH = { authorization: `Bearer ${CHAN}`, "x-along-business-token": BIZ };
+  const artifactUrl = (id: string, sender: string) =>
+    `/api/channels/imessage/artifacts/${id}?sender=${encodeURIComponent(sender)}`;
+
+  it("serves the file to a sender in the owning company, and refuses everyone else", async () => {
+    const rt = artifactRt();
+    try {
+      const req = await serve(rt);
+      const made = (await (await req("/api/channels/imessage/inbound", {
+        method: "POST",
+        headers: { "content-type": "application/json", ...AUTH },
+        body: JSON.stringify(text(PHONES_CRUNCH.manager, "make a PDF of my open tasks")),
+      })).json()) as { attachments: { id: string }[] };
+      const id = made.attachments[0].id;
+
+      const ok = await req(artifactUrl(id, PHONES_CRUNCH.manager), { headers: AUTH });
+      expect(ok.status).toBe(200);
+      expect(ok.headers.get("content-disposition")).toContain("open-tasks-report");
+      expect((await ok.arrayBuffer()).byteLength).toBeGreaterThan(0);
+
+      // A manager of a different company (cafe) cannot read a crunch-tutor file.
+      expect((await req(artifactUrl(id, PHONES.maya), { headers: AUTH })).status).toBe(404);
+      // An unmapped sender is refused.
+      expect((await req(artifactUrl(id, "+19995550000"), { headers: AUTH })).status).toBe(403);
+      // The channel key is required (business token alone is not enough).
+      expect((await req(artifactUrl(id, PHONES_CRUNCH.manager), { headers: { "x-along-business-token": BIZ } })).status).toBe(401);
+      // The business playground token is required by the shared /api middleware.
+      expect((await req(artifactUrl(id, PHONES_CRUNCH.manager), { headers: { authorization: `Bearer ${CHAN}` } })).status).toBe(401);
+      // A well-formed but unknown id is not found.
+      expect((await req(artifactUrl("00000000-0000-4000-8000-000000000000", PHONES_CRUNCH.manager), { headers: AUTH })).status).toBe(404);
+    } finally {
+      rt.db.close();
+    }
+  });
+});

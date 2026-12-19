@@ -70,7 +70,10 @@ export function createApp(rt: Runtime) {
       if (!key) {
         return void res.status(503).json({ code: "business_api_unconfigured", error: "Set BUSINESS_API_TOKEN to open the business playground." });
       }
-      const usesChannelKey = !!rt.config.imessage.apiKey && req.method === "POST" && /^\/channels\/imessage\/inbound\/?$/i.test(req.path);
+      // Channel routes (inbound text, artifact download) are a trusted server-to-server path: the
+      // listener proves itself to this middleware with the business token header and to the route with
+      // the channel key. The browser playground uses the Authorization bearer instead.
+      const usesChannelKey = !!rt.config.imessage.apiKey && /^\/channels\/imessage\/(inbound|artifacts\/[^/]+)\/?$/i.test(req.path);
       const supplied = usesChannelKey ? req.header("x-along-business-token")
         : /^Bearer ([^\s]+)$/i.exec(req.header("authorization") ?? "")?.[1];
       if (!matchesSecret(supplied, key)) {
@@ -349,6 +352,25 @@ export function createApp(rt: Runtime) {
       return;
     }
     await inbound(req, res);
+  });
+
+  // GET /api/channels/imessage/artifacts/:id?sender=+1...   (called by the Photon Interaction Engine)
+  //   headers: Authorization: Bearer <CHANNEL_API_KEY>   (required when set)
+  // Serves a file a channel turn created, scoped to the sender's company: the sender phone resolves to
+  // an identity, which must be allowed to read artifacts, and the workspace read is tenant-filtered — a
+  // guessed id from another company is not found.
+  app.get("/api/channels/imessage/artifacts/:id", async (req, res) => {
+    const key = rt.config.imessage.apiKey;
+    if (key && !bearerMatches(req.header("authorization"), key)) {
+      return void res.status(401).json({ error: "Missing or wrong channel API key." });
+    }
+    if (!rt.business) return void res.status(404).json({ error: "Artifact not found." });
+    const sender = typeof req.query.sender === "string" ? req.query.sender : "";
+    const actor = rt.services.identities.resolvePhone ? await rt.services.identities.resolvePhone(sender) : null;
+    if (!actor || !canReadArtifacts(rt, actor, "imessage", "file_read")) {
+      return void res.status(403).json({ error: "This sender cannot read this file." });
+    }
+    sendArtifact(res, rt.business.workspace, actor, req.params.id);
   });
 
   // Playground simulator: same handler, for texting as a seeded phone number from the dashboard.

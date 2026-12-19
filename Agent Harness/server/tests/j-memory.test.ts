@@ -661,3 +661,44 @@ describe("J rebuild", () => {
     expect(rt.memory!.store.getRecord(COMPANIES.cafe, "person-cafe-3")!.facts.map((f) => [f.kind, f.status])).toEqual(before);
   });
 });
+
+describe("J channel memory (multi-number)", () => {
+  // Seeded crunch-tutor contacts: a manager and two different tutors.
+  const CRUNCH = { manager: "+13105550401", maya: "+13105550403", jordan: "+13105550404" };
+
+  it("recalls what one person said in an earlier, different conversation", async () => {
+    const llm = new MockLLMClient([
+      say("Noted — refund window is 14 days."),
+      callTools(["search_memory", { query: "refund window" }]),
+      say("Our refund window is 14 days."),
+    ]);
+    const rt = runtime(llm);
+    await rt.imessage.handle(dm(CRUNCH.manager, "remember our refund window is 14 days", { conversationId: "dm-A1" }));
+    await rt.memory!.consolidate(COMPANIES.crunch);
+    const out = await rt.imessage.handle(dm(CRUNCH.manager, "what's our refund window again?", { conversationId: "dm-A2" }));
+    const search = out.turn!.toolResults.find((t) => t.tool === "search_memory");
+    expect(search?.ok).toBe(true);
+    expect(JSON.stringify(search?.output)).toMatch(/refund|14 days/i);
+  });
+
+  it("keeps one tutor's private availability from another, but shows it to the manager", async () => {
+    const rt = runtime();
+    await rt.imessage.handle(dm(CRUNCH.maya, "I can't work next Tuesday, I have an exam"));
+    await rt.memory!.consolidate(COMPANIES.crunch);
+    // Assert on the recalled records/messages, not the serialized result (which echoes the query terms).
+    const hits = async (userId: string) => {
+      const r = rt.memory!.recall.search(await viewer(rt, userId), "Tuesday exam");
+      return JSON.stringify([...r.records, ...r.messages]);
+    };
+    const jordan = rt.memory!.recall.search({ companyId: COMPANIES.crunch, role: "employee", employeeId: "ct-t2" }, "Tuesday exam");
+    expect(await hits(USERS.crunchEmployee)).toMatch(/Tuesday|exam/i); // Maya (ct-t1) sees her own fact
+    expect(await hits(USERS.crunchManager)).toMatch(/Tuesday|exam/i); // the manager sees everyone's
+    expect([...jordan.records, ...jordan.messages]).toHaveLength(0); // a peer tutor sees nothing of Maya's
+  });
+
+  it("never records an unmapped sender", async () => {
+    const rt = runtime();
+    await rt.imessage.handle(dm("+19995550000", "hi, can you make me a report?"));
+    expect(rt.memory!.transcript.conversations(COMPANIES.crunch)).toHaveLength(0);
+  });
+});

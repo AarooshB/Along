@@ -124,7 +124,7 @@ export class InteractionEngine {
       let status: SendResult["status"] = "failed";
       try {
         if (!harness?.download || !incoming.sendFile) throw new Error("File sending is unavailable.");
-        status = await incoming.sendFile(await harness.download(attachment, signal));
+        status = await incoming.sendFile(await harness.download(attachment, signal, incoming.message.senderId));
       } catch {
         status = "failed";
       }

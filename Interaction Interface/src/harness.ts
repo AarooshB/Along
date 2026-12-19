@@ -17,8 +17,8 @@ export interface HarnessReply {
 /** Relays one inbound text to the Agent Harness and returns the reply, or null to stay silent. */
 export interface HarnessRelay {
   relay(message: NormalizedMessage, signal: AbortSignal): Promise<string | HarnessReply | null>;
-  /** Fetches an attachment's bytes from the harness. */
-  download?(attachment: HarnessAttachment, signal: AbortSignal): Promise<OutboundFile>;
+  /** Fetches an attachment's bytes from the harness, scoped to the sender who was sent them. */
+  download?(attachment: HarnessAttachment, signal: AbortSignal, sender?: string): Promise<OutboundFile>;
 }
 
 const MAX_ATTACHMENTS = 5;
@@ -53,6 +53,7 @@ export class HttpHarnessRelay implements HarnessRelay {
   private readonly endpoint: string;
   private readonly baseUrl: string;
   private readonly apiKey: string | undefined;
+  private readonly businessToken: string | undefined;
   private readonly request: typeof fetch;
   private readonly timeoutMs: number;
   private readonly mode: RelayMode;
@@ -63,21 +64,34 @@ export class HttpHarnessRelay implements HarnessRelay {
     request: typeof fetch = fetch,
     timeoutMs = HARNESS_TIMEOUT_MS,
     mode: RelayMode = "harness",
+    businessToken?: string,
   ) {
     if (mode === "agenttest1" && !apiKey) throw new Error("The manager relay requires an API key.");
     const path = mode === "agenttest1" ? "/api/manager/messages" : "/api/channels/imessage/inbound";
     this.baseUrl = baseUrl.replace(/\/$/, "");
     this.endpoint = `${this.baseUrl}${path}`;
     this.apiKey = apiKey;
+    this.businessToken = businessToken;
     this.request = request;
     this.timeoutMs = timeoutMs;
     this.mode = mode;
   }
 
-  async download(attachment: HarnessAttachment, signal: AbortSignal): Promise<OutboundFile> {
-    if (this.mode !== "agenttest1" || !ATTACHMENT_ID.test(attachment.id)) throw new Error("Attachments come only from the manager API.");
-    const response = await this.request(`${this.baseUrl}/api/manager/artifacts/${attachment.id}`, {
-      headers: this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : {},
+  /** The channel key (Authorization) and, when business is enabled, the playground token header. */
+  private authHeaders(): Record<string, string> {
+    return {
+      ...(this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : {}),
+      ...(this.businessToken ? { "x-along-business-token": this.businessToken } : {}),
+    };
+  }
+
+  async download(attachment: HarnessAttachment, signal: AbortSignal, sender?: string): Promise<OutboundFile> {
+    if (!ATTACHMENT_ID.test(attachment.id)) throw new Error("Unexpected attachment id.");
+    const url = this.mode === "agenttest1"
+      ? `${this.baseUrl}/api/manager/artifacts/${attachment.id}`
+      : `${this.baseUrl}/api/channels/imessage/artifacts/${attachment.id}?sender=${encodeURIComponent(sender ?? "")}`;
+    const response = await this.request(url, {
+      headers: this.authHeaders(),
       redirect: "manual",
       signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
     });
@@ -136,7 +150,7 @@ export class HttpHarnessRelay implements HarnessRelay {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        ...(this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : {}),
+        ...this.authHeaders(),
       },
       redirect: this.mode === "agenttest1" ? "manual" : "error",
       signal,
@@ -171,7 +185,7 @@ export class HttpHarnessRelay implements HarnessRelay {
       typeof data.executionId !== "string" || !data.executionId || typeof data.replayed !== "boolean"
     )) throw new Error("The manager endpoint returned an invalid execution result.");
     if (typeof reply !== "string" || !reply.trim()) throw new Error("The Agent Harness returned no reply.");
-    const attachments = this.mode === "agenttest1" ? parseAttachments(data?.attachments) : [];
+    const attachments = parseAttachments(data?.attachments);
     return attachments.length ? { text: reply.trim(), attachments } : reply.trim();
   }
 }

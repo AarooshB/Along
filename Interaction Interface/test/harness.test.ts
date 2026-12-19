@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { InteractionEngine } from "../src/engine.ts";
 import { HttpHarnessRelay } from "../src/harness.ts";
-import type { IncomingMessage, NormalizedMessage, SendResult } from "../src/messaging.ts";
+import type { IncomingMessage, NormalizedMessage, OutboundFile, SendResult } from "../src/messaging.ts";
 import { normalizePhotonMessage, type PhotonEvent } from "../src/photon.ts";
 import { ConversationStore } from "../src/store.ts";
 
@@ -71,4 +71,68 @@ test("passes group texts through only when groups are enabled", () => {
   const allowed = new Set([PRIYA]);
   assert.equal(normalizePhotonMessage(event, allowed), undefined);
   assert.equal(normalizePhotonMessage(event, allowed, { allowGroups: true })?.chatType, "group");
+});
+
+const UUID = "11111111-1111-4111-8111-111111111111";
+const PDF = { id: UUID, name: "open-tasks-report.pdf", mimeType: "application/pdf" };
+
+test("returns the files a harness turn created as attachments", async () => {
+  const request: typeof fetch = async () =>
+    Response.json({ reply: "I made the PDF report.", route: "agent", attachments: [PDF] });
+  const relay = new HttpHarnessRelay("http://127.0.0.1:3001/", "chan-key", request);
+  const sent: string[] = [];
+  const reply = await relay.relay(inbound("make a PDF of my open tasks", "dm", sent).message, new AbortController().signal);
+  assert.deepEqual(reply, { text: "I made the PDF report.", attachments: [PDF] });
+});
+
+test("downloads a channel artifact scoped to the sender, with the channel key and business token", async () => {
+  const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+  const request: typeof fetch = async (url, options) => {
+    calls.push({ url: String(url), headers: options?.headers as Record<string, string> });
+    return new Response(Buffer.from("%PDF-1.4 example"), { headers: { "content-type": "application/pdf" } });
+  };
+  const relay = new HttpHarnessRelay("http://127.0.0.1:3001/", "chan-key", request, undefined, "harness", "biz-token");
+  const file = await relay.download!(PDF, new AbortController().signal, "+15109631068");
+  assert.equal(calls[0].url, `http://127.0.0.1:3001/api/channels/imessage/artifacts/${UUID}?sender=%2B15109631068`);
+  assert.equal(calls[0].headers.authorization, "Bearer chan-key");
+  assert.equal(calls[0].headers["x-along-business-token"], "biz-token");
+  assert.equal(file.name, "open-tasks-report.pdf");
+  assert.equal(file.mimeType, "application/pdf");
+  assert.ok(file.bytes.length > 0);
+});
+
+test("sends the business token with the inbound relay when one is configured", async () => {
+  const calls: Array<{ headers: Record<string, string> }> = [];
+  const request: typeof fetch = async (_url, options) => {
+    calls.push({ headers: options?.headers as Record<string, string> });
+    return Response.json({ reply: "Got it.", route: "staff_text_ack" });
+  };
+  const relay = new HttpHarnessRelay("http://127.0.0.1:3001/", "chan-key", request, undefined, "harness", "biz-token");
+  const sent: string[] = [];
+  await relay.relay(inbound("I can't work Saturday", "dm", sent).message, new AbortController().signal);
+  assert.equal(calls[0].headers.authorization, "Bearer chan-key");
+  assert.equal(calls[0].headers["x-along-business-token"], "biz-token");
+});
+
+test("sends a file the harness returned, scoped to the sender", async (t) => {
+  const store = new ConversationStore(":memory:");
+  t.after(() => store.close());
+  let downloadedSender: string | undefined;
+  const files: OutboundFile[] = [];
+  const harness = {
+    relay: async () => ({ text: "I made the PDF report.", attachments: [PDF] }),
+    download: async (_a: typeof PDF, _s: AbortSignal, sender?: string): Promise<OutboundFile> => {
+      downloadedSender = sender;
+      return { name: PDF.name, mimeType: PDF.mimeType, bytes: Buffer.from("%PDF") };
+    },
+  };
+  const engine = new InteractionEngine(store, { mode: "harness", harness }, () => {});
+  const sent: string[] = [];
+  const base = inbound("make a PDF of my open tasks", "dm", sent);
+  const incoming: IncomingMessage = { ...base, sendFile: async (f) => { files.push(f); return "accepted"; } };
+  engine.receive(incoming);
+  await engine.drain();
+  assert.equal(downloadedSender, PRIYA);
+  assert.equal(files.length, 1);
+  assert.equal(files[0].name, "open-tasks-report.pdf");
 });

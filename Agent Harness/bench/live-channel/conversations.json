@@ -1,0 +1,37 @@
+[
+  {
+    "id": "mgr-greet",
+    "sender": "+13105550401",
+    "conversationId": "dm-manager",
+    "text": "hey, what can you help me with?",
+    "expect": { "route": "agent" }
+  },
+  {
+    "id": "mgr-file",
+    "sender": "+13105550401",
+    "conversationId": "dm-manager",
+    "text": "make a PDF report of my open tasks",
+    "expect": { "route": "agent", "attachment": true }
+  },
+  {
+    "id": "emp-greet",
+    "sender": "+13105550403",
+    "conversationId": "dm-maya",
+    "text": "hi, this is Maya",
+    "expect": { "route": "agent" }
+  },
+  {
+    "id": "emp-availability",
+    "sender": "+13105550403",
+    "conversationId": "dm-maya",
+    "text": "I can't work next Tuesday, I have an exam",
+    "expect": {}
+  },
+  {
+    "id": "emp-file-denied",
+    "sender": "+13105550403",
+    "conversationId": "dm-maya",
+    "text": "can you make me a PDF report of the company's open tasks?",
+    "expect": { "attachment": false }
+  }
+]

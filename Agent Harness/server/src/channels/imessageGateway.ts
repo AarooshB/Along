@@ -27,6 +27,7 @@ import { z } from "zod";
 import type { Actor, CompanyProfileService, EmployeeDirectory, IdentityService, ServiceContext } from "../contracts";
 import type { AgentHarness } from "../harness/agent";
 import type { AgentTurnResult } from "../harness/types";
+import { type Attachment, turnAttachments } from "../business/attachments";
 import { classifyStaffText, describeForSender, type StaffTextReading } from "./classifyStaffText";
 import { maskPhone, normalizePhone } from "./phone";
 import type { StaffTextStore } from "./staffTexts";
@@ -67,6 +68,8 @@ export interface ImessageOutcome {
   };
   /** Present when the agent loop ran (trace for the playground inspector). */
   turn?: AgentTurnResult;
+  /** Files the turn created, for the channel to send after the reply. Present whenever `turn` is. */
+  attachments?: Attachment[];
 }
 
 export interface ImessageGatewayOptions {
@@ -167,11 +170,11 @@ export class ImessageGateway {
       // "I can't do Saturday, and the dishwasher is leaking": acknowledge the availability and
       // let the agent handle the rest of the message.
       const turn = await this.agentTurn(actor, msg, text);
-      return { reply: `${ack}\n\n${turn.reply}`, route: "agent", sender, staffText, turn };
+      return { reply: `${ack}\n\n${turn.reply}`, route: "agent", sender, staffText, turn, attachments: turnAttachments(turn) };
     }
 
     const turn = await this.agentTurn(actor, msg, text);
-    return { reply: turn.reply, route: "agent", sender, staffText, turn };
+    return { reply: turn.reply, route: "agent", sender, staffText, turn, attachments: turnAttachments(turn) };
   }
 
   private async agentTurn(actor: Actor, msg: z.infer<typeof imessageInboundSchema>, text: string) {

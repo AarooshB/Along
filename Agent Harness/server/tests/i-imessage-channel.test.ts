@@ -5,6 +5,7 @@
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app";
+import { config } from "../src/config";
 import { applyContactOverrides } from "../src/bootstrap";
 import { UNKNOWN_SENDER_REPLY, type ImessageInbound } from "../src/channels/imessageGateway";
 import { normalizePhone } from "../src/channels/phone";
@@ -314,5 +315,81 @@ describe("I HTTP channel", () => {
     expect((await send("/api/staff-texts", undefined, { "x-user-id": USERS.cafeEmployee })).status).toBe(403);
     const other = await send("/api/staff-texts", undefined, { "x-user-id": USERS.retailManager });
     expect(await other.json()).toEqual([]);
+  });
+});
+
+/** Seeded crunch-tutor contacts (server/data/companies/crunch-tutor.json → contacts). */
+const PHONES_CRUNCH = { manager: "+13105550401", employee: "+13105550403" };
+
+/** Business enabled so a manager can create documents over the channel; rules-only staff-text intake. */
+const businessRuntime = (llm: MockLLMClient) =>
+  testRuntime(llm, { config: { business: { ...config.business, enabled: true }, scheduleIntake: { useModel: false } } });
+
+const makePdf = () =>
+  callTools(["create_document", {
+    title: "Open tasks report", format: "pdf",
+    sections: [{ heading: "Open tasks", content: "Follow up on unpaid invoices by Friday." }],
+  }]);
+
+describe("I channel attachments", () => {
+  it("surfaces a document a manager created in a channel turn as an attachment", async () => {
+    const rt = businessRuntime(new MockLLMClient([makePdf(), say("I made the PDF report.")]));
+    try {
+      const out = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "make a PDF of my open tasks"));
+      expect(out.route).toBe("agent");
+      expect(out.attachments).toHaveLength(1);
+      expect(out.attachments![0]).toMatchObject({
+        id: expect.any(String), name: expect.stringContaining("open-tasks-report"), mimeType: expect.stringContaining("/"),
+      });
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("returns no attachments for a plain text turn", async () => {
+    const rt = businessRuntime(new MockLLMClient([say("Our refund policy is on file.")]));
+    try {
+      const out = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "what's our refund policy"));
+      expect(out.route).toBe("agent");
+      expect(out.attachments ?? []).toEqual([]);
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("surfaces no attachment when an employee asks for a file", async () => {
+    const rt = businessRuntime(new MockLLMClient([makePdf(), say("I can't do that for you.")]));
+    try {
+      const out = await rt.imessage.handle(text(PHONES_CRUNCH.employee, "make a PDF of my open tasks"));
+      expect(out.attachments ?? []).toEqual([]);
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("does not re-run or re-attach on redelivery of the same messageId", async () => {
+    const rt = businessRuntime(new MockLLMClient([makePdf(), say("I made the PDF report.")]));
+    try {
+      const first = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "make a PDF of my open tasks", { messageId: "dup-1" }));
+      const second = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "make a PDF of my open tasks", { messageId: "dup-1" }));
+      expect(first.attachments).toHaveLength(1);
+      expect(second.attachments).toEqual(first.attachments);
+      // Only one file exists: the second delivery replayed the stored result instead of creating another.
+      expect(rt.business!.workspace.list(await rt.resolveActor(USERS.crunchManager), "document")).toHaveLength(1);
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("ignores an unmapped sender", async () => {
+    const rt = businessRuntime(new MockLLMClient([]));
+    try {
+      const out = await rt.imessage.handle(text("+19995550000", "make a PDF"));
+      expect(out.route).toBe("unknown_sender");
+      expect(out.reply).toBe(UNKNOWN_SENDER_REPLY);
+      expect(out.attachments ?? []).toEqual([]);
+    } finally {
+      rt.db.close();
+    }
   });
 });

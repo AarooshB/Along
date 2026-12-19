@@ -325,7 +325,10 @@ export class ToolRegistry {
   isAllowed(name: string, actor: Pick<HarnessActor, "role"> & Partial<HarnessActor>, sessionId?: string): boolean {
     const tool = this.tools.get(name);
     return !!tool && (!tool.allowedRoles || tool.allowedRoles.includes(actor.role)) &&
-      (!tool.metadata.business || !sessionId?.startsWith("imessage:")) && this.policy.allows(name, tool.metadata, actor);
+      // Business tools (documents, spreadsheets, email, browser) reach the iMessage channel only for a
+      // manager; staff keep availability/ticket tools there. Role policy and approval gates still apply.
+      (!tool.metadata.business || !sessionId?.startsWith("imessage:") || actor.role === "manager") &&
+      this.policy.allows(name, tool.metadata, actor);
   }
 
   allowsAccess(name: string, policy: ToolPolicy, actor: HarnessActor): boolean {

@@ -71,7 +71,17 @@ The period defaults to next Monday through Sunday. The model's `weekStart` is us
   "text": "I can't work Saturday", "sentAt": "2026-11-21T17:00:00Z", "chatType": "dm" }
 ```
 
-The response is `{ reply: string | null, route, sender, staffText?, turn? }`. A `null` reply means stay silent.
+The response is `{ reply: string | null, route, sender, staffText?, turn?, attachments? }`. A `null` reply means
+stay silent. `attachments` (`{ id, name, mimeType }[]`) lists any files the turn created, for the channel to send
+after the reply.
+
+`GET /api/channels/imessage/artifacts/:id?sender=+1…` returns an attachment's bytes. The sender resolves to a
+person and the read is scoped to that person's company, so a guessed id from another company is not found. When
+business tools are enabled the harness `/api` is gated by the playground token, which channel calls present as
+`x-along-business-token` (the `Authorization` bearer stays the channel key); the listener sends both.
+
+Only a **manager** can use business tools (documents, spreadsheets, email) over the channel; staff keep the
+availability and ticket tools. See [LAUNCH.md](../../LAUNCH.md) → *Several people texting one number* to run it.
 
 Playground-only routes:
 

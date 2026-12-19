@@ -183,8 +183,16 @@ case "$MODE" in
   staff)
     KEY=$(env_value "$AH/.env" CHANNEL_API_KEY)
     if [ -z "$KEY" ]; then KEY=$(openssl rand -hex 16); printf '\nCHANNEL_API_KEY=%s\n' "$KEY" >>"$AH/.env"; ok "created CHANNEL_API_KEY"; fi
+    # The people who may text are the ones mapped in IMESSAGE_CONTACTS. Manager mode needs a single phone,
+    # so for staff the listener's allow-list comes from the contacts, not from ALLOWED_PHONE_NUMBERS.
+    CONTACTS=$(env_value "$AH/.env" IMESSAGE_CONTACTS)
+    PHONES=$(printf '%s' "$CONTACTS" | tr ',' '\n' | sed 's/=.*//; s/[[:space:]]//g' | grep -E '^\+?[0-9]' | paste -sd, -)
+    [ -n "$PHONES" ] || die "Set IMESSAGE_CONTACTS in .along-env/agent-harness.env to map phones to people (see LAUNCH.md)."
     AGENT=(npm run dev:server)
-    LISTENER_ENV=(MODE=harness "HARNESS_URL=http://127.0.0.1:$PORT" "HARNESS_API_KEY=$KEY")
+    LISTENER_ENV=(MODE=harness "HARNESS_URL=http://127.0.0.1:$PORT" "HARNESS_API_KEY=$KEY" "ALLOWED_PHONE_NUMBERS=$PHONES")
+    # With business tools on, the harness /api is gated by the playground token; the listener presents it.
+    BIZTOKEN=$(env_value "$AH/.env" BUSINESS_API_TOKEN)
+    [ -n "$BIZTOKEN" ] && LISTENER_ENV+=("BUSINESS_API_TOKEN=$BIZTOKEN")
     ;;
   playground)
     AGENT=(npm run dev)

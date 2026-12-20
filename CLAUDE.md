@@ -115,3 +115,9 @@ Each project has its own guide. Follow it when you edit:
   Design/plan under `Agent Harness/docs/superpowers/` (`*-manager-staff-relay*`). Verify off Photon with
   `scripts/live-channel.ts`. Limit: no cross-turn relay rate-limit; recipient-side recall of a relayed message
   isn't stored.
+- 2026-12-19: relay delivery mode. Photon's Free plan can't initiate messages (sends fail
+  "Target not allowed for this project"), so the default is **`IMESSAGE_RELAY=pending`**: a relay is held in
+  `pending_relays` and delivered on the recipient's **next** text (inside their own thread, which Photon
+  allows). The instant/proactive path (Option A) is built and tested — set **`IMESSAGE_RELAY=instant`** in
+  `.along-env/agent-harness.env` once the Photon plan allows agent-initiated sends.
+  **TODO (owner, after paying for Photon): upgrade the plan, then set `IMESSAGE_RELAY=instant` for instant relay.**

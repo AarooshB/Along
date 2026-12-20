@@ -354,6 +354,7 @@ test("the manager relay returns attachments and downloads their bytes with the m
   assert.deepEqual(reply, {
     text: "Here's open-tasks-report.pdf.",
     attachments: [{ id: FILE_ID, name: "open-tasks-report.pdf", mimeType: "application/pdf" }],
+    outbound: [],
   });
   const file = await relay.download!({ id: FILE_ID, name: "open-tasks-report.pdf", mimeType: "application/pdf" }, new AbortController().signal);
   assert.equal(file.bytes.toString(), "%PDF-1.4");
@@ -370,7 +371,7 @@ test("the engine sends the reply, then each file, and says so when a file can't 
     { id: "4f2b8c1e-7a4d-4e2f-9b6a-1c2d3e4f5a6b", name: "missing.csv", mimeType: "text/csv" },
   ];
   const engine = new InteractionEngine(store, { mode: "agenttest1", harness: {
-    async relay() { return { text: "Here's your report.", attachments }; },
+    async relay() { return { text: "Here's your report.", attachments, outbound: [] }; },
     async download(attachment) {
       if (attachment.name === "missing.csv") throw new Error("gone");
       return { name: attachment.name, mimeType: attachment.mimeType, bytes: Buffer.from("%PDF") };

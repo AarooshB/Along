@@ -82,7 +82,31 @@ test("returns the files a harness turn created as attachments", async () => {
   const relay = new HttpHarnessRelay("http://127.0.0.1:3001/", "chan-key", request);
   const sent: string[] = [];
   const reply = await relay.relay(inbound("make a PDF of my open tasks", "dm", sent).message, new AbortController().signal);
-  assert.deepEqual(reply, { text: "I made the PDF report.", attachments: [PDF] });
+  assert.deepEqual(reply, { text: "I made the PDF report.", attachments: [PDF], outbound: [] });
+});
+
+const RELAY = { toPhone: "+13105550401", text: "Maya asks: can I take Friday off?" };
+
+test("returns outbound relay directives from a harness turn", async () => {
+  const request: typeof fetch = async () => Response.json({ reply: "Passed it to Alex.", route: "agent", outbound: [RELAY] });
+  const relay = new HttpHarnessRelay("http://127.0.0.1:3001/", "chan-key", request);
+  const sent: string[] = [];
+  const reply = await relay.relay(inbound("ask the manager if I can take Friday off", "dm", sent).message, new AbortController().signal);
+  assert.deepEqual(reply, { text: "Passed it to Alex.", attachments: [], outbound: [RELAY] });
+});
+
+test("delivers relayed messages to other people via sendTo", async (t) => {
+  const store = new ConversationStore(":memory:");
+  t.after(() => store.close());
+  const calls: Array<[string, string]> = [];
+  const harness = { relay: async () => ({ text: "Passed it to Alex.", attachments: [], outbound: [RELAY] }) };
+  const engine = new InteractionEngine(store, { mode: "harness", harness }, () => {});
+  const sent: string[] = [];
+  const base = inbound("ask the manager if I can take Friday off", "dm", sent);
+  const incoming: IncomingMessage = { ...base, sendTo: async (handle, text) => { calls.push([handle, text]); return "accepted"; } };
+  engine.receive(incoming);
+  await engine.drain();
+  assert.deepEqual(calls, [[RELAY.toPhone, RELAY.text]]);
 });
 
 test("downloads a channel artifact scoped to the sender, with the channel key and business token", async () => {
@@ -120,7 +144,7 @@ test("sends a file the harness returned, scoped to the sender", async (t) => {
   let downloadedSender: string | undefined;
   const files: OutboundFile[] = [];
   const harness = {
-    relay: async () => ({ text: "I made the PDF report.", attachments: [PDF] }),
+    relay: async () => ({ text: "I made the PDF report.", attachments: [PDF], outbound: [] }),
     download: async (_a: typeof PDF, _s: AbortSignal, sender?: string): Promise<OutboundFile> => {
       downloadedSender = sender;
       return { name: PDF.name, mimeType: PDF.mimeType, bytes: Buffer.from("%PDF") };

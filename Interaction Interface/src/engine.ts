@@ -1,6 +1,6 @@
 import type { IncomingMessage, Log, SendResult } from "./messaging.ts";
 import type { AiProvider, ChatTurn } from "./ollama.ts";
-import { ManagerTurnPendingError, type HarnessAttachment, type HarnessRelay } from "./harness.ts";
+import { ManagerTurnPendingError, type HarnessAttachment, type HarnessOutbound, type HarnessRelay, type HarnessReply } from "./harness.ts";
 import type { ConversationStore } from "./store.ts";
 
 type ReplyMode =
@@ -65,8 +65,9 @@ export class InteractionEngine {
 
     let text = `Echo: ${message.text}`;
     let attachments: readonly HarnessAttachment[] = [];
+    let outbound: readonly HarnessOutbound[] = [];
     if (this.replyMode.mode === "harness" || managerMode) {
-      let reply: string | { text: string; attachments: readonly HarnessAttachment[] } | null;
+      let reply: string | HarnessReply | null;
       try {
         reply = await this.replyMode.harness.relay(message, signal);
       } catch (error) {
@@ -91,6 +92,7 @@ export class InteractionEngine {
       } else {
         text = reply.text;
         attachments = reply.attachments;
+        outbound = reply.outbound;
       }
     } else if (this.replyMode.mode === "ai") {
       const history = this.recentContext(message.provider, message.conversationId).map<ChatTurn>(
@@ -114,6 +116,29 @@ export class InteractionEngine {
     this.store.finishSend(message, result);
     this.log(`Outbound reply ${result.status}.`);
     if (result.status === "accepted" && attachments.length) await this.sendAttachments(incoming, attachments, signal);
+    if (result.status === "accepted" && outbound.length) await this.sendRelays(incoming, outbound, signal);
+  }
+
+  /** Delivers each relayed message to its recipient's own thread, after the reply. Best effort. */
+  private async sendRelays(incoming: IncomingMessage, outbound: readonly HarnessOutbound[], signal: AbortSignal): Promise<void> {
+    for (const relay of outbound) {
+      if (signal.aborted) return;
+      let status: SendResult["status"] = "failed";
+      try {
+        if (!incoming.sendTo) throw new Error("Relaying is unavailable on this provider.");
+        status = await incoming.sendTo(relay.toPhone, relay.text);
+      } catch {
+        status = "failed";
+      }
+      this.log(`Outbound relay ${status}.`);
+      if (status === "failed" && !signal.aborted) {
+        try {
+          await incoming.send("I couldn't pass that message along just now. Please try again in a minute.");
+        } catch {
+          // The note is best effort; the reply itself was already delivered.
+        }
+      }
+    }
   }
 
   /** Sends each file after the reply. A file that cannot be sent gets a short note instead of silence. */

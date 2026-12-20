@@ -306,3 +306,27 @@ test("fails promptly on invalid Stable credentials with a safe diagnostic", asyn
   await assert.rejects(adapter.start(new AbortController().signal), { message: /Check your Stable project credentials/ });
   assert.equal(attempts, 1);
 });
+
+test("gives each inbound a sendTo that reaches another person through the connection", async () => {
+  const relayed: Array<[string, string]> = [];
+  const connection = {
+    ...mockStream([photonEvent()]).connection,
+    sendTo: async (handle: string, text: string) => { relayed.push([handle, text]); return "accepted" as const; },
+  };
+  const store = new ConversationStore(":memory:");
+  const adapter = new PhotonMessagingProvider(CREDENTIALS, ALLOWED, () => {}, async () => connection);
+  const controller = new AbortController();
+  let captured: IncomingMessage | undefined;
+  adapter.onMessage((incoming) => { captured ??= incoming; });
+  const listener = adapter.start(controller.signal);
+  try {
+    while (!captured) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(typeof captured!.sendTo, "function");
+    assert.equal(await captured!.sendTo!("+13105550401", "Maya asks: Friday off?"), "accepted");
+    assert.deepEqual(relayed, [["+13105550401", "Maya asks: Friday off?"]]);
+  } finally {
+    controller.abort();
+    await listener;
+    store.close();
+  }
+});

@@ -8,10 +8,17 @@ export interface HarnessAttachment {
   readonly mimeType: string;
 }
 
-/** A reply that comes with files. Plain string replies have none. */
+/** A message the assistant relays to another person, delivered into their own thread. */
+export interface HarnessOutbound {
+  readonly toPhone: string;
+  readonly text: string;
+}
+
+/** A reply that comes with files and/or messages to relay. Plain string replies have none. */
 export interface HarnessReply {
   readonly text: string;
   readonly attachments: readonly HarnessAttachment[];
+  readonly outbound: readonly HarnessOutbound[];
 }
 
 /** Relays one inbound text to the Agent Harness and returns the reply, or null to stay silent. */
@@ -34,6 +41,19 @@ function parseAttachments(value: unknown): HarnessAttachment[] {
       ? [{ id, name: name.trim(), mimeType }]
       : [];
   }).slice(0, MAX_ATTACHMENTS);
+}
+
+const E164 = /^\+[1-9]\d{6,14}$/;
+const MAX_OUTBOUND = 5;
+
+function parseOutbound(value: unknown): HarnessOutbound[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    const { toPhone, text } = (item ?? {}) as Record<string, unknown>;
+    return typeof toPhone === "string" && E164.test(toPhone) && typeof text === "string" && text.trim()
+      ? [{ toPhone, text: text.trim() }]
+      : [];
+  }).slice(0, MAX_OUTBOUND);
 }
 
 // The harness may run the local model several times (tools, then the reply) for one text.
@@ -186,6 +206,7 @@ export class HttpHarnessRelay implements HarnessRelay {
     )) throw new Error("The manager endpoint returned an invalid execution result.");
     if (typeof reply !== "string" || !reply.trim()) throw new Error("The Agent Harness returned no reply.");
     const attachments = parseAttachments(data?.attachments);
-    return attachments.length ? { text: reply.trim(), attachments } : reply.trim();
+    const outbound = parseOutbound((data as { outbound?: unknown })?.outbound);
+    return attachments.length || outbound.length ? { text: reply.trim(), attachments, outbound } : reply.trim();
   }
 }

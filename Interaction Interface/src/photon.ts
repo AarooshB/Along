@@ -43,6 +43,8 @@ export type PhotonEvent = readonly [space: PhotonSpace, message: PhotonMessage];
 interface PhotonConnection {
   messages: AsyncIterable<PhotonEvent>;
   stop(): Promise<void>;
+  /** Send a message to another person by E.164 handle, opening a 1:1 if needed. */
+  sendTo?(handle: string, text: string): Promise<SendResult["status"]>;
 }
 
 type Connect = (credentials: PhotonCredentials, signal: AbortSignal) => Promise<PhotonConnection>;
@@ -77,7 +79,18 @@ async function connectSpectrum({ projectId, projectSecret }: PhotonCredentials, 
     }
   }
 
-  return { messages: messages(), stop: () => app.stop() };
+  const sendTo = async (handle: string, text: string): Promise<SendResult["status"]> => {
+    try {
+      const space = await imessage(app).space.create(handle);
+      const sent = (await space.send(text)) as { id?: string; isSent?: boolean; sendErrorCode?: number } | undefined;
+      if (sent?.sendErrorCode) return "failed";
+      return sent?.id && sent.isSent !== false ? "accepted" : "uncertain";
+    } catch {
+      return "failed";
+    }
+  };
+
+  return { messages: messages(), stop: () => app.stop(), sendTo };
 }
 
 export function normalizePhotonMessage(
@@ -232,6 +245,7 @@ export class PhotonMessagingProvider implements MessagingProvider {
             canSend: () => connected,
             send: (text) => sendReply(space, message, text),
             ...(space.sendFile ? { sendFile: (file: OutboundFile) => sendFileReply(space, file) } : {}),
+            ...(connection.sendTo ? { sendTo: (handle: string, text: string) => connection.sendTo!(handle, text) } : {}),
           });
         }
       }

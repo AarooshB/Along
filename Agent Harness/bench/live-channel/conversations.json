@@ -33,5 +33,19 @@
     "conversationId": "dm-maya",
     "text": "can you make me a PDF report of the company's open tasks?",
     "expect": { "attachment": false }
+  },
+  {
+    "id": "relay-ask",
+    "sender": "+13105550403",
+    "conversationId": "dm-maya",
+    "text": "can you ask the manager if I can take Friday off?",
+    "expect": { "relayTo": "+13105550401" }
+  },
+  {
+    "id": "relay-back",
+    "sender": "+13105550401",
+    "conversationId": "dm-manager",
+    "text": "tell Maya yes, her Friday off is approved",
+    "expect": { "relayTo": "+13105550403" }
   }
 ]

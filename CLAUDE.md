@@ -104,5 +104,14 @@ Each project has its own guide. Follow it when you edit:
   attachments over the channel (a manager may use business tools over iMessage; staff may not). `launch.sh`
   staff mode derives the listener allow-list from `IMESSAGE_CONTACTS` and forwards `BUSINESS_API_TOKEN`.
   Verify off Photon with `npx tsx scripts/live-channel.ts bench/live-channel/conversations.json` (needs Ollama).
-  Design/plan under `Agent Harness/docs/superpowers/`. **Not yet switched on Photon** — doing so stops manager
-  mode; the launch.sh change also needs porting to `Along/launch.sh` (the owner's shortcut target).
+  Design/plan under `Agent Harness/docs/superpowers/`. Switched on Photon in staff mode (manager mode is off);
+  the launch.sh change was ported to `Along/launch.sh`.
+- 2026-12-19: relay between people. The `message_person` tool lets anyone ask the assistant to pass a message
+  to anyone else in the company ("ask the manager if I can take Friday off", "tell Maya yes") — delivered into
+  the recipient's own thread via `imessage(app).space.create(phone)`, naming the sender; both directions.
+  Relaying is open to all; only *changing* company data stays manager-only. Code: `tools/messagePersonTool.ts`,
+  `IdentityService.phoneFor`, `channels/relays.ts` → `ImessageOutcome.outbound`, and the listener's
+  `sendTo`/`HarnessReply.outbound`. A relay request routes to the agent even when it reads as availability.
+  Design/plan under `Agent Harness/docs/superpowers/` (`*-manager-staff-relay*`). Verify off Photon with
+  `scripts/live-channel.ts`. Limit: no cross-turn relay rate-limit; recipient-side recall of a relayed message
+  isn't stored.

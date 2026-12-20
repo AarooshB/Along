@@ -125,6 +125,18 @@ function migrate(db: DB): void {
     );
     CREATE INDEX IF NOT EXISTS staff_texts_company ON staff_texts (company_id, sent_at);
 
+    -- Messages one person asked the assistant to relay to another, held until the recipient next texts.
+    CREATE TABLE IF NOT EXISTS pending_relays (
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      company_id      TEXT NOT NULL,
+      to_employee_id  TEXT NOT NULL,
+      from_name       TEXT NOT NULL,
+      text            TEXT NOT NULL,
+      created_at      TEXT NOT NULL,
+      delivered_at    TEXT
+    );
+    CREATE INDEX IF NOT EXISTS pending_relays_recipient ON pending_relays (company_id, to_employee_id, delivered_at);
+
     -- Long-term memory (see docs/memory.md). Layer 1: the raw transcript of every text
     -- conversation (iMessage DMs, group chats, playground chat), assistant replies included.
     CREATE TABLE IF NOT EXISTS channel_messages (

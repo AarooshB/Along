@@ -17,6 +17,7 @@ import { createScheduleTools } from "./scheduleTool";
 import { createTicketTools } from "./ticketTools";
 import { createSearchMemoryTool } from "./searchMemoryTool";
 import { createMessagePersonTool } from "./messagePersonTool";
+import { InMemoryPendingRelayStore, type PendingRelayStore } from "../channels/pendingRelays";
 import type { MemoryRecall } from "../memory/recall";
 
 /** Everything the harness depends on. Each entry is an interface from ../contracts. */
@@ -49,7 +50,7 @@ export interface Services {
 export function registerDefaultTools(
   registry: ToolRegistry,
   services: Services,
-  opts: { profileMode?: "full" | "tool"; defaultTimezone?: string; intake?: IntakeService; staffTexts?: StaffTextStore; memory?: MemoryRecall } = {},
+  opts: { profileMode?: "full" | "tool"; defaultTimezone?: string; intake?: IntakeService; staffTexts?: StaffTextStore; memory?: MemoryRecall; pendingRelays?: PendingRelayStore; relayDelivery?: "pending" | "instant" } = {},
 ): ToolRegistry {
   const register = (tool: ToolDefinition, category: string, keywords: string[], timeoutMs = 12_000) => {
     const scheduleWrite = category === "schedule" && tool.mutating;
@@ -90,7 +91,11 @@ export function registerDefaultTools(
   for (const tool of createTicketTools({ tickets: services.tickets, employees: services.employees, companyProfile: services.companyProfile, timezoneOf }))
     register(tool, "tickets", ["task", "ticket", "todo", "reminder", "order", "fix", "restock", "done", "stock"]);
   if (opts.memory) register(createSearchMemoryTool(opts.memory), "memory", ["said", "remember", "preference", "recall", "previous"]);
-  register(createMessagePersonTool({ identities: services.identities, employees: services.employees }), "relay",
-    ["tell", "ask", "message", "let", "pass", "relay", "forward"]);
+  register(createMessagePersonTool({
+    identities: services.identities,
+    employees: services.employees,
+    pendingRelays: opts.pendingRelays ?? new InMemoryPendingRelayStore(),
+    delivery: opts.relayDelivery ?? "pending",
+  }), "relay", ["tell", "ask", "message", "let", "pass", "relay", "forward"]);
   return registry;
 }

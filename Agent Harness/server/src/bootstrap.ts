@@ -31,6 +31,7 @@ import { focusScheduleTools } from "./tools/scheduleFromMessagesTool";
 import { focusTicketTools } from "./tools/ticketTools";
 import { ImessageGateway } from "./channels/imessageGateway";
 import { SqliteStaffTextStore, type StaffTextStore } from "./channels/staffTexts";
+import { SqlitePendingRelayStore } from "./channels/pendingRelays";
 import { LongTermMemory } from "./memory";
 import { registerExternalTools, type ExternalOverrides } from "./tools/externalTools";
 import { missingBusinessOperand, routeExternal } from "./tools/externalRouting";
@@ -163,6 +164,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
   });
   if (!overrides.managerOnly) applyContactOverrides(local.directory, config.imessage.contacts);
   const staffTexts = new SqliteStaffTextStore(db, clock);
+  const pendingRelays = new SqlitePendingRelayStore(db, clock);
   const memory = config.memory.enabled
     ? new LongTermMemory({
         db,
@@ -184,6 +186,8 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     intake,
     staffTexts: overrides.managerOnly ? undefined : staffTexts,
     memory: memory?.recall,
+    pendingRelays,
+    relayDelivery: config.imessage.relay,
   });
   // Optional tools: calculator, dates, and (when configured) web search / fetch / research.
   registerExternalTools(registry, services, config, overrides.external);
@@ -237,6 +241,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     harness,
     staffTexts,
     memory,
+    pendingRelays,
     clock,
     wakeWord: config.imessage.wakeWord,
     defaultTimezone: config.defaultTimezone,

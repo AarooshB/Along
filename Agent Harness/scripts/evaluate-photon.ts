@@ -43,7 +43,7 @@ const runtime = runtimeFactory({
   ollama: { ...config.ollama, model: process.env.OLLAMA_MODEL || "qwen3.5:4b", temperature: 0, think: false },
   memory: { enabled: true, consolidateEveryMinutes: 10 },
   adapters: { ...config.adapters, action: "mock", memory: "mock" },
-  imessage: { contacts: "", apiKey: connection.apiKey, wakeWord: "along" },
+  imessage: { contacts: "", apiKey: connection.apiKey, wakeWord: "along", relay: "pending" },
   scheduleIntake: { useModel: false },
 }, {
   clock: () => fixedTime,

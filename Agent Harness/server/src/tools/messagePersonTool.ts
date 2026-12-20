@@ -8,6 +8,7 @@ import { z } from "zod";
 import { defineTool } from "../harness/toolRegistry";
 import type { ToolContext } from "../harness/types";
 import type { EmployeeDirectory, IdentityService, ServiceContext } from "../contracts";
+import type { PendingRelayStore } from "../channels/pendingRelays";
 
 export const messagePersonSchema = z.strictObject({
   to: z.string().trim().min(1).max(80).describe('Who to reach: "manager", or a person\'s name (e.g. "Maya").'),
@@ -25,7 +26,13 @@ export interface MessagePersonResult {
 const firstName = (displayName: string) =>
   displayName.replace(/\s*\(.*\)\s*$/, "").trim().split(/\s+/)[0] || displayName;
 
-export function createMessagePersonTool(opts: { identities: IdentityService; employees: EmployeeDirectory }) {
+export function createMessagePersonTool(opts: {
+  identities: IdentityService;
+  employees: EmployeeDirectory;
+  pendingRelays: PendingRelayStore;
+  /** "pending" holds the message for the recipient's next text; "instant" sends it right away. */
+  delivery: "pending" | "instant";
+}) {
   return defineTool<z.infer<typeof messagePersonSchema>, MessagePersonResult>({
     name: "message_person",
     description:
@@ -37,16 +44,18 @@ export function createMessagePersonTool(opts: { identities: IdentityService; emp
     metadata: { access: "internal_read", effect: "none", approval: "never" },
     examples: [{ label: "ask the manager if I can take Friday off", input: { to: "manager", message: "can I take Friday off?" } }],
     async execute(input, ctx: ToolContext): Promise<MessagePersonResult> {
+      const company = ctx.actor.companyId;
       const toManager = /^manager$/i.test(input.to.trim());
       let toName = input.to.trim();
-      let phone: string | undefined;
+      let employeeId: string | undefined;
 
       if (toManager) {
         toName = "the manager";
-        phone = opts.identities.phoneFor?.(ctx.actor.companyId, { role: "manager" });
+        const manager = (await opts.identities.list(company)).find((a) => a.role === "manager");
+        employeeId = manager?.employeeId;
       } else {
         const svc: ServiceContext = {
-          companyId: ctx.actor.companyId,
+          companyId: company,
           actor: { userId: ctx.actor.userId, role: ctx.actor.role as ServiceContext["actor"]["role"], employeeId: ctx.actor.employeeId },
         };
         const roster = await opts.employees.listEmployees(svc);
@@ -56,13 +65,23 @@ export function createMessagePersonTool(opts: { identities: IdentityService; emp
           ?? roster.find((e) => e.name.toLowerCase().includes(needle));
         if (!match) return { delivered: false, toName, reason: "unreachable" };
         toName = firstName(match.name);
-        phone = opts.identities.phoneFor?.(ctx.actor.companyId, { employeeId: match.id });
+        employeeId = match.id;
       }
 
-      if (!phone) return { delivered: false, toName, reason: "unreachable" };
+      // No one in the company by that name with a place to reach them.
+      if (!employeeId) return { delivered: false, toName, reason: "unreachable" };
       const sender = firstName(ctx.actor.displayName);
-      const text = toManager ? `${sender} asks: ${input.message}` : `${sender} says: ${input.message}`;
-      return { delivered: true, toName, toPhone: phone, text };
+
+      if (opts.delivery === "instant") {
+        const phone = opts.identities.phoneFor?.(company, toManager ? { role: "manager" } : { employeeId });
+        if (!phone) return { delivered: false, toName, reason: "unreachable" };
+        const text = toManager ? `${sender} asks: ${input.message}` : `${sender} says: ${input.message}`;
+        return { delivered: true, toName, toPhone: phone, text };
+      }
+
+      // Hold it for the recipient's next message to the assistant.
+      opts.pendingRelays.record(company, { toEmployeeId: employeeId, fromName: sender, text: input.message });
+      return { delivered: true, toName };
     },
     formatForModel: (out) =>
       out.delivered

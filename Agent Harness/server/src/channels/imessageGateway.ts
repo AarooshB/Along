@@ -29,6 +29,7 @@ import type { AgentHarness } from "../harness/agent";
 import type { AgentTurnResult } from "../harness/types";
 import { type Attachment, turnAttachments } from "../business/attachments";
 import { type Outbound, turnRelays } from "./relays";
+import type { PendingRelayStore } from "./pendingRelays";
 import { classifyStaffText, describeForSender, type StaffTextReading } from "./classifyStaffText";
 import { maskPhone, normalizePhone } from "./phone";
 import type { StaffTextStore } from "./staffTexts";
@@ -83,6 +84,8 @@ export interface ImessageGatewayOptions {
   staffTexts: StaffTextStore;
   /** Long-term memory: transcript of every conversation + consolidated facts. Optional. */
   memory?: LongTermMemory;
+  /** Messages held for a recipient, delivered on their next text. Optional. */
+  pendingRelays?: PendingRelayStore;
   clock: () => Date;
   /** Word that addresses the assistant in a group chat ("Along, who's on Friday?"). */
   wakeWord?: string;
@@ -115,6 +118,14 @@ export class ImessageGateway {
   async handle(raw: ImessageInbound): Promise<ImessageOutcome> {
     const msg = imessageInboundSchema.parse(raw);
     const outcome = await this.route(msg);
+    // Deliver any messages held for this person — in their own DM, on this reply, once each.
+    if (outcome.reply && outcome.sender.known && msg.chatType === "dm" && outcome.sender.actor.employeeId && this.opts.pendingRelays) {
+      const held = this.opts.pendingRelays.takeFor(outcome.sender.actor.companyId, outcome.sender.actor.employeeId);
+      if (held.length) {
+        const lines = held.map((h) => `${h.fromName} asked: ${h.text}`).join("\n");
+        outcome.reply = `${lines}\n\n${outcome.reply}`;
+      }
+    }
     if (outcome.sender.known && this.opts.memory) {
       try {
         this.opts.memory.recordExchange({

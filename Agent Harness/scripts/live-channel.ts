@@ -23,7 +23,7 @@ interface Turn {
   sender: string;
   conversationId: string;
   text: string;
-  expect?: { route?: string; attachment?: boolean; relayTo?: string };
+  expect?: { route?: string; attachment?: boolean; replyContains?: string };
 }
 
 const COMPANY = "crunch-tutor";
@@ -71,9 +71,9 @@ async function run() {
     if (turn.expect?.route) check(`${turn.id}: route`, outcome.route === turn.expect.route, `got ${outcome.route}`);
     if (turn.expect?.attachment === true) check(`${turn.id}: made a file`, files.length > 0, files.join(", ") || "no file");
     if (turn.expect?.attachment === false) check(`${turn.id}: no file (permission)`, files.length === 0, files.join(", "));
-    if (turn.expect?.relayTo) {
-      const targets = (outcome.outbound ?? []).map((o) => o.toPhone);
-      check(`${turn.id}: relayed to ${turn.expect.relayTo}`, targets.includes(turn.expect.relayTo), targets.join(", ") || "no relay");
+    if (turn.expect?.replyContains) {
+      const needle = turn.expect.replyContains;
+      check(`${turn.id}: reply mentions "${needle}"`, String(outcome.reply ?? "").toLowerCase().includes(needle.toLowerCase()), String(outcome.reply ?? "").slice(0, 120));
     }
   }
 

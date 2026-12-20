@@ -291,7 +291,7 @@ describe("I HTTP channel", () => {
 
   it("requires the channel key when one is configured and validates the body", async () => {
     const rt = testRuntime(new MockLLMClient([]), {
-      config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", apiKey: "s3cret", wakeWord: "along" } },
+      config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", apiKey: "s3cret", wakeWord: "along", relay: "pending" } },
     });
     const send = await start(rt);
     const msg = text(PHONES.priya, "I can't work Saturday");
@@ -413,7 +413,7 @@ describe("I channel artifact download", () => {
       config: {
         business: { ...config.business, enabled: true, apiToken: BIZ },
         scheduleIntake: { useModel: false },
-        imessage: { contacts: "", apiKey: CHAN, wakeWord: "along" },
+        imessage: { contacts: "", apiKey: CHAN, wakeWord: "along", relay: "pending" },
       },
     });
   // Channel calls present the channel key (route) and the business token (playground middleware).
@@ -454,6 +454,9 @@ describe("I channel artifact download", () => {
 });
 
 const CRUNCH = { manager: "+13105550401", maya: "+13105550403", jordan: "+13105550404" };
+// Instant relay (Option A): the tool returns a phone and the gateway emits an outbound directive.
+const instant = (llm: MockLLMClient) =>
+  testRuntime(llm, { config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", apiKey: undefined, wakeWord: "along", relay: "instant" } } });
 const relayScript = (to: string, message: string) =>
   new MockLLMClient([callTools(["message_person", { to, message }]), say("Passed it on.")]);
 type ChatResult = Awaited<ReturnType<TestRuntime["chat"]>>;
@@ -477,7 +480,7 @@ describe("I relay tool", () => {
   });
 
   it("relays staff -> manager, naming the sender", async () => {
-    const rt = runtime(relayScript("manager", "can I take Friday off?"));
+    const rt = instant(relayScript("manager", "can I take Friday off?"));
     try {
       const out = relayOutput(await chat(rt, USERS.crunchEmployee, "ask the manager if I can take Friday off"));
       expect(out).toMatchObject({ delivered: true, toPhone: CRUNCH.manager });
@@ -488,7 +491,7 @@ describe("I relay tool", () => {
   });
 
   it("relays manager -> a named staff member", async () => {
-    const rt = runtime(relayScript("Maya", "your shift moved to 5pm"));
+    const rt = instant(relayScript("Maya", "your shift moved to 5pm"));
     try {
       const out = relayOutput(await chat(rt, USERS.crunchManager, "tell Maya her shift moved to 5pm"));
       expect(out).toMatchObject({ delivered: true, toPhone: CRUNCH.maya });
@@ -498,7 +501,7 @@ describe("I relay tool", () => {
   });
 
   it("relays staff -> staff (relaying is not role-gated)", async () => {
-    const rt = runtime(relayScript("Jordan", "can you cover me?"));
+    const rt = instant(relayScript("Jordan", "can you cover me?"));
     try {
       const out = relayOutput(await chat(rt, USERS.crunchEmployee, "ask Jordan to cover me"));
       expect(out).toMatchObject({ delivered: true, toPhone: CRUNCH.jordan });
@@ -524,7 +527,7 @@ describe("I relay tool", () => {
 
 describe("I relay delivery", () => {
   it("surfaces a manager's relay as an outbound directive", async () => {
-    const rt = runtime(new MockLLMClient([callTools(["message_person", { to: "Maya", message: "shift at 5pm" }]), say("Told Maya.")]));
+    const rt = instant(new MockLLMClient([callTools(["message_person", { to: "Maya", message: "shift at 5pm" }]), say("Told Maya.")]));
     try {
       const out = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "tell Maya her shift is at 5pm"));
       expect(out.outbound).toEqual([{ toPhone: CRUNCH.maya, text: expect.stringContaining("shift at 5pm") }]);
@@ -534,7 +537,7 @@ describe("I relay delivery", () => {
   });
 
   it("routes a staff relay request to the agent even when it reads as availability", async () => {
-    const rt = runtime(new MockLLMClient([callTools(["message_person", { to: "manager", message: "can I take Friday off?" }]), say("Passed it to Alex.")]));
+    const rt = instant(new MockLLMClient([callTools(["message_person", { to: "manager", message: "can I take Friday off?" }]), say("Passed it to Alex.")]));
     try {
       const out = await rt.imessage.handle(text(PHONES_CRUNCH.employee, "ask the manager if I can take Friday off"));
       expect(out.route).toBe("agent");
@@ -565,12 +568,35 @@ describe("I relay delivery", () => {
   });
 
   it("does not re-send the relay on redelivery of the same messageId", async () => {
-    const rt = runtime(new MockLLMClient([callTools(["message_person", { to: "Maya", message: "x" }]), say("ok")]));
+    const rt = instant(new MockLLMClient([callTools(["message_person", { to: "Maya", message: "x" }]), say("ok")]));
     try {
       const first = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "tell Maya x", { messageId: "rdup" }));
       const second = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "tell Maya x", { messageId: "rdup" }));
       expect(first.outbound).toHaveLength(1);
       expect(second.outbound).toEqual(first.outbound);
+    } finally {
+      rt.db.close();
+    }
+  });
+});
+
+describe("I relay fallback (deliver on next contact)", () => {
+  it("holds a relay and delivers it the next time the recipient texts, once", async () => {
+    const rt = runtime(new MockLLMClient([
+      callTools(["message_person", { to: "manager", message: "can I take Friday off?" }]), say("I'll let Alex know."),
+      say("Hey, how can I help?"),
+      say("Sure thing."),
+    ]));
+    try {
+      // Maya asks the manager — held for the manager, no proactive push.
+      const asked = await rt.imessage.handle(text(PHONES_CRUNCH.employee, "ask the manager if I can take Friday off"));
+      expect(asked.outbound ?? []).toEqual([]);
+      // The manager's next message carries the relayed request.
+      const first = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "hi"));
+      expect(first.reply).toMatch(/Maya.*Friday/);
+      // Delivered once, not again.
+      const second = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "anything for me?"));
+      expect(second.reply ?? "").not.toMatch(/Friday/);
     } finally {
       rt.db.close();
     }

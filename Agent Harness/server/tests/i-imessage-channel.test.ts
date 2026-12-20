@@ -521,3 +521,58 @@ describe("I relay tool", () => {
     }
   });
 });
+
+describe("I relay delivery", () => {
+  it("surfaces a manager's relay as an outbound directive", async () => {
+    const rt = runtime(new MockLLMClient([callTools(["message_person", { to: "Maya", message: "shift at 5pm" }]), say("Told Maya.")]));
+    try {
+      const out = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "tell Maya her shift is at 5pm"));
+      expect(out.outbound).toEqual([{ toPhone: CRUNCH.maya, text: expect.stringContaining("shift at 5pm") }]);
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("routes a staff relay request to the agent even when it reads as availability", async () => {
+    const rt = runtime(new MockLLMClient([callTools(["message_person", { to: "manager", message: "can I take Friday off?" }]), say("Passed it to Alex.")]));
+    try {
+      const out = await rt.imessage.handle(text(PHONES_CRUNCH.employee, "ask the manager if I can take Friday off"));
+      expect(out.route).toBe("agent");
+      expect(out.outbound?.[0]).toMatchObject({ toPhone: CRUNCH.manager });
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("emits no outbound for a plain turn", async () => {
+    const rt = runtime(new MockLLMClient([say("Our hours are 9 to 5.")]));
+    try {
+      const out = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "what are our hours"));
+      expect(out.outbound ?? []).toEqual([]);
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("emits no outbound when the person can't be reached", async () => {
+    const rt = runtime(new MockLLMClient([callTools(["message_person", { to: "Zzz", message: "hi" }]), say("Couldn't find Zzz.")]));
+    try {
+      const out = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "tell Zzz hi"));
+      expect(out.outbound ?? []).toEqual([]);
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("does not re-send the relay on redelivery of the same messageId", async () => {
+    const rt = runtime(new MockLLMClient([callTools(["message_person", { to: "Maya", message: "x" }]), say("ok")]));
+    try {
+      const first = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "tell Maya x", { messageId: "rdup" }));
+      const second = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "tell Maya x", { messageId: "rdup" }));
+      expect(first.outbound).toHaveLength(1);
+      expect(second.outbound).toEqual(first.outbound);
+    } finally {
+      rt.db.close();
+    }
+  });
+});

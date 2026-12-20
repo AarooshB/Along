@@ -28,6 +28,7 @@ import type { Actor, CompanyProfileService, EmployeeDirectory, IdentityService, 
 import type { AgentHarness } from "../harness/agent";
 import type { AgentTurnResult } from "../harness/types";
 import { type Attachment, turnAttachments } from "../business/attachments";
+import { type Outbound, turnRelays } from "./relays";
 import { classifyStaffText, describeForSender, type StaffTextReading } from "./classifyStaffText";
 import { maskPhone, normalizePhone } from "./phone";
 import type { StaffTextStore } from "./staffTexts";
@@ -70,6 +71,8 @@ export interface ImessageOutcome {
   turn?: AgentTurnResult;
   /** Files the turn created, for the channel to send after the reply. Present whenever `turn` is. */
   attachments?: Attachment[];
+  /** Messages the turn relays to other people, for the channel to send into their threads. */
+  outbound?: Outbound[];
 }
 
 export interface ImessageGatewayOptions {
@@ -93,6 +96,9 @@ export const UNKNOWN_SENDER_REPLY =
 /** Problem reports or task requests mixed into an availability text still go to the agent. */
 const TASK_HINT =
   /\b(broken|broke|leak\w*|fix|repair|ticket|task|remind\w*|clean\w*|restock|order|out of|ran out|spill\w*|not working|stopped working)\b/i;
+
+/** "ask the manager …", "tell Maya …": a request to pass a message on goes to the agent, not just capture. */
+const RELAY_HINT = /\b(?:tell|ask|let|remind|text|message|forward)\s+(?:the\s+)?[a-z]{2,}/i;
 
 /** In a group chat, these go to the assistant even when it isn't addressed: a problem report or a finished task. */
 const GROUP_TASK_HINT =
@@ -162,19 +168,19 @@ export class ImessageGateway {
 
     if (reading && staffText?.recorded) {
       const ack = acknowledgement(actor, reading);
-      if (!TASK_HINT.test(text)) {
+      if (!TASK_HINT.test(text) && !RELAY_HINT.test(text)) {
         // In a group, an availability text that isn't addressed to the assistant is saved quietly.
         if (msg.chatType === "group" && !wakeWord) return { reply: null, route: "group_observed", sender, staffText };
         return { reply: ack, route: "staff_text_ack", sender, staffText };
       }
-      // "I can't do Saturday, and the dishwasher is leaking": acknowledge the availability and
-      // let the agent handle the rest of the message.
+      // "I can't do Saturday, and the dishwasher is leaking" / "ask the manager if I can take Friday off":
+      // acknowledge the availability and let the agent handle the task or relay in the rest of the message.
       const turn = await this.agentTurn(actor, msg, text);
-      return { reply: `${ack}\n\n${turn.reply}`, route: "agent", sender, staffText, turn, attachments: turnAttachments(turn) };
+      return { reply: `${ack}\n\n${turn.reply}`, route: "agent", sender, staffText, turn, attachments: turnAttachments(turn), outbound: turnRelays(turn) };
     }
 
     const turn = await this.agentTurn(actor, msg, text);
-    return { reply: turn.reply, route: "agent", sender, staffText, turn, attachments: turnAttachments(turn) };
+    return { reply: turn.reply, route: "agent", sender, staffText, turn, attachments: turnAttachments(turn), outbound: turnRelays(turn) };
   }
 
   private async agentTurn(actor: Actor, msg: z.infer<typeof imessageInboundSchema>, text: string) {

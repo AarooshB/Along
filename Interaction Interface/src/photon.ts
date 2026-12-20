@@ -61,9 +61,14 @@ async function connectSpectrum({ projectId, projectSecret }: PhotonCredentials, 
     options: { logLevel: "silent" },
   });
 
+  // The live space object a person last texted from. Sending through it (the same object replies use)
+  // is reliable; a space fabricated by space.create/get is the fallback for someone not seen this session.
+  const liveSpaces = new Map<string, { send(text: string): Promise<unknown> }>();
+
   async function* messages(): AsyncIterable<PhotonEvent> {
     for await (const [space, message] of app.messages) {
       if (message.platform !== "imessage") continue;
+      if (message.direction === "inbound" && message.sender?.id) liveSpaces.set(message.sender.id, space);
       yield [{
         id: space.id,
         type: imessage(space).type,
@@ -80,14 +85,11 @@ async function connectSpectrum({ projectId, projectSecret }: PhotonCredentials, 
   }
 
   const sendTo = async (handle: string, text: string): Promise<SendResult["status"]> => {
-    try {
-      const space = await imessage(app).space.create(handle);
-      const sent = (await space.send(text)) as { id?: string; isSent?: boolean; sendErrorCode?: number } | undefined;
-      if (sent?.sendErrorCode) return "failed";
-      return sent?.id && sent.isSent !== false ? "accepted" : "uncertain";
-    } catch {
-      return "failed";
-    }
+    // Prefer the live space from this person's own thread; fall back to resolving one by handle.
+    const space = liveSpaces.get(handle) ?? (await imessage(app).space.create(handle));
+    const sent = (await space.send(text)) as { id?: string; isSent?: boolean; sendErrorCode?: number } | undefined;
+    if (sent?.sendErrorCode) return "failed";
+    return sent?.id && sent.isSent !== false ? "accepted" : "uncertain";
   };
 
   return { messages: messages(), stop: () => app.stop(), sendTo };

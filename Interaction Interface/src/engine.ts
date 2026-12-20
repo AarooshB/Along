@@ -127,8 +127,9 @@ export class InteractionEngine {
       try {
         if (!incoming.sendTo) throw new Error("Relaying is unavailable on this provider.");
         status = await incoming.sendTo(relay.toPhone, relay.text);
-      } catch {
+      } catch (error) {
         status = "failed";
+        this.log(`Outbound relay error: ${error instanceof Error ? error.message : String(error)}`);
       }
       this.log(`Outbound relay ${status}.`);
       if (status === "failed" && !signal.aborted) {

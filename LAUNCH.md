@@ -57,6 +57,21 @@ From the **employee** phone (+1 510 461 3107):
 Back on the **manager** phone: `what did Maya say about Tuesday?` → it recalls Maya's note (managers see
 staff memory; the other way around is blocked). Read `./launch.sh logs agent` as they text.
 
+### Passing messages between the two (relay)
+
+Anyone can ask the assistant to carry a message to anyone else in the company — it delivers it to that
+person's own thread and names the sender. Changing company data stays manager-only; passing a message is open
+to everyone.
+
+- From the **employee** phone: `ask the manager if I can take Friday off` → the **manager** phone receives
+  "Maya asks: can I take Friday off?".
+- From the **manager** phone: `tell Maya yes, Friday off is approved` → the **employee** phone receives
+  "Alex says: yes, Friday off is approved".
+
+Cold-start caveat: the first message to a person reliably lands only if that number already has a thread with
+the Photon number. Both of your phones have texted it, so they're fine; a brand-new number should text the
+assistant once first.
+
 ## What the script does
 
 1. **Folder.** The git repo is `Along/`. Each branch runs from its own git worktree folder

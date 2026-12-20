@@ -124,6 +124,37 @@ export class LocalDirectory implements IdentityService, EmployeeDirectory {
     };
   }
 
+  /**
+   * Reverse of resolvePhone: a person's linked phone, matched whether their contact was stored by
+   * employee id or by user id. A role (e.g. "manager") expands through the company's user accounts.
+   */
+  phoneFor(companyId: string, target: { employeeId?: string; userId?: string; role?: string }): string | undefined {
+    const userIds = new Set<string>();
+    const employeeIds = new Set<string>();
+    if (target.userId) userIds.add(target.userId);
+    if (target.employeeId) employeeIds.add(target.employeeId);
+    const addUser = (row: { user_id: string; employee_id: string | null } | undefined) => {
+      if (!row) return;
+      userIds.add(row.user_id);
+      if (row.employee_id) employeeIds.add(row.employee_id);
+    };
+    if (target.role) {
+      for (const row of this.db.prepare(`SELECT user_id, employee_id FROM users WHERE company_id = ? AND role = ?`)
+        .all(companyId, target.role) as { user_id: string; employee_id: string | null }[]) addUser(row);
+    }
+    if (target.employeeId) {
+      addUser(this.db.prepare(`SELECT user_id, employee_id FROM users WHERE company_id = ? AND employee_id = ?`)
+        .get(companyId, target.employeeId) as { user_id: string; employee_id: string | null } | undefined);
+    }
+    if (target.userId) {
+      addUser(this.db.prepare(`SELECT user_id, employee_id FROM users WHERE user_id = ?`)
+        .get(target.userId) as { user_id: string; employee_id: string | null } | undefined);
+    }
+    const rows = this.db.prepare(`SELECT phone, employee_id, user_id FROM phone_contacts WHERE company_id = ?`)
+      .all(companyId) as { phone: string; employee_id: string | null; user_id: string | null }[];
+    return rows.find((r) => (r.user_id && userIds.has(r.user_id)) || (r.employee_id && employeeIds.has(r.employee_id)))?.phone;
+  }
+
   async list(companyId?: string): Promise<Actor[]> {
     const rows = (
       companyId

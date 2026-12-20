@@ -452,3 +452,72 @@ describe("I channel artifact download", () => {
     }
   });
 });
+
+const CRUNCH = { manager: "+13105550401", maya: "+13105550403", jordan: "+13105550404" };
+const relayScript = (to: string, message: string) =>
+  new MockLLMClient([callTools(["message_person", { to, message }]), say("Passed it on.")]);
+type ChatResult = Awaited<ReturnType<TestRuntime["chat"]>>;
+const relayOutput = (r: ChatResult) => r.toolResults.find((t) => t.tool === "message_person")?.output as
+  { delivered: boolean; toPhone?: string; text?: string; reason?: string } | undefined;
+const chat = (rt: TestRuntime, userId: string, message: string) =>
+  rt.chat({ userId, sessionId: `relay-${userId}`, message });
+
+describe("I relay tool", () => {
+  it("reverse-resolves a person to their phone (manager by role, staff by employee id)", async () => {
+    const rt = runtime();
+    try {
+      const dir = rt.local!.directory;
+      expect(dir.phoneFor(COMPANIES.crunch, { role: "manager" })).toBe(CRUNCH.manager);
+      expect(dir.phoneFor(COMPANIES.crunch, { employeeId: "ct-t1" })).toBe(CRUNCH.maya); // mapped via user account
+      expect(dir.phoneFor(COMPANIES.crunch, { employeeId: "ct-t2" })).toBe(CRUNCH.jordan); // mapped via employee id
+      expect(dir.phoneFor(COMPANIES.crunch, { employeeId: "ghost" })).toBeUndefined();
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("relays staff -> manager, naming the sender", async () => {
+    const rt = runtime(relayScript("manager", "can I take Friday off?"));
+    try {
+      const out = relayOutput(await chat(rt, USERS.crunchEmployee, "ask the manager if I can take Friday off"));
+      expect(out).toMatchObject({ delivered: true, toPhone: CRUNCH.manager });
+      expect(String(out?.text)).toMatch(/Maya.*Friday/);
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("relays manager -> a named staff member", async () => {
+    const rt = runtime(relayScript("Maya", "your shift moved to 5pm"));
+    try {
+      const out = relayOutput(await chat(rt, USERS.crunchManager, "tell Maya her shift moved to 5pm"));
+      expect(out).toMatchObject({ delivered: true, toPhone: CRUNCH.maya });
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("relays staff -> staff (relaying is not role-gated)", async () => {
+    const rt = runtime(relayScript("Jordan", "can you cover me?"));
+    try {
+      const out = relayOutput(await chat(rt, USERS.crunchEmployee, "ask Jordan to cover me"));
+      expect(out).toMatchObject({ delivered: true, toPhone: CRUNCH.jordan });
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("reports when it can't reach the person, and changes nothing", async () => {
+    const rt = runtime(relayScript("Zzz", "hi"));
+    try {
+      const before = (await rt.services.tickets.listTickets(await svcCtx(rt, USERS.crunchEmployee))).length;
+      const out = relayOutput(await chat(rt, USERS.crunchEmployee, "tell Zzz hi"));
+      expect(out).toMatchObject({ delivered: false, reason: "unreachable" });
+      expect(out?.toPhone).toBeUndefined();
+      const after = (await rt.services.tickets.listTickets(await svcCtx(rt, USERS.crunchEmployee))).length;
+      expect(after).toBe(before);
+    } finally {
+      rt.db.close();
+    }
+  });
+});

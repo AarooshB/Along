@@ -16,6 +16,7 @@ import type { StaffTextStore } from "../channels/staffTexts";
 import { createScheduleTools } from "./scheduleTool";
 import { createTicketTools } from "./ticketTools";
 import { createSearchMemoryTool } from "./searchMemoryTool";
+import { createMessagePersonTool } from "./messagePersonTool";
 import type { MemoryRecall } from "../memory/recall";
 
 /** Everything the harness depends on. Each entry is an interface from ../contracts. */
@@ -89,5 +90,7 @@ export function registerDefaultTools(
   for (const tool of createTicketTools({ tickets: services.tickets, employees: services.employees, companyProfile: services.companyProfile, timezoneOf }))
     register(tool, "tickets", ["task", "ticket", "todo", "reminder", "order", "fix", "restock", "done", "stock"]);
   if (opts.memory) register(createSearchMemoryTool(opts.memory), "memory", ["said", "remember", "preference", "recall", "previous"]);
+  register(createMessagePersonTool({ identities: services.identities, employees: services.employees }), "relay",
+    ["tell", "ask", "message", "let", "pass", "relay", "forward"]);
   return registry;
 }

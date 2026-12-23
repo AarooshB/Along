@@ -373,6 +373,28 @@ export function createApp(rt: Runtime) {
     res.json(rt.staffTexts.list(actor.companyId, { limit: 100 }));
   });
 
+  /**
+   * Personal assistants in one group chat (managers only, the manager's own company): members,
+   * coverage requests, what the assistants are waiting on, and the typed messages they exchanged.
+   */
+  app.get("/api/groups/:conversationId/coverage", async (req, res) => {
+    const actor = await actorOf(req);
+    if (actor.role !== "manager") {
+      res.status(403).json({ error: "Only managers can read group coverage." });
+      return;
+    }
+    const conversationId = String(req.params.conversationId);
+    const bots = rt.groupBots?.store;
+    if (!bots) return void res.json({ enabled: false, members: [], coverage: [], prompts: [], messages: [] });
+    res.json({
+      enabled: true,
+      members: bots.members(actor.companyId, conversationId),
+      coverage: bots.coverages(actor.companyId, conversationId),
+      prompts: bots.openPrompts(actor.companyId, conversationId),
+      messages: bots.botMessages(actor.companyId, conversationId, 50),
+    });
+  });
+
   // ── Long-term memory (read-only views; see docs/memory.md) ──
   const viewerOf = (actor: { companyId: string; role: string; employeeId?: string }) =>
     ({ companyId: actor.companyId, role: actor.role, employeeId: actor.employeeId });

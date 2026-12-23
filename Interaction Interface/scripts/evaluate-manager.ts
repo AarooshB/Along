@@ -80,7 +80,7 @@ async function evaluate(options: ReturnType<typeof readOptions>, databasePath: s
     }
   }
   const photon = new PhotonMessagingProvider(
-    { projectId: "fixture", projectSecret: "fixture" }, new Set([FIXTURE_MANAGER]), log,
+    { projectId: "pho_prj_fixture", apiKey: "pho_sk_fixture", agentHandle: "+14155550100", databasePath }, new Set([FIXTURE_MANAGER]), log,
     async () => ({ messages: messages(), stop: async () => { events.end(); } }),
     { allowGroups: options.mode === "harness" },
   );

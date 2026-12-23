@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type Actor, type ImessageOutcome, type MemoryRecord, type ScheduleDraft, type StaffText, type Ticket } from "../api";
+import { api, type Actor, type GroupCoverage, type ImessageOutcome, type MemoryRecord, type ScheduleDraft, type StaffText, type Ticket } from "../api";
 
 interface Contact {
   phone: string;
@@ -11,6 +11,8 @@ interface Message {
   id: string;
   /** Sender phone, or "assistant". */
   from: string;
+  /** Which assistant spoke ("Along", "Maya's assistant"), for assistant messages. */
+  name?: string;
   text: string;
   at: Date;
 }
@@ -34,7 +36,10 @@ const ROUTE_LABEL: Record<ImessageOutcome["route"], string> = {
   staff_text_ack: "Saved for scheduling",
   agent: "Agent turn",
   group_observed: "Group text · not addressed",
+  group_bots: "Personal assistants",
 };
+
+const MAX_PHONES = 4;
 
 const STAFF_SAMPLES = [
   "I can't work Saturday",
@@ -45,6 +50,10 @@ const STAFF_SAMPLES = [
   "when am I working Friday?",
 ];
 const GROUP_SAMPLES = [
+  "can't make Friday, can someone cover?",
+  "yes",
+  "approve",
+  "Jordan's assistant, is Jordan free Saturday?",
   "I can't do Saturday",
   "the espresso machine is broken again",
   "fixed the espresso machine",
@@ -99,6 +108,7 @@ export function ImessageStudio({
   const [tasks, setTasks] = useState<Ticket[]>([]);
   const [draft, setDraft] = useState<ScheduleDraft | null>(null);
   const [memory, setMemory] = useState<MemoryRecord[]>([]);
+  const [coverage, setCoverage] = useState<GroupCoverage | null>(null);
   const [pending, setPending] = useState<Record<string, boolean>>({});
   const pendingRef = useRef<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
@@ -109,18 +119,20 @@ export function ImessageStudio({
 
   const manager = identities.find((i) => i.companyId === companyId && i.role === "manager");
   const prefix = `sim-${run}-`;
+  const groupConversation = `${prefix}group-${companyId}`;
 
   const refreshSide = useCallback(() => {
     if (!manager) {
-      setInbox([]); setTasks([]); setDraft(null); setMemory([]);
+      setInbox([]); setTasks([]); setDraft(null); setMemory([]); setCoverage(null);
       return;
     }
     const uid = manager.userId;
+    api.groupCoverage(uid, groupConversation).then(setCoverage).catch(() => setCoverage(null));
     api.staffTexts(uid).then(setInbox).catch(() => setInbox([]));
     api.tickets(uid).then(setTasks).catch(() => {});
     api.schedules(uid).then((d) => setDraft(d[0] ?? null)).catch(() => {});
     api.memory(uid).then((m) => setMemory(m.records)).catch(() => {});
-  }, [manager]);
+  }, [manager, groupConversation]);
 
   /** Rebuild every thread from the saved transcript (the manager may read all of the company's). */
   const syncThreads = useCallback(async () => {
@@ -133,6 +145,7 @@ export function ImessageStudio({
       server[key] = msgs.map((m) => ({
         id: `s${m.seq}`,
         from: m.senderKind === "assistant" ? ASSISTANT : phoneOf(m.senderUserId) ?? m.senderName,
+        ...(m.senderKind === "assistant" ? { name: m.senderName } : {}),
         text: m.text,
         at: new Date(m.sentAt),
       }));
@@ -188,7 +201,12 @@ export function ImessageStudio({
         sentAt: new Date().toISOString(),
         chatType: chat,
       });
-      if (outcome.reply !== null) append({ id: crypto.randomUUID(), from: ASSISTANT, text: outcome.reply, at: new Date() });
+      // Several assistants may answer one group text: one bubble each, in order.
+      if (outcome.messages?.length) {
+        for (const m of outcome.messages) append({ id: crypto.randomUUID(), from: ASSISTANT, name: m.speaker, text: m.text, at: new Date() });
+      } else if (outcome.reply !== null) {
+        append({ id: crypto.randomUUID(), from: ASSISTANT, text: outcome.reply, at: new Date() });
+      }
       setActivity((a) => [{
         id: crypto.randomUUID(), at: new Date(), who: fullName(contact.actor), text: body, chat, outcome,
         ms: Math.round(performance.now() - started),
@@ -218,6 +236,11 @@ export function ImessageStudio({
 
   const staffDefault = contacts.find((c) => c.actor.role === "employee")?.phone ?? contacts[0]?.phone ?? "";
   const managerDefault = contacts.find((c) => c.actor.role === "manager")?.phone ?? contacts[1]?.phone ?? "";
+  // Two phones to start; add up to four to try the group with several people and their assistants.
+  const [extraPhones, setExtraPhones] = useState<string[]>([]);
+  useEffect(() => setExtraPhones([]), [companyId]);
+  const usedPhones = [staffDefault, managerDefault, ...extraPhones];
+  const nextPhone = contacts.find((c) => !usedPhones.includes(c.phone))?.phone;
 
   return (
     <div className="studio">
@@ -230,13 +253,21 @@ export function ImessageStudio({
             are saved, so they're still here after a reload, and the assistant remembers what people said.
           </p>
         </div>
-        <button className="ghost" onClick={clearConversations} title="Start new conversations. Saved ones stay in memory.">New conversations</button>
+        <div className="studio-actions">
+          {nextPhone && 2 + extraPhones.length < MAX_PHONES && (
+            <button className="ghost" onClick={() => setExtraPhones((p) => [...p, nextPhone])} title="Add another person's phone">Add phone</button>
+          )}
+          {extraPhones.length > 0 && (
+            <button className="ghost" onClick={() => setExtraPhones((p) => p.slice(0, -1))}>Remove phone</button>
+          )}
+          <button className="ghost" onClick={clearConversations} title="Start new conversations. Saved ones stay in memory.">New conversations</button>
+        </div>
       </div>
       {error && <div className="error-box">{error}</div>}
 
       <div className="studio-grid">
         {contacts.length > 0 && (
-          <>
+          <div className={`studio-phones phones-${2 + extraPhones.length}`}>
             <Phone
               key={`a-${companyId}`}
               contacts={contacts}
@@ -255,7 +286,19 @@ export function ImessageStudio({
               threadKey={threadKey}
               onSend={send}
             />
-          </>
+            {extraPhones.map((phone, i) => (
+              <Phone
+                key={`x${i}-${companyId}`}
+                contacts={contacts}
+                initialPhone={phone}
+                threads={threads}
+                pending={pending}
+                threadKey={threadKey}
+                onSend={send}
+                initialChat="group"
+              />
+            ))}
+          </div>
         )}
 
         <aside className="studio-side">
@@ -272,6 +315,34 @@ export function ImessageStudio({
               </ol>
             )}
           </section>
+
+          {coverage?.enabled && (coverage.coverage.length > 0 || coverage.members.length > 0) && (
+            <section className="result-section">
+              <div className="section-head">
+                <strong>Group assistants</strong>
+                <span className="count">{coverage.members.filter((m) => m.botEnabled).length} on</span>
+              </div>
+              <p className="small muted">
+                In the group: {coverage.members.map((m) => `${fullName({ displayName: m.displayName } as Actor)}${m.botEnabled ? "" : " (assistant off)"}`).join(", ") || "nobody yet"}
+              </p>
+              {coverage.coverage.length === 0 ? (
+                <p className="empty small">No coverage requests yet. In the group, text “can't make Friday, can someone cover?”.</p>
+              ) : (
+                <ul className="inbox">
+                  {[...coverage.coverage].reverse().slice(0, 6).map((c) => (
+                    <li key={c.id}>
+                      <strong>#{c.id} {c.shift.date} {c.shift.start}–{c.shift.end}</strong>{" "}
+                      <span className={`badge ${c.status === "applied" ? "good" : ["rejected", "declined_all", "expired"].includes(c.status) ? "bad" : "neutral"}`}>{c.status.replace("_", " ")}</span>
+                      <div className="muted small">
+                        for {c.requesterEmployeeId}{c.candidateEmployeeId ? ` · asked ${c.candidateEmployeeId}` : ""}
+                        {coverage.prompts.some((p) => p.coverageId === c.id) ? " · waiting on a reply" : ""}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
 
           <section className="result-section">
             <div className="section-head">
@@ -369,16 +440,18 @@ function Phone({
   pending,
   threadKey,
   onSend,
+  initialChat = "dm",
 }: {
   contacts: Contact[];
   initialPhone: string;
+  initialChat?: ChatType;
   threads: Record<string, Message[]>;
   pending: Record<string, boolean>;
   threadKey: (chat: ChatType, phone: string) => string;
   onSend: (phone: string, chat: ChatType, text: string) => Promise<void>;
 }) {
   const [phone, setPhone] = useState(initialPhone);
-  const [chat, setChat] = useState<ChatType>("dm");
+  const [chat, setChat] = useState<ChatType>(initialChat);
   const [draft, setDraft] = useState("");
   const scroller = useRef<HTMLDivElement>(null);
   const me = contacts.find((c) => c.phone === phone) ?? contacts[0];
@@ -420,7 +493,7 @@ function Phone({
         <div className="phone-head">
           <div className="avatar">{chat === "group" ? "👥" : "A"}</div>
           <div className="phone-title">{chat === "group" ? "Staff group chat" : "Along"}</div>
-          <div className="phone-sub">{chat === "group" ? "everyone + Along" : "team assistant"}</div>
+          <div className="phone-sub">{chat === "group" ? "everyone + their assistants" : "team assistant"}</div>
           <div className="seg phone-seg" role="group" aria-label="Conversation">
             <button className={chat === "dm" ? "on" : ""} onClick={() => setChat("dm")}>Along</button>
             <button className={chat === "group" ? "on" : ""} onClick={() => setChat("group")}>Group</button>
@@ -432,17 +505,19 @@ function Phone({
             <div className="phone-empty">
               {chat === "dm"
                 ? `You're ${firstName(me.actor)}. Text the assistant like you would a coworker.`
-                : "Everyone's texts show up here. Start a text with “Along,” to ask the assistant."}
+                : "Everyone's texts show up here, and everyone has their own assistant. Try “can't make Friday, can someone cover?”, or start with “Along,” to ask the team assistant."}
             </div>
           )}
           {messages.map((m, i) => {
             const mine = m.from === me.phone;
             const prev = messages[i - 1];
-            const showName = chat === "group" && !mine && prev?.from !== m.from;
+            const showName = chat === "group" && !mine && (prev?.from !== m.from || prev?.name !== m.name);
+            // A personal assistant's line starts with its name; the bubble label already shows it.
+            const body = m.name && m.text.startsWith(`${m.name}: `) ? m.text.slice(m.name.length + 2) : m.text;
             return (
               <div key={m.id} className={`bubble-row ${mine ? "mine" : "theirs"}`}>
-                {showName && <div className="bubble-name">{m.from === ASSISTANT ? "Along" : nameOf(m.from)}</div>}
-                <div className={`bubble ${mine ? "mine" : m.from === ASSISTANT ? "bot" : "theirs"}`}>{m.text}</div>
+                {showName && <div className="bubble-name">{m.from === ASSISTANT ? m.name ?? "Along" : nameOf(m.from)}</div>}
+                <div className={`bubble ${mine ? "mine" : m.from === ASSISTANT ? (m.name && m.name !== "Along" ? "bot persona" : "bot") : "theirs"}`}>{body}</div>
               </div>
             );
           })}

@@ -174,6 +174,101 @@ function migrate(db: DB): void {
       last_seq        INTEGER NOT NULL,
       PRIMARY KEY (company_id, conversation_id)
     );
+
+    -- Personal assistants in group chats (see docs/group-bots.md). Everyone who texts a group
+    -- becomes a member, and each member has their own assistant (bot) in that group.
+    CREATE TABLE IF NOT EXISTS group_members (
+      company_id      TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      user_id         TEXT NOT NULL,
+      employee_id     TEXT,
+      display_name    TEXT NOT NULL,
+      role            TEXT NOT NULL,
+      bot_enabled     INTEGER NOT NULL DEFAULT 1,
+      joined_at       TEXT NOT NULL,
+      PRIMARY KEY (company_id, conversation_id, user_id)
+    );
+
+    -- One request to cover a shift, negotiated by the assistants in a group.
+    CREATE TABLE IF NOT EXISTS coverage_requests (
+      id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+      company_id            TEXT NOT NULL,
+      conversation_id       TEXT NOT NULL,
+      source_message_id     TEXT NOT NULL,
+      requester_user_id     TEXT NOT NULL,
+      requester_employee_id TEXT NOT NULL,
+      draft_id              INTEGER NOT NULL,
+      shift_id              TEXT NOT NULL,
+      date                  TEXT NOT NULL,
+      start                 TEXT NOT NULL,
+      end                   TEXT NOT NULL,
+      label                 TEXT,
+      status                TEXT NOT NULL CHECK (status IN ('asking', 'awaiting_person', 'awaiting_manager',
+                              'applied', 'rejected', 'declined_all', 'cancelled', 'expired')),
+      candidate_employee_id TEXT,
+      candidates_json       TEXT NOT NULL DEFAULT '[]',
+      bot_message_count     INTEGER NOT NULL DEFAULT 0,
+      version               INTEGER NOT NULL DEFAULT 1,
+      created_at            TEXT NOT NULL,
+      updated_at            TEXT NOT NULL,
+      UNIQUE (company_id, conversation_id, source_message_id)
+    );
+    CREATE INDEX IF NOT EXISTS coverage_conv ON coverage_requests (company_id, conversation_id, status);
+
+    -- What an assistant is waiting on from a person in a group ("Priya, can you cover…? YES or NO").
+    -- user_id is NULL for an approval any of the company's managers may give.
+    CREATE TABLE IF NOT EXISTS group_prompts (
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      company_id      TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      coverage_id     INTEGER,
+      user_id         TEXT,
+      kind            TEXT NOT NULL CHECK (kind IN ('confirm', 'approve', 'choose_shift', 'choose_prompt')),
+      options_json    TEXT NOT NULL DEFAULT '{}',
+      status          TEXT NOT NULL CHECK (status IN ('open', 'answered', 'cancelled', 'expired')),
+      expires_local   TEXT NOT NULL,
+      created_at      TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS group_prompts_open ON group_prompts (company_id, conversation_id, status);
+
+    -- The typed messages the assistants exchanged (protocol log and audit trail).
+    CREATE TABLE IF NOT EXISTS bot_messages (
+      seq               INTEGER PRIMARY KEY AUTOINCREMENT,
+      company_id        TEXT NOT NULL,
+      conversation_id   TEXT NOT NULL,
+      coverage_id       INTEGER,
+      source_message_id TEXT NOT NULL,
+      from_bot          TEXT NOT NULL,
+      to_bot            TEXT,
+      kind              TEXT NOT NULL,
+      payload_json      TEXT NOT NULL,
+      text              TEXT NOT NULL,
+      created_at        TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS bot_messages_conv ON bot_messages (company_id, conversation_id, seq);
+
+    -- A group text the assistants answered, so a redelivery returns the same lines.
+    CREATE TABLE IF NOT EXISTS group_turns (
+      company_id      TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      message_id      TEXT NOT NULL,
+      lines_json      TEXT NOT NULL,
+      created_at      TEXT NOT NULL,
+      PRIMARY KEY (company_id, conversation_id, message_id)
+    );
+
+    -- Approved changes laid over a saved draft (drafts themselves never change).
+    CREATE TABLE IF NOT EXISTS schedule_overrides (
+      company_id       TEXT NOT NULL,
+      coverage_id      INTEGER NOT NULL,
+      draft_id         INTEGER NOT NULL,
+      shift_id         TEXT NOT NULL,
+      from_employee_id TEXT NOT NULL,
+      to_employee_id   TEXT NOT NULL,
+      created_at       TEXT NOT NULL,
+      PRIMARY KEY (company_id, coverage_id)
+    );
+    CREATE INDEX IF NOT EXISTS schedule_overrides_draft ON schedule_overrides (company_id, draft_id);
   `);
 
   // Databases created by an early build of long-term memory lack the sender role.

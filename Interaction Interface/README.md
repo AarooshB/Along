@@ -1,10 +1,10 @@
 # Interaction Interface
 
-**The iMessage bridge for Along.** You text a Photon Spectrum Cloud number from an allowlisted iPhone, and this listener replies in the same Messages thread. It can echo, answer with a local Ollama model, or hand the conversation to the [Agent Harness](../Agent%20Harness/README.md).
+**The iMessage bridge for Along.** You text a Photon 2.0 number from an allowlisted iPhone, and this listener replies in the same Messages thread. It can echo, answer with a local Ollama model, or hand the conversation to the [Agent Harness](../Agent%20Harness/README.md).
 
 ```mermaid
 flowchart LR
-    phone["iPhone"] <--> photon["Photon Spectrum"] <--> listener["Interaction Interface<br/>(this folder)"]
+    phone["iPhone"] <--> photon["Photon 2.0"] <--> listener["Interaction Interface<br/>(this folder)"]
     listener -- "MODE=ai" --> ollama["Ollama"]
     listener -- "MODE=manager / harness" --> harness["Agent Harness"]
 ```
@@ -43,10 +43,10 @@ If Node was installed inside this checkout, run `export PATH="$PWD/.data/node/bi
 
 ## 2. Set up Photon
 
-1. Sign in to the [Photon Stable dashboard](https://app.photon.codes) and create a **Free** project with iMessage enabled.
-2. From **Settings**, copy the project ID and secret into `SPECTRUM_PROJECT_ID` and `SPECTRUM_PROJECT_SECRET` in `.env`. A `pho_prj_` ID belongs to the separate Photon 2.0 Beta, so use the Stable dashboard. ([getting started](https://photon.codes/docs/spectrum-ts/getting-started))
-3. Under **Users**, add the phone number your iPhone uses for iMessage. Leave the onboarding invitation off so you can send the first text yourself. Note the Photon number assigned to that user. The Free plan supports up to ten registered users. ([pricing](https://photon.codes/pricing) · [setup reference](https://github.com/photon-hq/skills/blob/main/skills/photon-cli/spectrum.md))
-4. Set `ALLOWED_PHONE_NUMBERS` in `.env` to your iPhone number in E.164 format, such as `+14155550123`. Separate several numbers with commas.
+1. In the [Photon 2.0 dashboard](https://app.beta.photon.codes), choose a project and enable an iMessage line. A shared line works for direct messages from assigned people, who must text first. Staff group chats require a dedicated iMessage line.
+2. Set `PHOTON_PROJECT_ID`, `PHOTON_API_KEY` (project read/write), and `PHOTON_AGENT_HANDLE` (the line's number) in `.env`. Keep the project key out of Git.
+3. Set `ALLOWED_PHONE_NUMBERS` to the comma-separated E.164 numbers that may contact Along. In staff mode, map the same numbers to people in the Agent Harness.
+4. Start the listener; it subscribes to the versioned Photon event stream. Text the configured line from an allowlisted phone.
 
 ## 3. Check it with echo
 
@@ -98,7 +98,7 @@ Text `My demo word is maple.`, then `What is my demo word?`. Restart the listene
 
 **Binding and continuity.** The first authenticated direct thread is bound to the configured manager and company, and later turns reuse it. The Harness stores conversation history, company facts and results. This listener stores only transport receipts, in `.data/agenttest1/<project-id>.sqlite`.
 
-**Delivery guarantees.** Each inbound message is deduplicated, including across restarts. If the Harness reports a turn as busy, the listener retries within the original deadline. If the connection drops before a send starts, a redelivered Spectrum event sends the saved reply on the new connection. A send that might have reached the phone is recorded as *uncertain*, not retried. If a business action was interrupted, check the current task or draft before asking again.
+**Delivery guarantees.** Each inbound message is deduplicated, including across restarts. If the Harness reports a turn as busy, the listener retries within the original deadline. If the connection drops before a send starts, a redelivered Photon event can send a reply on the new connection if no send was attempted. A send that might have reached the phone is recorded as *uncertain*, not retried. If a business action was interrupted, check the current task or draft before asking again.
 
 ### Staff channel (`MODE=harness`)
 
@@ -114,7 +114,8 @@ In a group chat, Along replies when a text starts with `Along`, reports a proble
 
 | Variable | Used by | Purpose |
 | --- | --- | --- |
-| `SPECTRUM_PROJECT_ID`, `SPECTRUM_PROJECT_SECRET` | all | Photon Stable project credentials |
+| `PHOTON_PROJECT_ID`, `PHOTON_API_KEY` | all | Photon 2.0 project credentials |
+| `PHOTON_AGENT_HANDLE` | all | The agent’s iMessage line in E.164 format |
 | `ALLOWED_PHONE_NUMBERS` | all | Comma-separated E.164 allowlist |
 | `MODE` | all | `echo`, `ai`, `manager` or `harness` |
 | `OLLAMA_MODEL` | `ai` | Local model (default `qwen3.5:4b`) |
@@ -126,8 +127,8 @@ In a group chat, Along replies when a text starts with `Along`, reports a proble
 
 | Symptom | Check |
 | --- | --- |
-| **Photon rejects the connection** | The Stable project ID and secret, and that iMessage is enabled. For repeated reconnects, check the network and [Photon status](https://status.photon.codes/). |
-| **Listener runs but no reply** | The sender is registered in Photon *and* listed in `ALLOWED_PHONE_NUMBERS`. On the iPhone, **Settings → Apps → Messages → Send & Receive → Start New Conversations From** is the registered number, and you texted the number assigned to that sender. ([Apple](https://support.apple.com/en-us/101744) · [Photon](https://photon.codes/docs/spectrum-ts/troubleshooting/imessage)) |
+| **Photon rejects the connection** | The Photon 2.0 project ID, project key permissions, and iMessage line. For repeated reconnects, check the network and [Photon status](https://status.photon.codes/). |
+| **Listener runs but no reply** | The sender is registered in Photon *and* listed in `ALLOWED_PHONE_NUMBERS`. On the iPhone, **Settings → Apps → Messages → Send & Receive → Start New Conversations From** is the registered number, and you texted the number assigned to that sender. ([Apple](https://support.apple.com/en-us/101744) · [Photon](https://photon.codes/docs/beta/get-started/imessage)) |
 | **Send accepted / failed / uncertain** | *Accepted* means the provider took it, so confirm on the phone. *Failed* usually means user registration or the Photon line. *Uncertain* may have arrived, so look in Messages before resending. |
 | **AI sends the retry message** | `curl --fail http://127.0.0.1:11434/api/tags` should list your model. Start Ollama or pull the model. The first reply is slower while the model loads. |
 | **Harness modes don't answer** | The Harness is running on `HARNESS_URL`, and the keys and phone numbers match on both sides. |
@@ -143,10 +144,10 @@ npm test             # node:test with mocked Photon, mocked Ollama and SQLite
 | --- | --- |
 | `src/main.ts` | Entry point: loads config and starts the provider and engine |
 | `src/config.ts` | Validates `.env` and the mode rules |
-| `src/photon.ts` | Spectrum adapter. `MessagingProvider.onMessage()` yields normalized messages with a bound `send()`. |
+| `src/photon.ts` | Photon 2.0 adapter. `MessagingProvider.onMessage()` yields normalized messages with a bound `send()`. |
 | `src/engine.ts` | Turn queue and routing. `InteractionEngine.recentContext()` returns recent history per conversation. |
 | `src/ollama.ts` | `AiProvider.generate()` for `MODE=ai` |
 | `src/harness.ts` | Clients for the manager API and the staff channel |
 | `src/store.ts` | SQLite history (the last 16 messages per conversation) and delivery receipts |
 
-Run one listener per Photon project. Spectrum reconnects subscriptions itself, and the listener reopens a closed stream with backoff. After an offline period, send a fresh test text. Inference and storage stay local, and Photon only carries the messages. `.env`, databases and workspace runtimes are gitignored.
+Run one listener per Photon project. The listener reopens a closed Photon event stream with backoff and resumes from its saved cursor. Photon retains replay events for seven days. After an offline period, send a fresh test text. Inference and storage stay local, and Photon only carries the messages. `.env`, databases and workspace runtimes are gitignored.

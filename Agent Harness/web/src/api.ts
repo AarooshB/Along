@@ -13,6 +13,17 @@ export type { ExtractedConstraint, IntakeMessageInput, IntakeMode, IntakeResult 
 import type { ImessageInbound, ImessageOutcome } from "../../server/src/channels/imessageGateway";
 import type { StaffText } from "../../server/src/channels/staffTexts";
 export type { ImessageInbound, ImessageOutcome, StaffText };
+import type { CoverageRequest, GroupMember, GroupPrompt } from "../../server/src/bots/store";
+export type { CoverageRequest, GroupMember, GroupPrompt };
+
+/** GET /api/groups/:conversationId/coverage: the personal assistants in one group chat. */
+export interface GroupCoverage {
+  enabled: boolean;
+  members: GroupMember[];
+  coverage: CoverageRequest[];
+  prompts: GroupPrompt[];
+  messages: { seq: number; coverageId?: number; fromBot: string; kind: string; text: string; createdAt: string }[];
+}
 import type { ConsolidationReport, Digest, MemoryRecord, TranscriptMessage } from "../../server/src/memory/types";
 import type { ConversationSummary } from "../../server/src/memory/transcript";
 export type { ConsolidationReport, ConversationSummary, Digest, MemoryRecord, TranscriptMessage };
@@ -167,6 +178,8 @@ export const api = {
   imessageContacts: (companyId: string) =>
     request<{ phone: string; actor: Actor }[]>(`/api/playground/imessage/contacts?companyId=${encodeURIComponent(companyId)}`).then(ok),
   staffTexts: (userId: string) => request<StaffText[]>("/api/staff-texts", { userId }).then(ok),
+  groupCoverage: (userId: string, conversationId: string) =>
+    request<GroupCoverage>(`/api/groups/${encodeURIComponent(conversationId)}/coverage`, { userId }).then(ok),
   conversations: (userId: string, prefix = "") =>
     request<ConversationSummary[]>(`/api/conversations?prefix=${encodeURIComponent(prefix)}`, { userId }).then(ok),
   conversationMessages: (userId: string, conversationId: string) =>

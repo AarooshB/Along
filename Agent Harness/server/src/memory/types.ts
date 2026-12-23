@@ -15,6 +15,9 @@
  *   managers          – said by a manager in a DM
  *   person:<employee> – said in that employee's DM (visible to them and to managers)
  */
+/** The business assistant's name in transcripts (personal assistants are "<First>'s assistant"). */
+export const ASSISTANT_NAME = "Along";
+
 export type Audience = "company" | "managers" | `person:${string}`;
 
 export const MEMORY_TYPES = ["person", "preference", "fact", "decision", "workstream"] as const;

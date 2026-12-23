@@ -140,6 +140,11 @@ export class ConversationStore {
     });
   }
 
+  /** Adds a further accepted part of a multi-part reply to the conversation history. */
+  appendSent(message: NormalizedMessage): void {
+    this.transaction(() => this.append(message));
+  }
+
   recentContext(provider: string, conversationId: string): NormalizedMessage[] {
     const rows = this.selectMessages.all(provider, conversationId, HISTORY_LIMIT);
     return rows.reverse().map((row) => ({ ...row }) as unknown as NormalizedMessage);

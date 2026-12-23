@@ -27,18 +27,24 @@ export class InteractionEngine {
   }
 
   receive(incoming: IncomingMessage): void {
+    void this.receiveAndWait(incoming).catch(() => {});
+  }
+
+  async receiveAndWait(incoming: IncomingMessage): Promise<void> {
     if (!this.accepting || incoming.message.direction !== "inbound") return;
     if (this.replyMode.mode === "agenttest1" && incoming.message.chatType === "group") return;
 
     const key = JSON.stringify([incoming.message.provider, incoming.message.conversationId]);
     const previous = this.pending.get(key) ?? Promise.resolve();
-    const turn = previous.then(() => this.respond(incoming)).catch(() => {
+    const turn = previous.then(() => this.respond(incoming));
+    const settled = turn.catch(() => {
       this.log("Could not process a conversation turn. Check that the SQLite database is writable.");
     });
-    this.pending.set(key, turn);
-    void turn.then(() => {
-      if (this.pending.get(key) === turn) this.pending.delete(key);
+    this.pending.set(key, settled);
+    void settled.then(() => {
+      if (this.pending.get(key) === settled) this.pending.delete(key);
     });
+    await turn;
   }
 
   recentContext(provider: string, conversationId: string) {
@@ -65,8 +71,9 @@ export class InteractionEngine {
 
     let text = `Echo: ${message.text}`;
     let attachments: readonly HarnessAttachment[] = [];
+    let parts: readonly string[] = [];
     if (this.replyMode.mode === "harness" || managerMode) {
-      let reply: string | { text: string; attachments: readonly HarnessAttachment[] } | null;
+      let reply: string | { text: string; attachments: readonly HarnessAttachment[]; parts?: readonly string[] } | null;
       try {
         reply = await this.replyMode.harness.relay(message, signal);
       } catch (error) {
@@ -91,6 +98,7 @@ export class InteractionEngine {
       } else {
         text = reply.text;
         attachments = reply.attachments;
+        parts = reply.parts ?? [];
       }
     } else if (this.replyMode.mode === "ai") {
       const history = this.recentContext(message.provider, message.conversationId).map<ChatTurn>(
@@ -105,14 +113,27 @@ export class InteractionEngine {
       }
     }
     if (signal.aborted || (managerMode && incoming.canSend?.() === false) || !this.store.beginSend(message)) return;
+    // Several personal assistants answering one text: one bubble each, in order. The receipt covers
+    // the whole reply (at most once); a part that isn't accepted stops the rest.
+    const [first, ...rest] = parts.length ? parts : [text];
     let result: SendResult;
     try {
-      result = await incoming.send(text);
+      result = await incoming.send(first);
     } catch {
       result = { status: "uncertain" };
     }
     this.store.finishSend(message, result);
     this.log(`Outbound reply ${result.status}.`);
+    for (const part of rest) {
+      if (result.status !== "accepted" || signal.aborted) break;
+      try {
+        result = await incoming.send(part);
+      } catch {
+        result = { status: "uncertain" };
+      }
+      if (result.status === "accepted") this.store.appendSent(result.message);
+      this.log(`Outbound reply part ${result.status}.`);
+    }
     if (result.status === "accepted" && attachments.length) await this.sendAttachments(incoming, attachments, signal);
   }
 

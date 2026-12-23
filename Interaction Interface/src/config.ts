@@ -5,17 +5,16 @@ const E164 = /^\+[1-9]\d{1,14}$/;
 export class ConfigError extends Error {}
 
 export function readConfig(env: NodeJS.ProcessEnv) {
-  const projectId = env.SPECTRUM_PROJECT_ID?.trim();
-  const projectSecret = env.SPECTRUM_PROJECT_SECRET?.trim();
-  if (!projectId || !projectSecret) {
-    throw new ConfigError("Set SPECTRUM_PROJECT_ID and SPECTRUM_PROJECT_SECRET in .env.");
+  const projectId = env.PHOTON_PROJECT_ID?.trim();
+  const apiKey = env.PHOTON_API_KEY?.trim();
+  const agentHandle = env.PHOTON_AGENT_HANDLE?.trim();
+  if (!projectId || !apiKey || !agentHandle) {
+    throw new ConfigError("Set PHOTON_PROJECT_ID, PHOTON_API_KEY and PHOTON_AGENT_HANDLE in .env for Photon 2.0.");
   }
-  if (projectId.startsWith("pho_prj_") || projectSecret.startsWith("pho_sk_")) {
-    throw new ConfigError("Use the project ID and secret from the Photon Stable dashboard at app.photon.codes.");
+  if (!/^pho_prj_[a-zA-Z0-9_-]+$/.test(projectId) || !apiKey.startsWith("pho_sk_")) {
+    throw new ConfigError("Use a Photon 2.0 project ID and project API key from app.beta.photon.codes.");
   }
-  if (!/^[a-zA-Z0-9_-]+$/.test(projectId)) {
-    throw new ConfigError("Check the Spectrum project ID in .env.");
-  }
+  if (!E164.test(agentHandle)) throw new ConfigError("Set PHOTON_AGENT_HANDLE to the Photon iMessage line's E.164 number.");
 
   const phoneNumbers = env.ALLOWED_PHONE_NUMBERS?.split(",").map((number) => number.trim());
   if (!phoneNumbers?.length || phoneNumbers.some((number) => !E164.test(number))) {
@@ -44,7 +43,8 @@ export function readConfig(env: NodeJS.ProcessEnv) {
 
   const common = {
     projectId,
-    projectSecret,
+    apiKey,
+    agentHandle,
     allowedPhoneNumbers: new Set(phoneNumbers),
     ollamaModel,
     harnessUrl,

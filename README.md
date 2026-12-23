@@ -10,7 +10,7 @@ Along's design rule is that **the language model never does the real work.** A s
 
 ```mermaid
 flowchart LR
-    phone["iPhone<br/>(Messages)"] <--> photon["Photon<br/>Spectrum Cloud"]
+    phone["iPhone<br/>(Messages)"] <--> photon["Photon<br/>2.0"]
     photon <--> ii["Interaction Interface<br/>listener · Node 24"]
     ii -- "MODE=manager<br/>MODE=harness" --> harness["Agent Harness<br/>Express API"]
     harness --> llm["Ollama<br/>qwen3.5:4b"]
@@ -26,7 +26,7 @@ flowchart LR
 | Folder | What it is | Stack | Start with |
 | --- | --- | --- | --- |
 | [**Agent Harness**](Agent%20Harness/README.md) | The assistant itself. It handles company-scoped tool calling, tickets, company profiles, schedules from staff texts, long-term memory, web research, business documents and spreadsheets. It ships with a React testing playground and an in-browser iMessage studio. | TypeScript, Express 5, Ollama, SQLite, Python OR-Tools | `npm run dev:imessage` |
-| [**Interaction Interface**](Interaction%20Interface/README.md) | The iMessage bridge. It listens on Photon Spectrum and replies in the same thread with an echo, local AI or the Agent Harness. | Node 24, `spectrum-ts`, built-in SQLite | `npm start` |
+| [**Interaction Interface**](Interaction%20Interface/README.md) | The iMessage bridge. It listens on Photon 2.0 and replies in the same thread with an echo, local AI or the Agent Harness. | Node 24, `@photon-ai/api`, built-in SQLite | `npm start` |
 | [**Along Platform**](Along%20Platform/README.md) | A production-shaped prototype: a pnpm monorepo with Postgres row-level security, shift and ticket flows, Inngest reminders and a terminal text simulator. Its first vertical is a tutoring business. | Node 26, pnpm, Postgres (Docker), Hono, Drizzle | `pnpm sim` |
 | [**Router Evals**](Router%20Evals/README.md) | A benchmark that compares hosted models on classifying staff texts (call-out, time off, late, availability, question) and extracting their details. | TypeScript, AI SDK, OpenRouter | `pnpm eval --mock` |
 

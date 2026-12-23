@@ -14,6 +14,10 @@
  *        ├─ group text that reports a problem or says a task is done ("the dishwasher is leaking",
  *        │     "fixed the dishwasher") → the agent, even unaddressed, so tasks stay up to date
  *        │
+ *        ├─ group text the personal assistants handle (a coverage request, a YES/NO/APPROVE
+ *        │     to something an assistant asked, "Jordan's assistant, …") → GroupCoordinator,
+ *        │     which answers with one line per assistant ("Maya's assistant: …"); see docs/group-bots.md
+ *        │
  *        └─ anything else (tickets, questions, manager requests) → the normal agent loop,
  *              same tools, permissions and guards as the playground chat.
  *
@@ -31,6 +35,7 @@ import { classifyStaffText, describeForSender, type StaffTextReading } from "./c
 import { maskPhone, normalizePhone } from "./phone";
 import type { StaffTextStore } from "./staffTexts";
 import type { LongTermMemory } from "../memory";
+import type { GroupCoordinator } from "../bots";
 import { isCorrection } from "../memory/extract";
 import { STAFF_TEXT_LOOKBACK_DAYS } from "../tools/scheduleFromStaffTextsTool";
 
@@ -44,6 +49,11 @@ export const imessageInboundSchema = z.strictObject({
   text: z.string().trim().min(1).max(4000),
   sentAt: z.string().refine((s) => !Number.isNaN(Date.parse(s)), "sentAt must be an ISO timestamp").optional(),
   chatType: z.enum(["dm", "group"]).default("dm"),
+  /**
+   * Group chats: the participants' handles, when the channel reports them. Only numbers that
+   * resolve to people in the SENDER's company join that company's group; nothing else is trusted.
+   */
+  participants: z.array(z.string().trim().min(3).max(64)).max(32).optional(),
 });
 
 export type ImessageInbound = z.input<typeof imessageInboundSchema>;
@@ -52,11 +62,25 @@ export type ImessageRoute =
   | "unknown_sender"
   | "staff_text_ack"
   | "agent"
-  | "group_observed";
+  | "group_observed"
+  | "group_bots";
+
+/** One message to send into the conversation, in order. */
+export interface ImessageReplyMessage {
+  /** "Along", or whose assistant is speaking ("Maya's assistant"). */
+  speaker: string;
+  /** The full text to send (speaker prefix included for personal assistants). */
+  text: string;
+}
 
 export interface ImessageOutcome {
   /** Text to send back into the same conversation, or null to stay silent. */
   reply: string | null;
+  /**
+   * The reply as separate messages, in order (group chats where several assistants speak).
+   * Joined, they equal `reply`. Absent when the reply is one message.
+   */
+  messages?: ImessageReplyMessage[];
   route: ImessageRoute;
   sender: { known: false; handle: string } | { known: true; handle: string; actor: Actor };
   staffText?: {
@@ -77,6 +101,8 @@ export interface ImessageGatewayOptions {
   staffTexts: StaffTextStore;
   /** Long-term memory: transcript of every conversation + consolidated facts. Optional. */
   memory?: LongTermMemory;
+  /** Personal assistants in group chats. Optional: without it, groups work as before. */
+  groupBots?: GroupCoordinator;
   clock: () => Date;
   /** Word that addresses the assistant in a group chat ("Along, who's on Friday?"). */
   wakeWord?: string;
@@ -117,6 +143,7 @@ export class ImessageGateway {
           text: msg.text,
           sentAt: msg.sentAt ? new Date(msg.sentAt).toISOString() : this.opts.clock().toISOString(),
           reply: outcome.reply,
+          ...(outcome.messages ? { replies: outcome.messages } : {}),
         });
       } catch (err) {
         this.log(`memory: could not save the exchange: ${String(err)}`);
@@ -150,6 +177,18 @@ export class ImessageGateway {
     if (!managerDm) {
       const captured = await this.captureStaffText(actor, msg, text, sentAt);
       if (captured) ({ reading, staffText } = captured);
+    }
+
+    if (msg.chatType === "group" && this.opts.groupBots) {
+      const lines = await this.opts.groupBots.handle({
+        actor, conversationId: msg.conversationId, messageId: msg.messageId, text, sentAt, reading,
+        ...(msg.participants ? { participants: msg.participants } : {}),
+      });
+      if (lines?.length) {
+        this.log(`imessage group text from ${actor.displayName}: ${lines.length} assistant line(s)`);
+        const messages = lines.map((l) => ({ speaker: l.speaker, text: l.text }));
+        return { reply: messages.map((m) => m.text).join("\n\n"), messages, route: "group_bots", sender, staffText };
+      }
     }
 
     if (!addressed) {

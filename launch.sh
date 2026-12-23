@@ -79,10 +79,10 @@ worktree_for() { # branch -> folder (empty if none)
     /^worktree /{ path = substr($0, 10) } $0 == ref { print path; exit }'
 }
 
-node24() { # run a command with Node >= 24 (the Interaction Interface needs it)
+node24() { # run a command with Node 24 (the Interaction Interface needs it)
   local major
   major=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
-  if [ "$major" -ge 24 ]; then "$@"; else npx -y -p node@24 "$@"; fi
+  if [ "$major" -eq 24 ]; then "$@"; else npx -y -p node@24 "$@"; fi
 }
 
 case "${1:-}" in

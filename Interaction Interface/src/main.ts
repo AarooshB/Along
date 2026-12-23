@@ -26,24 +26,25 @@ async function main(): Promise<void> {
       ai: new OllamaProvider(config.ollamaModel),
     };
   const engine = new InteractionEngine(store, mode, log);
-  photon.onMessage((incoming) => engine.receive(incoming));
+  photon.onMessage((incoming) => engine.receiveAndWait(incoming));
 
   const listener = new AbortController();
   let stopping = false;
   const shutdown = () => {
     if (stopping) return;
     stopping = true;
-    engine.stopAccepting();
     log("Stopping the listener and draining conversation replies.");
 
     const deadline = setTimeout(() => {
-      engine.abortPending();
       listener.abort();
+      engine.stopAccepting();
+      engine.abortPending();
     }, SHUTDOWN_GRACE_MS);
     deadline.unref();
     const finish = () => {
       clearTimeout(deadline);
       listener.abort();
+      engine.stopAccepting();
     };
     void engine.drain().then(finish, finish);
   };

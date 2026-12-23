@@ -11,6 +11,7 @@ import type { DB } from "../db";
 import { matchEmployee, type LocalDirectory } from "../localDirectory";
 import { buildWeekShifts } from "../seeds";
 import { DraftStore, draftKey } from "./draftStore";
+import { applyOverrides, ScheduleOverrideStore } from "./overrides";
 
 interface Options {
   db: DB;
@@ -23,9 +24,12 @@ interface Options {
 /** Local Action adapter. This layer owns canonical inputs and draft storage. */
 export class LocalSchedulingService implements SchedulingService {
   private readonly drafts: DraftStore;
+  /** Approved coverage laid over saved drafts at read time (drafts never change). */
+  readonly overrides: ScheduleOverrideStore;
 
   constructor(private readonly options: Options) {
     this.drafts = new DraftStore(options.db, options.clock);
+    this.overrides = new ScheduleOverrideStore(options.db, options.clock);
   }
 
   async getInputs(ctx: ServiceContext, period: Pick<ScheduleRequest, "weekStart" | "periodEnd">): Promise<SchedulePlan> {
@@ -67,11 +71,19 @@ export class LocalSchedulingService implements SchedulingService {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new ServiceError("invalid_input", "Draft limit must be between 1 and 100.");
     }
-    return this.drafts.list(ctx.companyId, limit);
+    return this.drafts.list(ctx.companyId, limit).map((draft) => this.withOverrides(ctx.companyId, draft));
   }
 
   async getDraft(ctx: ServiceContext, scheduleId?: number): Promise<ScheduleDraft | null> {
-    return this.drafts.get(ctx.companyId, scheduleId)?.draft ?? null;
+    const draft = this.drafts.get(ctx.companyId, scheduleId)?.draft;
+    return draft ? this.withOverrides(ctx.companyId, draft) : null;
+  }
+
+  private withOverrides(companyId: string, draft: ScheduleDraft): ScheduleDraft {
+    const overrides = this.overrides.forDraft(companyId, draft.id);
+    if (!overrides.length) return draft;
+    const roster = this.options.directory.roster(companyId)?.employees ?? [];
+    return applyOverrides(draft, overrides, (id) => roster.find((e) => e.id === id)?.name);
   }
 
   async validateDraft(ctx: ServiceContext, scheduleId?: number): Promise<SolverValidationResult> {

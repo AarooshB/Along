@@ -8,7 +8,7 @@ Staff and managers text the assistant from their phones. Each text goes through 
 
 ```mermaid
 flowchart LR
-    P["iPhone (iMessage)"] --> Ph["Photon Spectrum"]
+    P["iPhone (iMessage)"] --> Ph["Photon 2.0"]
     Ph --> IE["Interaction Interface (MODE=harness)"]
     IE -->|"POST /api/channels/imessage/inbound"| G["ImessageGateway"]
     G --> ID["phone → Actor (company, role)"]
@@ -36,6 +36,7 @@ Routing is code in `server/src/channels/imessageGateway.ts`. The model doesn't m
 | Group text that doesn't address the assistant | Saved to the transcript. Also stored as a staff text if it has scheduling content. | None |
 | Group text that reports a problem ("the grinder is jammed") or says a task is done ("fixed the grinder"), with or without the wake word | Agent turn. Code limits the tools to filing (`create_ticket`, `list_tickets`) or closing (`list_tickets`, `update_ticket`) | The agent's reply in the group |
 | Group text starting with the wake word ("Along, who's on Friday?") | Agent turn, with the wake word removed. The model sees the group's recent messages from everyone. | The agent's reply |
+| Group text the personal assistants handle: a coverage request ("can't make Friday, can someone cover?"), a YES/NO/APPROVE to something an assistant asked, "Jordan's assistant, …", "turn off my assistant" | `GroupCoordinator` ([group bots](group-bots.md)), in code. A staff text is still stored. | One line per assistant ("Maya's assistant: …"), each sent as its own text |
 | Staff correction ("actually I can work Saturday after all") after an earlier staff text | Stored with the staff texts, so the intake cancels the earlier absence | A fixed acknowledgement |
 
 Scheduling content is decided by the same deterministic rules as [schedule intake](schedule-intake.md), run on that one message with a 28-day window. A question asking for information ("when am I working Friday?") is not stored. A question asking for a change ("can I get Saturday off?") is stored.
@@ -82,7 +83,7 @@ Playground-only routes:
 ## Running with a real iPhone
 
 1. Start the harness (`npm run dev`) with `CHANNEL_API_KEY` set in `.env`.
-2. In `../Interaction Interface/.env`, set `MODE=harness`, `HARNESS_URL=http://127.0.0.1:3001` and `HARNESS_API_KEY` to the same key. Add every tester's number to `ALLOWED_PHONE_NUMBERS` and register them in Photon.
+2. In `../Interaction Interface/.env`, set `MODE=harness`, `HARNESS_URL=http://127.0.0.1:3001` and `HARNESS_API_KEY` to the same key. Set the Photon 2.0 project ID, API key, and agent number as documented in the Interaction Interface README. Add every tester's number to `ALLOWED_PHONE_NUMBERS`.
 3. Map those numbers to people with `IMESSAGE_CONTACTS` in the harness `.env`, then run `npm start` in the Interaction Interface.
 
 To try it without Photon, open the **iMessage** tab. Each of the two phones belongs to one person. Switch between a DM and the staff group chat, and send the sample texts. Both phones see the same group chat.
@@ -95,5 +96,5 @@ To try it without Photon, open the **iMessage** tab. Each of the two phones belo
 
 - Availability is read by the intake rules alone when the text arrives. The manager's run can also use the model extractor on texts the rules couldn't explain.
 - A weekday ("Saturday") is acknowledged as a weekday. The manager's chosen period decides which date it lands on.
-- Photon groups only reach the harness in `MODE=harness`, and every member must be registered with Photon and allowlisted.
+- Photon 2.0 groups require a dedicated iMessage line and `MODE=harness`. Each sender must be allowlisted. Shared lines support direct messages from assigned users.
 - Confirming a "needs confirmation" item from a text isn't supported yet. Use **Schedule Planner → From text messages** to tick confirmations.

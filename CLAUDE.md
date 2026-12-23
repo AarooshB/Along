@@ -1,7 +1,7 @@
 # Along: read this first
 
 Along is a text-message assistant for small businesses. A manager or staff member texts it from an iPhone
-through **Photon** (Spectrum). It files tasks, builds schedules, answers company questions and, on newer
+through **Photon 2.0**. It files tasks, builds schedules, answers company questions and, on newer
 branches, makes documents and spreadsheets. A small local model (Qwen 3.5 4B on Ollama) only picks tools
 and writes the reply. Code does the real work. See [README.md](README.md) for the full picture.
 
@@ -98,3 +98,20 @@ Each project has its own guide. Follow it when you edit:
   model). 240 messages are stored. See `Agent Harness/docs/manager-conversation.md` → *Long conversations*.
   Also: "how much is unpaid?" filters the Paid column in code, and "what was the first thing I asked you today?"
   is answered from the transcript. Test it with `bench/live-manager/long.json`.
+- 2026-12-17 (`multi-bot-group-chat`, from `reliability-autonomy`): personal assistants in staff group chats.
+  Everyone in a group has an assistant ("Maya's assistant: …", all on one Photon line). "can't make Friday, can
+  someone cover?" → the other assistants answer from stored data → the first free person is asked YES/NO → a
+  manager APPROVEs → the draft shows the swap (`schedule_overrides`). No model in the negotiation. Run with
+  `./launch.sh multi-bot-group-chat staff`; `GROUP_BOTS=off` turns it off. See
+  `Agent Harness/docs/group-bots.md`. Photon group delivery is not yet tested live.
+  2026-12-23: tested end to end without an iPhone (no Photon keys or Ollama on that Mac): the real listener code
+  → real harness server → CP-SAT, 5 people in one group. Fixed "never mind" after nobody could cover (no reply).
+  Still untested: Photon delivering group texts, and wake-word group turns (need Ollama).
+
+- 2026-12-23: migrated the branch's Interaction Interface from Spectrum to Photon 2.0. The listener
+  uses the versioned event stream and project API key, with a saved cursor and static phone/line
+  allowlist. Group chats require a dedicated iMessage line. The Claude Code Photon skill and
+  project MCP server are configured.
+- 2026-12-23: Photon 2.0 verified live on this Mac (`~/code`, keys in `~/code/.along-env`, project "Along",
+  free shared line). Three staff DMs from the owner's iPhone (mapped to Maya) were received, answered and
+  delivered. Group bots still need a dedicated line (paid) and 2+ phones; Ollama isn't installed here.

@@ -449,9 +449,13 @@ mark.evidence.rejected { background: var(--bad-soft); box-shadow: inset 0 -2px 0
 .ghost { background: var(--panel); color: var(--ink); border: 1px solid var(--line); white-space: nowrap; }
 .studio-grid {
   display: grid; gap: 18px; align-items: start;
-  grid-template-columns: minmax(300px, 380px) minmax(300px, 380px) minmax(300px, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 420px);
 }
-@media (max-width: 1180px) { .studio-grid { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); } }
+@media (max-width: 1180px) { .studio-grid { grid-template-columns: minmax(0, 1fr); } }
+.studio-phones { display: grid; gap: 18px; align-items: start; grid-template-columns: repeat(2, minmax(300px, 380px)); }
+.studio-phones.phones-3, .studio-phones.phones-4 { grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+.studio-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.bubble.bot.persona { background: #e8f1ff; color: #1d3557; }
 
 .phone-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .phone-owner { display: flex; flex-direction: column; gap: 4px; }

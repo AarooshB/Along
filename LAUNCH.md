@@ -24,7 +24,7 @@ Example: `./launch.sh reliability-autonomy` (business integrations + reliability
    - `agent-harness.env` → copied to `<folder>/Agent Harness/.env`
      (Photon manager key + phone, `BUSINESS_ENABLED=true`, web search key, `PORT=3003`)
    - `interaction-interface.env` → copied to `<folder>/Interaction Interface/.env`
-     (Spectrum project ID/secret, allowed phone, manager key)
+     (Photon 2.0 project ID/key and agent number, allowed phone, manager key)
 
    They're copied only when the folder has no `.env` yet, so a branch's own edits stay.
    To change a key everywhere, edit `.along-env/` and delete the branch's `.env` files.
@@ -54,7 +54,7 @@ Example: `./launch.sh reliability-autonomy` (business integrations + reliability
    - `agent-harness.env`: start from `Agent Harness/.env.example` and set `PORT=3003`,
      `PHOTON_AGENT_API_KEY` (any random secret), `PHOTON_MANAGER_PHONE` (your iPhone, +1…),
      `BUSINESS_ENABLED=true`, `BUSINESS_EMAIL=mock`
-   - `interaction-interface.env`: `SPECTRUM_PROJECT_ID`, `SPECTRUM_PROJECT_SECRET` (Photon Stable dashboard),
+   - `interaction-interface.env`: `PHOTON_PROJECT_ID`, `PHOTON_API_KEY`, `PHOTON_AGENT_HANDLE` (Photon 2.0 dashboard),
      `ALLOWED_PHONE_NUMBERS` (same phone), `PHOTON_AGENT_API_KEY` (same secret)
 3. Install Ollama and `ollama pull qwen3.5:4b`, and install Python 3.12.
 4. `Along/launch.sh reliability-autonomy`

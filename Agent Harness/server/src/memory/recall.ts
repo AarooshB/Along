@@ -11,7 +11,7 @@ import { dateInTimezone, timeInTimezone, weekdayOf } from "../util/dates";
 import { clip, keywords } from "./extract";
 import type { MemoryStore } from "./store";
 import type { TranscriptStore } from "./transcript";
-import { factSequence, type MemoryFact, type MemoryRecord, type TranscriptMessage } from "./types";
+import { ASSISTANT_NAME, factSequence, type MemoryFact, type MemoryRecord, type TranscriptMessage } from "./types";
 import { canSee, describeAudience, type Viewer } from "./visibility";
 
 export interface RecallViewer extends Viewer {
@@ -70,7 +70,7 @@ export class MemoryRecall {
           .filter((m) => m.messageId !== opts.excludeMessageId)
           .slice(-this.limits.recentMessages);
         if (recent.length) {
-          const lines = recent.map((m) => `[${stampOf(m, opts.timezone)}] ${m.senderKind === "assistant" ? "You (assistant)" : m.senderName}: ${clip(m.text, 400)}`);
+          const lines = recent.map((m) => `[${stampOf(m, opts.timezone)}] ${m.senderKind === "assistant" ? (m.senderName === ASSISTANT_NAME ? "You (assistant)" : m.senderName) : m.senderName}: ${clip(m.text, 400)}`);
           parts.push(`Recent messages in this conversation (oldest first; the new message comes after these):\n${fit(lines, this.limits.recentChars, "keep-newest")}`);
         }
       }

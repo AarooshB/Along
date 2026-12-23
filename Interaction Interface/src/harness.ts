@@ -12,6 +12,11 @@ export interface HarnessAttachment {
 export interface HarnessReply {
   readonly text: string;
   readonly attachments: readonly HarnessAttachment[];
+  /**
+   * The reply as separate texts, sent in order (group chats where several personal assistants
+   * speak: "Maya's assistant: …", "Priya's assistant: …"). Absent when the reply is one text.
+   */
+  readonly parts?: readonly string[];
 }
 
 /** Relays one inbound text to the Agent Harness and returns the reply, or null to stay silent. */
@@ -22,6 +27,17 @@ export interface HarnessRelay {
 }
 
 const MAX_ATTACHMENTS = 5;
+const MAX_PARTS = 8;
+const MAX_PART_CHARS = 1000;
+
+/** Up to eight non-empty texts from the harness's `messages`; anything malformed means one reply. */
+function parseParts(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length < 2) return [];
+  const parts = value.slice(0, MAX_PARTS).map((item) => (item as { text?: unknown } | null)?.text);
+  return parts.every((t): t is string => typeof t === "string" && !!t.trim() && t.length <= MAX_PART_CHARS)
+    ? parts.map((t) => t.trim())
+    : [];
+}
 const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 const ATTACHMENT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -163,6 +179,7 @@ export class HttpHarnessRelay implements HarnessRelay {
       executionId?: unknown;
       replayed?: unknown;
       attachments?: unknown;
+      messages?: unknown;
     } | null;
     const reply = data?.reply;
     if (reply === null && this.mode === "harness") return null;
@@ -172,6 +189,8 @@ export class HttpHarnessRelay implements HarnessRelay {
     )) throw new Error("The manager endpoint returned an invalid execution result.");
     if (typeof reply !== "string" || !reply.trim()) throw new Error("The Agent Harness returned no reply.");
     const attachments = this.mode === "agenttest1" ? parseAttachments(data?.attachments) : [];
+    const parts = this.mode === "harness" ? parseParts(data?.messages) : [];
+    if (parts.length) return { text: reply.trim(), attachments, parts };
     return attachments.length ? { text: reply.trim(), attachments } : reply.trim();
   }
 }

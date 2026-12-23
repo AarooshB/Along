@@ -15,8 +15,9 @@ const MANAGER = "+14155550123";
 const API_KEY = "manager-test-key";
 const TIMESTAMP = "2026-11-21T17:00:00.000Z";
 const env = {
-  SPECTRUM_PROJECT_ID: "test-project",
-  SPECTRUM_PROJECT_SECRET: "test-project-secret",
+  PHOTON_PROJECT_ID: "pho_prj_test-project",
+  PHOTON_API_KEY: "pho_sk_test-project-secret",
+  PHOTON_AGENT_HANDLE: "+14155550100",
   ALLOWED_PHONE_NUMBERS: MANAGER,
   PHOTON_AGENT_API_KEY: API_KEY,
   MODE: "agenttest1",
@@ -44,7 +45,7 @@ test("manager mode requires one phone and a key and uses a dedicated receipt dat
   assert.ok(config.mode === "agenttest1");
   assert.equal(config.photonAgentApiKey, API_KEY);
   assert.deepEqual([...config.allowedPhoneNumbers], [MANAGER]);
-  assert.equal(config.databasePath, join(".data", "agenttest1", "test-project.sqlite"));
+  assert.equal(config.databasePath, join(".data", "agenttest1", "pho_prj_test-project.sqlite"));
   assert.equal(config.allowGroups, false);
   const named = readConfig({ ...env, MODE: "manager" });
   assert.ok(named.mode === "agenttest1");
@@ -53,7 +54,7 @@ test("manager mode requires one phone and a key and uses a dedicated receipt dat
   assert.throws(() => readConfig({ ...env, PHOTON_AGENT_API_KEY: "", HARNESS_API_KEY: "other-key" }), /PHOTON_AGENT_API_KEY/);
   assert.throws(() => readConfig({ ...env, HARNESS_URL: "https://user:secret@example.com" }), /HARNESS_URL/);
   const legacy = readConfig({ ...env, MODE: "harness" });
-  assert.equal(legacy.databasePath, join(".data", "test-project.sqlite"));
+  assert.equal(legacy.databasePath, join(".data", "pho_prj_test-project.sqlite"));
   assert.equal(legacy.allowGroups, true);
 });
 

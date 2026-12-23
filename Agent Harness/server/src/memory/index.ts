@@ -9,7 +9,8 @@ import { TranscriptStore } from "./transcript";
 import type { ChatType, MemoryFact } from "./types";
 import { audienceOf } from "./visibility";
 
-export const ASSISTANT_NAME = "Along";
+export { ASSISTANT_NAME } from "./types";
+import { ASSISTANT_NAME } from "./types";
 export { extractManagerPreference, PHOTON_MANAGER_CHANNEL } from "./extract";
 
 export class LongTermMemory {
@@ -53,6 +54,8 @@ export class LongTermMemory {
     text: string;
     sentAt: string;
     reply?: string | null;
+    /** Several assistants answered (group chats): one transcript message per line, by speaker. */
+    replies?: { speaker: string; text: string }[];
   }): void {
     const { actor } = input;
     const audience = audienceOf(input.chatType, actor);
@@ -68,7 +71,17 @@ export class LongTermMemory {
       text: input.text,
       sentAt: input.sentAt,
     });
-    if (input.reply) {
+    const sentAt = new Date(Math.max(this.clock().getTime(), Date.parse(input.sentAt))).toISOString();
+    if (input.replies?.length) {
+      input.replies.forEach((r, i) => this.transcript.record(actor.companyId, {
+        ...base,
+        messageId: `reply:${input.messageId}:${i}`,
+        senderKind: "assistant",
+        senderName: r.speaker,
+        text: r.text,
+        sentAt,
+      }));
+    } else if (input.reply) {
       this.transcript.record(actor.companyId, {
         ...base,
         messageId: `reply:${input.messageId}`,

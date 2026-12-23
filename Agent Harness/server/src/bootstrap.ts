@@ -30,6 +30,8 @@ import { checkSchedulingReply } from "./tools/scheduleTool";
 import { focusScheduleTools } from "./tools/scheduleFromMessagesTool";
 import { focusTicketTools } from "./tools/ticketTools";
 import { ImessageGateway } from "./channels/imessageGateway";
+import { GroupBotStore, GroupCoordinator } from "./bots";
+import { ScheduleOverrideStore } from "./local/scheduler/overrides";
 import { SqliteStaffTextStore, type StaffTextStore } from "./channels/staffTexts";
 import { LongTermMemory } from "./memory";
 import { registerExternalTools, type ExternalOverrides } from "./tools/externalTools";
@@ -65,6 +67,8 @@ export interface Runtime {
   staffTexts: StaffTextStore;
   /** Long-term memory (transcripts, consolidated facts, digests), or undefined when MEMORY=off. */
   memory?: LongTermMemory;
+  /** Personal assistants in group chats, or undefined when GROUP_BOTS=off (or in the manager API). */
+  groupBots?: { coordinator: GroupCoordinator; store: GroupBotStore };
   business?: BusinessIntegrations;
   /** Start the periodic consolidation timer (server only; tests call memory.consolidate()). */
   startMemoryJobs(): () => void;
@@ -229,6 +233,34 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     onTrace: overrides.onTrace ?? (config.traceLog ? logTrace : undefined),
   });
 
+  // Personal assistants in staff group chats. The manager API is a single DM and has none.
+  const groupBots = config.imessage.groupBots !== false && !overrides.managerOnly
+    ? (() => {
+        const store = new GroupBotStore(db, clock);
+        const coordinator = new GroupCoordinator({
+          store,
+          // Same table the local scheduling service lays over its drafts.
+          overrides: new ScheduleOverrideStore(db, clock),
+          employees: services.employees,
+          scheduling: services.scheduling,
+          companyProfile: services.companyProfile,
+          identities: services.identities.resolvePhone ? services.identities : local.directory,
+          staffTexts,
+          clock,
+          defaultTimezone: config.defaultTimezone,
+          // Asking your own assistant runs the normal agent loop as you: same tools, same permissions.
+          ownerTurn: async (actor, input) => (await harness.handleMessage({
+            sessionId: `imessage:${input.conversationId}`,
+            actor,
+            text: input.text,
+            messageId: `imessage:${input.messageId}`,
+          })).reply,
+          log: config.traceLog ? (line) => console.log(`[group-bots] ${line}`) : undefined,
+        });
+        return { coordinator, store };
+      })()
+    : undefined;
+
   const imessage = new ImessageGateway({
     // Phone lookup comes from the identity service when it supports it, else the local contact table.
     identities: services.identities.resolvePhone ? services.identities : local.directory,
@@ -237,6 +269,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     harness,
     staffTexts,
     memory,
+    groupBots: groupBots?.coordinator,
     clock,
     wakeWord: config.imessage.wakeWord,
     defaultTimezone: config.defaultTimezone,
@@ -261,6 +294,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     business,
     staffTexts,
     memory,
+    groupBots,
     startMemoryJobs() {
       if (!memory) return () => {};
       const companies = () => (db.prepare(`SELECT DISTINCT company_id FROM channel_messages`).all() as { company_id: string }[]).map((r) => r.company_id);

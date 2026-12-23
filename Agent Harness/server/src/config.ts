@@ -41,6 +41,8 @@ export const config = {
     contacts: env.IMESSAGE_CONTACTS ?? "",
     apiKey: env.CHANNEL_API_KEY || undefined,
     wakeWord: env.IMESSAGE_WAKE_WORD?.trim() || "along",
+    /** Personal assistants in group chats (docs/group-bots.md). GROUP_BOTS=off turns them off. */
+    ...({ groupBots: (env.GROUP_BOTS ?? "on").toLowerCase() !== "off" } as { groupBots?: boolean }),
   },
   /**
    * Long-term memory (docs/memory.md): transcript of every text conversation, consolidated facts

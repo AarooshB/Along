@@ -52,8 +52,13 @@ export function schedulingIntent(input: ScheduleRequest, ctx: ToolContext): Sche
   const said = ctx.conversation.userMessage;
   if (needsAbsenceDate(said)) throw new ToolInputError("Which day does the employee need off?");
   const authored = userAuthoredText(ctx);
-  let absences = input.unavailability ?? [];
-  let limits = input.availabilityLimits ?? [];
+  // "jordan is off" sent as "Jordan Kim": use the name as it was said. Two Jordans are still asked about later.
+  const asSaid = <T extends { employee: string }>(change: T): T => {
+    const short = change.employee.trim().split(/\s+/)[0];
+    return !mentionsName(authored, change.employee) && mentionsName(authored, short) ? { ...change, employee: short } : change;
+  };
+  let absences = (input.unavailability ?? []).map(asSaid);
+  let limits = (input.availabilityLimits ?? []).map(asSaid);
 
   // A clear morning-only instruction can be applied even if Qwen expanded it
   // into dated entries or used the company's opening time as a start boundary.

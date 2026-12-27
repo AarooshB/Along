@@ -13,7 +13,7 @@ import { PermissionPolicy, SqliteApprovalStore, parseCompanyPolicies } from "./h
 import { SqliteExecutionLedger } from "./harness/executionLedger";
 import { redactTrace } from "./harness/traceRedaction";
 import type { AgentTurnResult, LLMClient, SessionKey, TraceEvent } from "./harness/types";
-import { OllamaClient } from "./llm/ollamaClient";
+import { createLLM } from "./llm/createLLM";
 import { openDatabase, type DB } from "./local/db";
 import { LocalDirectory } from "./local/localDirectory";
 import { LocalSchedulingService } from "./local/scheduler/localSchedulingService";
@@ -143,20 +143,9 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     ...overrides.services,
   };
 
-  /** Parsing and reading tasks run at temperature 0, so the same text gives the same result. */
-  const precise = () => overrides.llm ?? new OllamaClient({
-    host: config.ollama.host, model: config.ollama.model, think: false, numCtx: config.ollama.numCtx, temperature: 0, timeoutMs: config.ollama.timeoutMs,
-  });
-  const llm =
-    overrides.llm ??
-    new OllamaClient({
-      host: config.ollama.host,
-      model: config.ollama.model,
-      think: config.ollama.think,
-      numCtx: config.ollama.numCtx,
-      temperature: config.ollama.temperature,
-      timeoutMs: config.ollama.timeoutMs,
-    });
+  /** Parsing and reading tasks run at temperature 0 on the local model, so the same text gives the same result. */
+  const precise = () => overrides.llm ?? createLLM(config, { precise: true });
+  const llm = overrides.llm ?? createLLM(config);
 
   const intake = createIntakeService({
     scheduling: services.scheduling,
@@ -182,6 +171,8 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     // A remote roster can't be written from here: the manager is then not told it was marked off.
     approveTimeOff: services.employees === local.directory
       ? (companyId, employeeId, date, by) => local.directory.approveTimeOff(companyId, employeeId, date, by, clock()) : undefined,
+    revokeTimeOff: services.employees === local.directory
+      ? (companyId, employeeId, date) => local.directory.revokeTimeOff(companyId, employeeId, date) : undefined,
   });
   const memory = config.memory.enabled
     ? new LongTermMemory({

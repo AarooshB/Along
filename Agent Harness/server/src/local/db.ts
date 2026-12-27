@@ -233,6 +233,11 @@ function migrate(db: DB): void {
   if (!relayColumns.has("kind")) db.exec("ALTER TABLE pending_relays ADD COLUMN kind TEXT NOT NULL DEFAULT 'said'");
   if (!relayColumns.has("request_id")) db.exec("ALTER TABLE pending_relays ADD COLUMN request_id INTEGER");
 
+  // "Can Maya take #3 instead of me?": a yes moves that task.
+  const requestColumns = columns(db, "person_requests");
+  if (!requestColumns.has("task_id")) db.exec("ALTER TABLE person_requests ADD COLUMN task_id INTEGER");
+  if (!requestColumns.has("task_to")) db.exec("ALTER TABLE person_requests ADD COLUMN task_to TEXT");
+
   const draftColumns = columns(db, "schedule_drafts");
   if (!draftColumns.has("idempotency_key")) db.exec("ALTER TABLE schedule_drafts ADD COLUMN idempotency_key TEXT");
   if (!draftColumns.has("request_hash")) db.exec("ALTER TABLE schedule_drafts ADD COLUMN request_hash TEXT");

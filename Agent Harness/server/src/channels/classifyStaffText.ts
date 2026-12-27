@@ -114,9 +114,9 @@ export function describeForSender(c: ExtractedConstraint, selfEmployeeId: string
     : c.start ? ` from ${shortTime(c.start)}` : c.end ? ` until ${shortTime(c.end)}` : "";
   switch (c.kind) {
     case "unavailable": return `${who} unavailable ${when}${time}`;
-    case "available_only": return `${who} only available ${when}${time}`;
+    case "available_only": return time && c.weekday ? `${who} only available${time} on ${when}` : `${who} only available ${when}${time}`;
     case "prefers": return `${who} hoping to work ${when}${time}`;
     case "avoids": return `${who} hoping not to work ${when}${time}`;
-    case "swap_or_cover": return `${self ? "you" : c.employeeName ?? c.employeeRef} offered to swap/cover ${when}`;
+    case "swap_or_cover": return `${self ? "you" : c.employeeName ?? c.employeeRef} ${/\b(?:some(?:one|body)|any(?:one|body)|who)\b|\bmy\b.{0,20}\bshift\b/i.test(c.evidence) ? "asked for a swap or cover" : "offered to swap/cover"} ${when}`;
   }
 }

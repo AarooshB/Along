@@ -45,6 +45,11 @@ export class LocalDirectory implements IdentityService, EmployeeDirectory {
       .run(companyId, employeeId, date, approvedBy, at.toISOString());
   }
 
+  /** The manager changed their mind: the person can be scheduled that day again. */
+  revokeTimeOff(companyId: string, employeeId: string, date: string): void {
+    this.db.prepare(`DELETE FROM approved_time_off WHERE company_id = ? AND employee_id = ? AND date = ?`).run(companyId, employeeId, date);
+  }
+
   seed(seeds: CompanySeed[]): void {
     const insert = this.db.prepare(
       `INSERT OR IGNORE INTO users (user_id, company_id, role, display_name, employee_id) VALUES (?, ?, ?, ?, ?)`,

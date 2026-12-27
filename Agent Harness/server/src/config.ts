@@ -12,6 +12,17 @@ const num = (v: string | undefined, d: number) => (v === undefined || v === "" ?
 export const config = {
   port: num(env.PORT, 3001),
   host: env.HARNESS_HOST || "127.0.0.1",
+  /** Which model answers: the local one (ollama) or Claude (anthropic). */
+  llm: {
+    provider: env.LLM_PROVIDER || "ollama",
+    anthropic: {
+      apiKey: env.ANTHROPIC_API_KEY || undefined,
+      model: env.ANTHROPIC_MODEL || "claude-haiku-5-5",
+      effort: env.ANTHROPIC_EFFORT || "low",
+      think: bool(env.ANTHROPIC_THINK, false),
+      timeoutMs: num(env.ANTHROPIC_TIMEOUT_MS, 30_000),
+    },
+  },
   ollama: {
     host: (env.OLLAMA_HOST ?? "http://127.0.0.1:11434").replace(/\/$/, ""),
     model: env.OLLAMA_MODEL ?? "qwen3.5:4b",

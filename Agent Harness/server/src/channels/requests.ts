@@ -26,20 +26,24 @@ export interface PersonRequest {
   answeredAt: string | null;
   decision: Decision | null;
   answer: string | null;
+  /** Set when a yes should hand this task to someone. */
+  handoff?: Handoff;
 }
 
-export type NewRequest = Pick<PersonRequest, "fromEmployeeId" | "fromName" | "toEmployeeId" | "toName" | "kind" | "text" | "dates">;
+export interface Handoff { taskId: number; toEmployeeId: string }
+export type NewRequest = Pick<PersonRequest, "fromEmployeeId" | "fromName" | "toEmployeeId" | "toName" | "kind" | "text" | "dates" | "handoff">;
 
 interface Row {
   id: number; company_id: string; from_employee_id: string; from_name: string; to_employee_id: string; to_name: string;
   kind: RequestKind; text: string; dates: string; created_at: string; seen_at: string | null; answered_at: string | null;
-  decision: Decision | null; answer: string | null;
+  decision: Decision | null; answer: string | null; task_id: number | null; task_to: string | null;
 }
 
 const toRequest = (r: Row): PersonRequest => ({
   id: r.id, companyId: r.company_id, fromEmployeeId: r.from_employee_id, fromName: r.from_name,
   toEmployeeId: r.to_employee_id, toName: r.to_name, kind: r.kind, text: r.text, dates: JSON.parse(r.dates) as string[],
   createdAt: r.created_at, seenAt: r.seen_at, answeredAt: r.answered_at, decision: r.decision, answer: r.answer,
+  ...(r.task_id && r.task_to ? { handoff: { taskId: r.task_id, toEmployeeId: r.task_to } } : {}),
 });
 
 export class RequestStore {
@@ -54,10 +58,10 @@ export class RequestStore {
       ).get(companyId, r.fromEmployeeId, r.toEmployeeId, r.kind, JSON.stringify(r.dates), r.text) as Row | undefined;
       if (same) return { request: toRequest(same), duplicate: true };
       const row = this.db.prepare(
-        `INSERT INTO person_requests (company_id, from_employee_id, from_name, to_employee_id, to_name, kind, text, dates, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+        `INSERT INTO person_requests (company_id, from_employee_id, from_name, to_employee_id, to_name, kind, text, dates, created_at, task_id, task_to)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
       ).get(companyId, r.fromEmployeeId, r.fromName, r.toEmployeeId, r.toName, r.kind, r.text, JSON.stringify(r.dates),
-        this.clock().toISOString()) as Row;
+        this.clock().toISOString(), r.handoff?.taskId ?? null, r.handoff?.toEmployeeId ?? null) as Row;
       return { request: toRequest(row), duplicate: false };
     }).immediate();
   }
@@ -73,6 +77,14 @@ export class RequestStore {
       `UPDATE person_requests SET answered_at = ?, decision = ?, answer = ?
        WHERE company_id = ? AND id = ? AND to_employee_id = ? AND answered_at IS NULL`,
     ).run(this.clock().toISOString(), decision, answer, companyId, id, by).changes === 1;
+  }
+
+  /** The person who answered changed their mind. */
+  revise(companyId: string, id: number, by: string, decision: Decision, answer: string): boolean {
+    return this.db.prepare(
+      `UPDATE person_requests SET answered_at = ?, decision = ?, answer = ?
+       WHERE company_id = ? AND id = ? AND to_employee_id = ? AND answered_at IS NOT NULL AND decision <> ?`,
+    ).run(this.clock().toISOString(), decision, answer, companyId, id, by, decision).changes === 1;
   }
 
   /** Requests this person sent or received in the last `days`, oldest first. */

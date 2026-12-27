@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createRuntime } from "../server/src/bootstrap";
 import { config } from "../server/src/config";
+import { spent } from "../server/src/llm/anthropicClient";
 import { loadCompanySeed } from "../server/src/local/seeds";
 
 interface Turn {
@@ -48,7 +49,7 @@ const check = (name: string, ok: boolean, detail = "") => {
   if (!ok) failures.push(`${name}${detail ? ` — ${detail}` : ""}`);
 };
 
-let md = `# Live channel run ${new Date().toISOString()}\n\nModel ${config.ollama.model}\n`;
+let md = `# Live channel run ${new Date().toISOString()}\n\nModel ${rt.llm.name}\n`;
 
 async function run() {
   for (const turn of turns) {
@@ -102,6 +103,7 @@ function finish() {
   rt.db.close();
   rmSync(dir, { recursive: true, force: true });
 
+  process.stdout.write(`\nspent $${spent.usd.toFixed(5)} over ${spent.calls} calls (${spent.input} in, ${spent.cacheRead} cached, ${spent.output} out)\n`);
   process.stdout.write(`\nWrote ${join(out, "transcript.md")}\n`);
   if (failures.length) {
     process.stdout.write(`\n${failures.length} CHECK(S) FAILED:\n${failures.map((f) => `  - ${f}`).join("\n")}\n`);

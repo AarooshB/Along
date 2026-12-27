@@ -48,7 +48,8 @@ Each branch has its own folder (a git worktree). **Edit and commit in the folder
 | `harness-draft2` | Natural manager texting, web research and utility tools |
 | `business_integrations` | Documents, files, spreadsheets, mock email, restricted browser, approval-gated pipeline |
 | `reliability-autonomy` | Reliability and autonomy work (39/40 held-out), files sent to the iPhone as attachments |
-| `full-optimization` | **Latest.** Understands each text before acting, questions and answers between people, access levels, better memory |
+| `haiku` | **Latest.** Runs on Claude Haiku 5.5 (or the local model), plus fixes from two realistic weeks of texts |
+| `full-optimization` | Understands each text before acting, questions and answers between people, access levels, better memory |
 
 Other GitHub branches (`along-evals`, `milestone-t-tickets`, `codex/interaction-interface`) are separate
 experiments: Router Evals and Along Platform work. Leave them alone unless asked.
@@ -129,3 +130,10 @@ Each project has its own guide. Follow it when you edit:
   questions answered from the data, `APPROVE` in a manager's own chat, and ranked, typo-tolerant memory search. Run
   `./launch.sh full-optimization staff`. Check it off Photon with `scripts/live-channel.ts` and the `bench/live-channel/people*.json`
   scripts (needs Ollama and the solver). Not yet tested on Photon.
+- 2026-12-27: `haiku` (from `full-optimization`). `LLM_PROVIDER=anthropic` in `.along-env/agent-harness.env` runs every model call on Claude
+  Haiku 5.5 (`server/src/llm/anthropicClient.ts`, picked in `createLLM.ts`); `ollama` goes back to the local model. There is no automatic
+  fallback. Texts then go to Anthropic. The live scripts and `scripts/eval-understanding.ts` print what they spent. New behaviour, all in code with tests in
+  `server/tests/u-week-at-work.test.ts`: a manager can take back or change an answer (the day off is unbooked), staff can ask to hand a task
+  over (a yes moves it), "when can Maya work" and "who's off Friday", only the message itself is passed on, and the assistant knows
+  what it just delivered. Known gaps: no hand edits to a schedule ("swap Maya and Lucas"), and a "from now on" availability text is
+  only read for 28 days. Try `bench/live-channel/week.json` and `week-2.json` and read the transcripts: they have few automatic checks.

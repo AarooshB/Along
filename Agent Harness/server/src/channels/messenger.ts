@@ -8,7 +8,7 @@ import type { HarnessActor } from "../harness/types";
 import { shortDate } from "./classifyStaffText";
 import type { HeldRelay, PendingRelay, PendingRelayStore } from "./pendingRelays";
 import type { Outbound } from "./relays";
-import type { Decision, PersonRequest, RequestStore } from "./requests";
+import type { Decision, Handoff, PersonRequest, RequestStore } from "./requests";
 import { fullDaysOff } from "../understanding/grounding";
 
 export interface Person {
@@ -35,6 +35,7 @@ export interface MessengerOptions {
   timezoneToday: (companyId: string) => Promise<string>;
   /** Puts an approved day off on the roster. Absent when the roster belongs to a remote engine. */
   approveTimeOff?: (companyId: string, employeeId: string, date: string, approvedBy: string) => void;
+  revokeTimeOff?: (companyId: string, employeeId: string, date: string) => void;
 }
 
 export const firstName = (displayName: string) =>
@@ -125,7 +126,7 @@ export class PeopleMessenger {
     return { ...sent, reply: sent.reached ? `${this.opts.delivery === "instant" ? "Sent to" : "Got it, I'll tell"} ${to.name}: "${text}".${this.promise(to.name)}` : noNumber(to) };
   }
 
-  async ask(actor: HarnessActor, to: Person, text: string): Promise<{ reached: boolean; reply: string; outbound?: Outbound }> {
+  async ask(actor: HarnessActor, to: Person, text: string, handoff?: Handoff): Promise<{ reached: boolean; reply: string; outbound?: Outbound }> {
     if (!actor.employeeId) return { reached: false, reply: "I can't pass questions along for you yet, because you're not on the team list." };
     if (!this.phoneOf(actor.companyId, to.employeeId)) return { reached: false, reply: noNumber(to) };
     const approver = (await this.managers(actor.companyId)).some((m) => m.employeeId === to.employeeId);
@@ -133,7 +134,7 @@ export class PeopleMessenger {
     const from = firstName(actor.displayName);
     const { request, duplicate } = this.opts.requests.open(actor.companyId, {
       fromEmployeeId: actor.employeeId, fromName: from, toEmployeeId: to.employeeId, toName: to.name,
-      kind: dates.length ? "time_off" : "question", text, dates,
+      kind: dates.length ? "time_off" : "question", text, dates, ...(handoff ? { handoff } : {}),
     });
     if (duplicate) {
       return { reached: true, reply: `I've already asked ${to.name} that, and there's no answer yet.${request.seenAt ? "" : this.promise(to.name)} I'll tell you as soon as I have one.` };
@@ -157,7 +158,7 @@ export class PeopleMessenger {
     return this.opts.requests.forPerson(actor.companyId, actor.employeeId).filter((r) => r.fromEmployeeId === actor.employeeId);
   }
 
-  async answer(actor: HarnessActor, request: PersonRequest, decision: Decision, words: string): Promise<{ reply: string; outbound?: Outbound }> {
+  async answer(actor: HarnessActor, request: PersonRequest, decision: Decision, words: string): Promise<{ reply: string; recorded?: boolean; outbound?: Outbound }> {
     const by = firstName(actor.displayName);
     const mayApprove = can(actor, "requests.approve");
     if (request.kind === "time_off" && decision === "other") {
@@ -179,14 +180,46 @@ export class PeopleMessenger {
     const what = decision === "other" ? `"${words}"` : decision;
     const told = !sent.reached ? noNumber({ name: request.fromName })
       : this.opts.delivery === "instant" ? `Told ${request.fromName}: ${what}.` : `Got it, I'll tell ${request.fromName} ${what}.${this.promise(request.fromName)}`;
-    return { reply: `${told}${booked}`, ...(sent.outbound ? { outbound: sent.outbound } : {}) };
+    return { reply: `${told}${booked}`, recorded: true, ...(sent.outbound ? { outbound: sent.outbound } : {}) };
+  }
+
+  /** What this person decided in the last few days and could still change. */
+  async decidedBy(actor: HarnessActor): Promise<PersonRequest[]> {
+    if (!actor.employeeId) return [];
+    const today = await this.opts.timezoneToday(actor.companyId);
+    const since = new Date(this.opts.clock().getTime() - 7 * 86_400_000).toISOString();
+    return this.opts.requests.forPerson(actor.companyId, actor.employeeId).filter((r) => r.toEmployeeId === actor.employeeId && !r.handoff &&
+      (r.decision === "yes" || r.decision === "no") && r.answeredAt! >= since && (r.kind === "question" || r.dates.some((d) => d >= today)));
+  }
+
+  /** "Actually no": the record, the roster and the person who asked all get the new answer. */
+  async revise(actor: HarnessActor, request: PersonRequest, decision: "yes" | "no", words: string): Promise<{ reply: string; outbound?: Outbound }> {
+    const by = firstName(actor.displayName);
+    if (!this.opts.requests.revise(actor.companyId, request.id, actor.employeeId!, decision, words)) return { reply: `That's already a ${decision}.` };
+    let roster = "";
+    if (request.kind === "time_off" && can(actor, "requests.approve")) {
+      const today = await this.opts.timezoneToday(actor.companyId);
+      const dates = request.dates.filter((d) => d >= today);
+      const change = decision === "yes" ? this.opts.approveTimeOff : this.opts.revokeTimeOff;
+      for (const date of dates) change?.(actor.companyId, request.fromEmployeeId, date, actor.userId);
+      if (change && dates.length) roster = `${dates.map(shortDate).join(", ")} is ${decision === "yes" ? "now" : "no longer"} marked off. `;
+    }
+    // If the first answer was never seen, only the new one is delivered.
+    const unseen = this.opts.pendingRelays.withdrawAnswer(actor.companyId, request.id) > 0;
+    const when = request.dates.length ? ` (${request.dates.map(shortDate).join(", ")})` : "";
+    const sent = this.deliver(actor.companyId, {
+      toEmployeeId: request.fromEmployeeId, fromName: by, kind: "answered", requestId: request.id,
+      text: unseen ? describeAnswer(by, decision, request, words) : `${by} changed the answer to "${request.text}"${when}: it's a ${decision} now. Their words: "${words}"`,
+    });
+    const told = sent.reached ? `${this.opts.delivery === "instant" ? "I told" : "I'll tell"} ${request.fromName} it's a ${decision} now.${this.promise(request.fromName)}` : noNumber({ name: request.fromName });
+    return { reply: `Changed. ${roster}${told}`, ...(sent.outbound ? { outbound: sent.outbound } : {}) };
   }
 
   /** Where this person's questions stand, optionally with one other person. */
-  status(actor: HarnessActor, withPerson?: Person, settled = true, days = 7): string[] {
+  status(actor: HarnessActor, withPerson?: Person, settled = true, skip: number[] = [], days = 7): string[] {
     const since = new Date(this.opts.clock().getTime() - days * 86_400_000).toISOString();
     const about = (id: string) => !withPerson || withPerson.employeeId === id;
-    const mine = this.askedBy(actor).filter((r) => about(r.toEmployeeId) && (r.answeredAt ?? r.createdAt) >= since);
+    const mine = this.askedBy(actor).filter((r) => !skip.includes(r.id) && about(r.toEmployeeId) && (r.answeredAt ?? r.createdAt) >= since);
     const open = mine.filter((r) => !r.answeredAt);
     // The latest answers only: "so yes or no?" is about the last thing asked.
     const answered = mine.filter((r) => r.answeredAt).slice(open.length ? -1 : -2);
@@ -213,7 +246,7 @@ export function describeAnswer(by: string, decision: Decision, request: Pick<Per
 export function renderRelay(r: PendingRelay): string {
   if (r.kind === "answered") return r.text;
   if (r.kind === "said") return `${r.fromName} says: "${r.text}"`;
-  return `${r.fromName} asks: "${r.text}" ${YES_NO_QUESTION.test(r.text) ? "Reply yes or no" : "Text me your answer"} and I'll tell ${r.fromName}.`;
+  return `${r.fromName} asks: "${r.text}" ${YES_NO_QUESTION.test(r.text) || /\bCan you\?$/.test(r.text) ? "Reply yes or no" : "Text me your answer"} and I'll tell ${r.fromName}.`;
 }
 
 const noNumber = (p: { name: string }) => `I don't have a phone number for ${p.name}, so I couldn't pass that on.`;

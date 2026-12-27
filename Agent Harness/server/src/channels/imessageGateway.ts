@@ -115,7 +115,7 @@ export const UNKNOWN_SENDER_REPLY =
 /** Shown instead of internal errors when a turn can't finish. */
 const TROUBLE_REPLY = "Sorry, I couldn't get that done just now. Give me a minute and send it again.";
 const QUESTION = /^\W*(?:what|when|who|which|where|how|am|is|are|do|does|did)\b/i;
-const GREETING = /^\s*(?:h(?:i|ey)|hello|good (?:morning|evening))/i;
+const GREETING = /^\s*(?:h(?:i|ey)|hello|hiya|yo|sup|good (?:morning|evening))/i;
 const first = (actor: Pick<Actor, "displayName">) => firstName(actor.displayName);
 
 /** Problem reports or task requests mixed into an availability text still go to the agent. */
@@ -136,7 +136,9 @@ export class ImessageGateway {
   constructor(private readonly opts: ImessageGatewayOptions) {
     const word = (opts.wakeWord ?? "along").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     this.wake = new RegExp(`^\\s*(?:hey\\s+|hi\\s+|ok\\s+)?@?${word}\\b[\\s,:;!.-]*`, "i");
-    this.actions = new Actions({ messenger: opts.messenger, registry: opts.registry });
+    this.actions = new Actions({
+      messenger: opts.messenger, registry: opts.registry, staffTexts: opts.staffTexts, employees: (actor) => opts.employees.listEmployees(contextOf(actor)),
+    });
   }
 
   async handle(raw: ImessageInbound): Promise<ImessageOutcome> {
@@ -156,6 +158,15 @@ export class ImessageGateway {
     if (earlier) return earlier;
 
     const held = msg.chatType === "dm" && actor.employeeId ? this.opts.messenger.collect(actor) : [];
+    // What is delivered with this reply is part of the conversation: without it the assistant would say
+    // "yes, we're open" right above "we're closed Monday".
+    if (held.length) {
+      const bosses = (await this.opts.messenger.managers(actor.companyId)).map((m) => first(m));
+      const from = [...new Set(held.filter((r) => r.kind === "said" && bosses.includes(r.fromName)).map((r) => r.fromName))];
+      const newer = from.map((name) => `\n(${name} is a manager, so this is newer than the stored company details.)`).join("") + "\n(They have seen this, so I don't need to repeat it.)";
+      this.opts.harness.sessions.append({ companyId: actor.companyId, userId: actor.userId, sessionId: `imessage:${msg.conversationId}` },
+        [{ role: "user", content: "(My waiting messages were shown to me.)" }, { role: "assistant", content: held.map(renderRelay).join("\n") + newer }]);
+    }
     let outcome: ImessageOutcome;
     try {
       outcome = await this.route(msg, handle, actor, held);
@@ -320,10 +331,17 @@ export class ImessageGateway {
 
     // "when do i work next week" is a question, never a statement about availability.
     // Managers' "Sam can't work Saturday" is an instruction for the schedule, which the agent handles.
-    const acts = reading.acts.map((a): Act => (a.intent === "availability" && (actor.role === "manager" || QUESTION.test(msg.text)) ? { ...a, intent: "other" } : a));
+    // A request repeated from the context, not from this text, is dropped when the text also says something else.
+    const before = messenger.askedBy(actor);
+    const repeated = (a: Act) => reading.acts.length > 1 && (a.intent === "ask_person" || a.intent === "pass_message") && !!a.text &&
+      !saidIn(a.text, msg.text) && before.some((r) => saidIn(a.text, r.text));
+    // "have jamie call the repair guy" is one task, not a task and a message with the same words.
+    const alsoTask = (a: Act) => a.intent === "pass_message" && reading.acts.some((t) => t.intent === "create_task" && t.person === a.person && !!t.task && saidIn(t.task, a.text));
+    const fresh = reading.acts.filter((a) => !repeated(a) && !alsoTask(a));
+    const acts = (fresh.length ? fresh : reading.acts).map((a): Act => (a.intent === "availability" && (actor.role === "manager" || QUESTION.test(msg.text)) ? { ...a, intent: "other" } : a));
 
     const ctx: ActionContext = {
-      ...base, text: msg.text, earlier: fromSender, today: dateInTimezone(now, timezone), only: acts.length === 1, topic: reading.topic,
+      ...base, text: msg.text, earlier: fromSender, today: dateInTimezone(now, timezone), only: reading.acts.length === 1, delivered: held.flatMap((r) => (r.requestId ? [r.requestId] : [])), topic: reading.topic,
       replies: recent.filter((m) => m.senderKind === "assistant").map((m) => m.text),
     };
     const replies: string[] = [];
@@ -331,7 +349,10 @@ export class ImessageGateway {
     const forAgent: string[] = [];
     let agentTopic = reading.topic;
     let staffText: ImessageOutcome["staffText"];
+    let absorbed = false;
     for (const [index, act] of acts.entries()) {
+      // "can maya take it" was already turned into a question for the manager.
+      if (absorbed && ["pass_message", "ask_person"].includes(act.intent)) continue;
       const part = act.text && saidIn(act.text, msg.text) ? act.text : "";
       if (act.intent === "availability") {
         const captured = await this.captureStaffText(actor, msg, acts.length > 1 && part ? part : msg.text, sentAt, false, true);
@@ -343,9 +364,11 @@ export class ImessageGateway {
       }
       const result = await this.actions.run(act, ctx, index);
       if (!result.handled) { forAgent.push(part); agentTopic = result.topic ?? agentTopic; continue; }
-      // What was just delivered already says it; "nothing new" underneath would contradict it.
+      absorbed ||= !!result.absorbs;
       // "Nothing new" next to something new would contradict it.
-      if (!held.length || !result.reply.startsWith("Nothing new")) replies.push(result.reply);
+      // Two readings of one request say the same thing: once is enough.
+      const repeats = replies.some((r) => r.includes(result.reply));
+      if (!repeats && (!held.length || !result.reply.startsWith("Nothing new"))) replies.push(result.reply);
       outbound.push(...(result.outbound ?? []));
     }
     if (!replies.length && forAgent.length) return { topic: agentTopic };

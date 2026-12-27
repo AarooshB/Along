@@ -2,7 +2,7 @@
 import type { Decision } from "../channels/requests";
 import { resolveRelativeDate } from "../utility/dateTime";
 
-const words = (s: string) => s.toLowerCase().replace(/[‘’]/g, "'").match(/[\p{L}\p{N}]+(?:'[\p{L}]+)*/gu) ?? [];
+const words = (s: string) => s.toLowerCase().replace(/[‘’]/g, "'").replace(/\b(?:tmrw|tmr|tmw|tomorow|tommorow|tommorrow)\b/g, "tomorrow").match(/[\p{L}\p{N}]+(?:'[\p{L}]+)*/gu) ?? [];
 /** Words that change when "ask him if I can" becomes "Can I": they carry no content of their own. */
 const LIGHT = new Set(("i you he she we they me him her us them my your his our their mine yours it its a an the to that if whether is are am was be " +
   "do does did can could will would i'm you're he's she's we're they're i'll please just and so of for").split(" "));
@@ -21,11 +21,21 @@ const LEAD_IN = new RegExp(
   String.raw`^\s*(?:(?:hey|hi|ok|okay|yes|and|also|please|pls|along|can|could|would|will|you|u|just)[\s,]+)*(?:tell|ask|let|text|message|msg|remind|inform)\s+${NAME}` +
   String.raw`(?:\s+(?:know|and\s+\p{L}+))?[\s,:]*(?:that\s+)?`, "iu");
 
+/** "ok np. also …": talk to the assistant before the message itself. */
+const CHATTER = /^\s*(?:(?:hey|hi|hello|yo|ok|okay|k|np|no problem|cool|great|thanks|thank you|thx|alright|got it|will do|sounds good|also|btw|good morning|morning)\b[\s,.!]+)+(?=\S)/i;
+/** "… can you let alex know" after the message. */
+const LEAD_OUT = new RegExp(
+  String.raw`(?:[\s,.;!]+(?:and|so))?(?:[\s,.;!]+(?:can|could|would|will)\s+(?:you|u)(?:\s+(?:please|pls|also|just))*|[\s,.;!]+(?:please|pls)|\s*[.;!,](?=\s+let\b.*\bknow\b))\s+` +
+  String.raw`(?:(?:let|tell|inform|message|text)\s+${NAME}(?:\s+(?:know|that|this|about (?:it|this|that)))?|pass (?:it|this|that) (?:on|along)(?:\s+to\s+${NAME})?)\s*[?.!]*$`, "iu");
+
+/** "send a message to everyone with a phone: …" */
+const SEND_TO = /^\s*(?:(?:hey|hi|ok|okay|also|please|pls|along|can|could|would|will|you|u)[\s,]+)*send\s+(?:out\s+)?(?:(?:a|an|the|this)\s+)?(?:quick\s+)?(?:(?:message|msg|text|note|reminder)\s+)?(?:out\s+)?to\s+[^:]{1,40}?(?::|\s+(?:saying|that says)\b)\s*(?:that\s+)?/i;
+
 /** "tell maya don't come in at 5" → "don't come in at 5". */
 const FIND_OUT = /^\s*(?:(?:hey|hi|ok|okay|also|please|pls|along|can|could|would|will|you)[\s,]+)*(?:see|check|find out|figure out)\s+(?=(?:if|whether)\b)/i;
 
 export function withoutLeadIn(text: string): string {
-  const rest = text.replace(FIND_OUT, "").replace(LEAD_IN, "").replace(/\s+(?:for me|please|pls|thanks)[.!]*\s*$/i, "").trim();
+  const rest = text.replace(FIND_OUT, "").replace(SEND_TO, "").replace(LEAD_IN, "").replace(/(?<=\S\s+\S+)\s+(?:for me|please|pls|thanks)[.!]*\s*$/i, "").trim();
   return rest || text.trim();
 }
 
@@ -33,9 +43,12 @@ export function withoutLeadIn(text: string): string {
  * The words to pass on. The model's version is used only when it is a faithful cut of the original: nothing
  * added, no "not" gained or lost, and (when the text holds a single request) nothing of substance left out.
  */
-export function wordsToPass(original: string, proposed: string, only: boolean): string {
-  const own = withoutLeadIn(original);
-  const claim = proposed.trim();
+export function wordsToPass(original: string, proposed: string, only: boolean, passing = true): string {
+  const trim = (s: string) => { const t = s.replace(CHATTER, "").replace(LEAD_OUT, "").trim(); return t || s.trim(); };
+  const own = withoutLeadIn(passing ? trim(original) : original);
+  // A claim that starts where the text starts carries the same chatter. "tell alex ok thanks" does not.
+  const start = proposed.trim().toLowerCase();
+  const claim = passing && start && original.trim().toLowerCase().startsWith(start.slice(0, 12)) ? trim(proposed) : proposed.trim();
   if (!claim) return own;
   const kept = words(claim);
   const needed = words(own).filter((w) => !LIGHT.has(w));

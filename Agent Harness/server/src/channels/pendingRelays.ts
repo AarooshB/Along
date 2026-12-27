@@ -24,6 +24,8 @@ export interface PendingRelayStore {
   record(companyId: string, relay: HeldRelay): void;
   /** Undelivered messages held for this person, oldest first; marks them delivered so they go out once. */
   takeFor(companyId: string, employeeId: string): PendingRelay[];
+  /** Drops an answer nobody has seen yet, because it changed. Returns how many were dropped. */
+  withdrawAnswer(companyId: string, requestId: number): number;
 }
 
 /** In-memory fallback (tests, or a caller that wires no database). */
@@ -38,6 +40,11 @@ export class InMemoryPendingRelayStore implements PendingRelayStore {
     this.rows = this.rows.filter((r) => !mine(r));
     return hits.map(({ fromName, text, kind, requestId }) => ({ fromName, text, kind, ...(requestId ? { requestId } : {}) }));
   }
+  withdrawAnswer(companyId: string, requestId: number): number {
+    const before = this.rows.length;
+    this.rows = this.rows.filter((r) => !(r.companyId === companyId && r.requestId === requestId && r.kind === "answered"));
+    return before - this.rows.length;
+  }
 }
 
 export class SqlitePendingRelayStore implements PendingRelayStore {
@@ -47,6 +54,11 @@ export class SqlitePendingRelayStore implements PendingRelayStore {
     this.db
       .prepare(`INSERT INTO pending_relays (company_id, to_employee_id, from_name, text, kind, request_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
       .run(companyId, relay.toEmployeeId, relay.fromName, relay.text, relay.kind, relay.requestId ?? null, this.clock().toISOString());
+  }
+
+  withdrawAnswer(companyId: string, requestId: number): number {
+    return this.db.prepare(`DELETE FROM pending_relays WHERE company_id = ? AND request_id = ? AND kind = 'answered' AND delivered_at IS NULL`)
+      .run(companyId, requestId).changes;
   }
 
   takeFor(companyId: string, employeeId: string): PendingRelay[] {

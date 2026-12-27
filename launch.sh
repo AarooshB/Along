@@ -163,7 +163,7 @@ stop_all
 for p in "$PORT" "$SOLVER_PORT"; do
   port_up "$p" && die "Port $p is busy with something this script didn't start. Close it, or: lsof -nP -iTCP:$p"
 done
-curl -s -m 3 http://127.0.0.1:11434/api/tags >/dev/null || warn "Ollama isn't running. Start it: ollama serve"
+grep -q "^LLM_PROVIDER=anthropic" "$AH/.env" 2>/dev/null || curl -s -m 3 http://127.0.0.1:11434/api/tags >/dev/null || warn "Ollama isn't running. Start it: ollama serve"
 
 if $HAS_SOLVER; then
   start_bg solver "$AH" .venv/bin/python -m uvicorn --app-dir scheduling scheduler.api:app --host 127.0.0.1 --port $SOLVER_PORT

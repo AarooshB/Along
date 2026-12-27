@@ -28,6 +28,7 @@
     "node": ">=20"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
     "better-sqlite3": "^12.11.1",
     "csv-parse": "^7.0.3",
     "docx": "~9.6.0",

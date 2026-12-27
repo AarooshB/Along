@@ -48,6 +48,10 @@ export const config = {
      */
     relay: /^instant$/i.test(env.IMESSAGE_RELAY ?? "") ? ("instant" as const) : ("pending" as const),
   },
+  /** Read each direct text with the model before acting on it (docs/understanding.md). UNDERSTANDING=off uses keyword routing only. */
+  understanding: { enabled: bool(env.UNDERSTANDING, true) },
+  /** Hierarchy overrides: ACCESS_LEVELS="companyId/employeeId=owner|manager|lead|staff, …" (access/levels.ts). */
+  accessLevels: env.ACCESS_LEVELS ?? "",
   /**
    * Long-term memory (docs/memory.md): transcript of every text conversation, consolidated facts
    * and daily digests. MEMORY=off disables it. The consolidation job runs after each text and

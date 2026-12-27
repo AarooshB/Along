@@ -182,6 +182,7 @@
       ]
     }
   ],
+  "accessLevels": { "ct-owner": "owner", "ct-admin": "lead" },
   "testUsers": [
     { "userId": "crunch-manager", "displayName": "Alex Morgan (Owner/Manager)", "role": "manager", "employeeId": "ct-owner" },
     { "userId": "crunch-employee", "displayName": "Maya Patel (Tutor)", "role": "employee", "employeeId": "ct-t1" }

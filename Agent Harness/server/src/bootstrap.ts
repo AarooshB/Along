@@ -32,6 +32,12 @@ import { focusTicketTools } from "./tools/ticketTools";
 import { ImessageGateway } from "./channels/imessageGateway";
 import { SqliteStaffTextStore, type StaffTextStore } from "./channels/staffTexts";
 import { SqlitePendingRelayStore } from "./channels/pendingRelays";
+import { PeopleMessenger } from "./channels/messenger";
+import { RequestStore } from "./channels/requests";
+import { parseAccessLevels } from "./access/levels";
+import { ModelInterpreter } from "./understanding/interpret";
+import type { Interpreter } from "./understanding/types";
+import { dateInTimezone } from "./util/dates";
 import { LongTermMemory } from "./memory";
 import { registerExternalTools, type ExternalOverrides } from "./tools/externalTools";
 import { missingBusinessOperand, routeExternal } from "./tools/externalRouting";
@@ -88,6 +94,8 @@ export interface RuntimeOverrides {
   onTrace?: (sessionId: string, e: TraceEvent) => void;
   /** Consolidate memory automatically after each text (default: on, except under vitest). */
   memoryAutoConsolidate?: boolean;
+  /** Reads each direct text before anything acts on it (default: the model, except under vitest). null turns it off. */
+  interpreter?: Interpreter | null;
   /** Isolate tool selection from context compaction during evaluation. */
   compactContext?: boolean;
   /** A dedicated manager process provisions a single explicit seed, or opens an existing DB. */
@@ -134,6 +142,10 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     ...overrides.services,
   };
 
+  /** Parsing and reading tasks run at temperature 0, so the same text gives the same result. */
+  const precise = () => overrides.llm ?? new OllamaClient({
+    host: config.ollama.host, model: config.ollama.model, think: false, numCtx: config.ollama.numCtx, temperature: 0, timeoutMs: config.ollama.timeoutMs,
+  });
   const llm =
     overrides.llm ??
     new OllamaClient({
@@ -149,22 +161,27 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     scheduling: services.scheduling,
     employees: services.employees,
     companyProfile: services.companyProfile,
-    // Extraction is a parsing task: use temperature 0 so the same thread gives the same
-    // candidates (the chat model keeps its configured temperature).
-    llm: overrides.llm ?? new OllamaClient({
-      host: config.ollama.host,
-      model: config.ollama.model,
-      think: false,
-      numCtx: config.ollama.numCtx,
-      temperature: 0,
-      timeoutMs: config.ollama.timeoutMs,
-    }),
+    llm: precise(),
     clock,
     useModel: config.scheduleIntake.useModel,
   });
   if (!overrides.managerOnly) applyContactOverrides(local.directory, config.imessage.contacts);
   const staffTexts = new SqliteStaffTextStore(db, clock);
-  const pendingRelays = new SqlitePendingRelayStore(db, clock);
+  for (const { companyId, employeeId, level } of parseAccessLevels(config.accessLevels)) local.directory.setLevel(companyId, employeeId, level);
+  const timezoneOf = async (companyId: string) =>
+    (await services.companyProfile.getCompanyProfile({ companyId, actor: { userId: "system", role: "manager" } }).catch(() => null))?.timezone ?? config.defaultTimezone;
+  const messenger = new PeopleMessenger({
+    identities: services.identities,
+    employees: services.employees,
+    pendingRelays: new SqlitePendingRelayStore(db, clock),
+    requests: new RequestStore(db, clock),
+    delivery: config.imessage.relay,
+    clock,
+    timezoneToday: async (companyId) => dateInTimezone(clock(), await timezoneOf(companyId)),
+    // A remote roster can't be written from here: the manager is then not told it was marked off.
+    approveTimeOff: services.employees === local.directory
+      ? (companyId, employeeId, date, by) => local.directory.approveTimeOff(companyId, employeeId, date, by, clock()) : undefined,
+  });
   const memory = config.memory.enabled
     ? new LongTermMemory({
         db,
@@ -186,8 +203,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     intake,
     staffTexts: overrides.managerOnly ? undefined : staffTexts,
     memory: memory?.recall,
-    pendingRelays,
-    relayDelivery: config.imessage.relay,
+    messenger,
   });
   // Optional tools: calculator, dates, and (when configured) web search / fetch / research.
   registerExternalTools(registry, services, config, overrides.external);
@@ -241,7 +257,12 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     harness,
     staffTexts,
     memory,
-    pendingRelays,
+    messenger,
+    registry,
+    db,
+    interpreter: overrides.interpreter !== undefined ? overrides.interpreter ?? undefined
+      : config.understanding.enabled && !process.env.VITEST
+        ? new ModelInterpreter(precise(), { log: config.traceLog ? (line) => console.log(`[imessage] ${line}`) : undefined }) : undefined,
     clock,
     wakeWord: config.imessage.wakeWord,
     defaultTimezone: config.defaultTimezone,
@@ -282,7 +303,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     resolveActor,
     serviceContext: (actor) => ({
       companyId: actor.companyId,
-      actor: { userId: actor.userId, role: actor.role, employeeId: actor.employeeId },
+      actor: { userId: actor.userId, role: actor.role, employeeId: actor.employeeId, ...(actor.level ? { level: actor.level } : {}) },
     }),
     async chat(req) {
       const actor = await resolveActor(req.userId);

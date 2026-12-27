@@ -56,6 +56,7 @@ export class OllamaClient implements LLMClient {
         function: { name: t.name, description: t.description, parameters: t.parameters },
       }));
     }
+    if (request.format) body.format = request.format;
     if (this.sendThink) body.think = this.opts.think ?? false;
 
     let providerCalls = 1;

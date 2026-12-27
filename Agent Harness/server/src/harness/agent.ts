@@ -107,6 +107,8 @@ export interface HandleMessageInput {
   signal?: AbortSignal;
   authorizeTool?: ToolAuthorization;
   /** Select what the manager receives and what subsequent turns see. */
+  /** Core tools that fit this message, from the understanding step. Narrows what is offered, never widens it. */
+  coreTools?: string[];
   selectReply?: (reply: string, results: ToolResultSummary[]) => ReplyGuardResult;
   /** Rewrite or drop (undefined) earlier messages in the model's view of history. Stored history is unchanged. */
   viewHistory?: (message: ChatMessage) => ChatMessage | undefined;
@@ -275,7 +277,8 @@ export class AgentHarness {
       const eligible = allowed.filter((t) => {
         const offer = this.registry.get(t)?.offer;
         if (!this.registry.isAvailable(t) || (focus && (!focus.includes(t) || offer))) return false;
-        return offer ? offer({ text: userText, recentTools }) : true;
+        if (offer) return offer({ text: userText, recentTools });
+        return !input.coreTools || focus !== undefined || !!this.registry.get(t)?.metadata.business || input.coreTools.includes(t);
       });
       // Data-aware selection: business read tools whose company data mentions the request's terms.
       const probeHits = this.dynamicToolSelection && !focus && !isSimpleAcknowledgement(userText)

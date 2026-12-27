@@ -137,6 +137,44 @@ function migrate(db: DB): void {
     );
     CREATE INDEX IF NOT EXISTS pending_relays_recipient ON pending_relays (company_id, to_employee_id, delivered_at);
 
+    -- Questions between people and their answers (channels/requests.ts).
+    CREATE TABLE IF NOT EXISTS person_requests (
+      id               INTEGER PRIMARY KEY AUTOINCREMENT,
+      company_id       TEXT NOT NULL,
+      from_employee_id TEXT NOT NULL,
+      from_name        TEXT NOT NULL,
+      to_employee_id   TEXT NOT NULL,
+      to_name          TEXT NOT NULL,
+      kind             TEXT NOT NULL CHECK (kind IN ('question', 'time_off')),
+      text             TEXT NOT NULL,
+      dates            TEXT NOT NULL DEFAULT '[]',
+      created_at       TEXT NOT NULL,
+      seen_at          TEXT,
+      answered_at      TEXT,
+      decision         TEXT CHECK (decision IN ('yes', 'no', 'other')),
+      answer           TEXT
+    );
+    CREATE INDEX IF NOT EXISTS person_requests_people ON person_requests (company_id, to_employee_id, from_employee_id);
+
+    -- Days off a manager approved. Merged into the roster, so every schedule run respects them.
+    CREATE TABLE IF NOT EXISTS approved_time_off (
+      company_id  TEXT NOT NULL,
+      employee_id TEXT NOT NULL,
+      date        TEXT NOT NULL,
+      approved_by TEXT NOT NULL,
+      created_at  TEXT NOT NULL,
+      PRIMARY KEY (company_id, employee_id, date)
+    );
+
+    -- What was answered to each inbound text, so a redelivered text never acts twice.
+    CREATE TABLE IF NOT EXISTS channel_outcomes (
+      company_id   TEXT NOT NULL,
+      message_key  TEXT NOT NULL,
+      outcome_json TEXT NOT NULL,
+      created_at   TEXT NOT NULL,
+      PRIMARY KEY (company_id, message_key)
+    );
+
     -- Long-term memory (see docs/memory.md). Layer 1: the raw transcript of every text
     -- conversation (iMessage DMs, group chats, playground chat), assistant replies included.
     CREATE TABLE IF NOT EXISTS channel_messages (
@@ -190,6 +228,10 @@ function migrate(db: DB): void {
 
   // Databases created by an early build of long-term memory lack the sender role.
   if (!columns(db, "channel_messages").has("sender_role")) db.exec("ALTER TABLE channel_messages ADD COLUMN sender_role TEXT");
+
+  const relayColumns = columns(db, "pending_relays");
+  if (!relayColumns.has("kind")) db.exec("ALTER TABLE pending_relays ADD COLUMN kind TEXT NOT NULL DEFAULT 'said'");
+  if (!relayColumns.has("request_id")) db.exec("ALTER TABLE pending_relays ADD COLUMN request_id INTEGER");
 
   const draftColumns = columns(db, "schedule_drafts");
   if (!draftColumns.has("idempotency_key")) db.exec("ALTER TABLE schedule_drafts ADD COLUMN idempotency_key TEXT");

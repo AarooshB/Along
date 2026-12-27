@@ -1,0 +1,209 @@
+/**
+ * Carries words between people: who is meant, how it reaches them, and what happens to the answer.
+ * Used by the understanding layer and by the message_person tool, so both follow the same rules.
+ */
+import { can, rankOf } from "../access/levels";
+import type { Actor, Employee, EmployeeDirectory, IdentityService, ServiceContext } from "../contracts";
+import type { HarnessActor } from "../harness/types";
+import { shortDate } from "./classifyStaffText";
+import type { HeldRelay, PendingRelay, PendingRelayStore } from "./pendingRelays";
+import type { Outbound } from "./relays";
+import type { Decision, PersonRequest, RequestStore } from "./requests";
+import { fullDaysOff } from "../understanding/grounding";
+
+export interface Person {
+  employeeId: string;
+  /** First name, or the full name when two people share it. */
+  name: string;
+  fullName: string;
+}
+
+export type PersonLookup =
+  | { status: "found"; person: Person }
+  | { status: "self" }
+  | { status: "unknown" }
+  | { status: "ambiguous"; names: string[] };
+
+export interface MessengerOptions {
+  identities: IdentityService;
+  employees: EmployeeDirectory;
+  pendingRelays: PendingRelayStore;
+  requests: RequestStore;
+  /** "pending" holds the message for the recipient's next text; "instant" sends it right away. */
+  delivery: "pending" | "instant";
+  clock: () => Date;
+  timezoneToday: (companyId: string) => Promise<string>;
+  /** Puts an approved day off on the roster. Absent when the roster belongs to a remote engine. */
+  approveTimeOff?: (companyId: string, employeeId: string, date: string, approvedBy: string) => void;
+}
+
+export const firstName = (displayName: string) =>
+  displayName.replace(/\s*\(.*\)\s*$/, "").trim().split(/\s+/)[0] || displayName;
+const MANAGER_WORD = /^(?:the|my|our|a)?\s*(?:manager|boss|owner|management|supervisor)$/i;
+const YES_NO_QUESTION = /^\W*(?:if|whether|can|could|may|is|are|am|do|does|did|will|would|should|has|have)\b/i;
+
+export class PeopleMessenger {
+  constructor(private readonly opts: MessengerOptions) {}
+
+  get requests(): RequestStore { return this.opts.requests; }
+
+  /** Takes what is waiting for this person. Call `shown` once it is part of a reply. */
+  collect(actor: HarnessActor): PendingRelay[] {
+    return actor.employeeId ? this.opts.pendingRelays.takeFor(actor.companyId, actor.employeeId) : [];
+  }
+
+  /** Only a question that has been shown can be answered. */
+  shown(actor: HarnessActor, relays: PendingRelay[]): void {
+    this.opts.requests.markSeen(actor.companyId, relays.flatMap((r) => (r.kind === "asked" && r.requestId ? [r.requestId] : [])));
+  }
+
+  async find(actor: HarnessActor, who: string): Promise<PersonLookup> {
+    const roster = await this.opts.employees.listEmployees(contextOf(actor));
+    const toPerson = (e: Employee): Person => {
+      const shared = roster.filter((o) => firstName(o.name).toLowerCase() === firstName(e.name).toLowerCase()).length > 1;
+      return { employeeId: e.id, name: shared ? e.name : firstName(e.name), fullName: e.name };
+    };
+    if (/^(?:me|myself|self|i)$/i.test(who.trim())) return { status: "self" };
+    if (MANAGER_WORD.test(who.trim())) {
+      // The nearest person above the sender: a manager before the owner.
+      const above = (await this.managers(actor.companyId)).filter((m) => m.employeeId !== actor.employeeId);
+      const target = above.map((m) => roster.find((e) => e.id === m.employeeId)).find((e) => e !== undefined);
+      if (target) return { status: "found", person: toPerson(target) };
+      return actor.role === "manager" ? { status: "self" } : { status: "unknown" };
+    }
+    const match = await this.opts.employees.resolveEmployee(contextOf(actor), who);
+    if (match.status === "matched") {
+      return match.employee.id === actor.employeeId ? { status: "self" } : { status: "found", person: toPerson(match.employee) };
+    }
+    if (match.status === "ambiguous") return { status: "ambiguous", names: match.candidates.map((c) => c.name) };
+    if (match.status === "role" && match.employees.length === 1) return { status: "found", person: toPerson(match.employees[0]) };
+    if (match.status === "role") return { status: "ambiguous", names: match.employees.map((c) => c.name) };
+    return { status: "unknown" };
+  }
+
+  /** Manager accounts, nearest level first. */
+  async managers(companyId: string): Promise<Actor[]> {
+    return (await this.opts.identities.list(companyId)).filter((a) => a.role === "manager" && a.employeeId)
+      .sort((a, b) => rankOf(a) - rankOf(b));
+  }
+
+  private phoneOf(companyId: string, employeeId: string): string | undefined {
+    return this.opts.identities.phoneFor?.(companyId, { employeeId });
+  }
+
+  /** Hands over a message. `reached` is false when the person has no number: nothing is promised then. */
+  deliver(companyId: string, relay: HeldRelay): { reached: boolean; outbound?: Outbound } {
+    const phone = this.phoneOf(companyId, relay.toEmployeeId);
+    if (!phone) return { reached: false };
+    if (this.opts.delivery === "instant") {
+      if (relay.kind === "asked" && relay.requestId) this.opts.requests.markSeen(companyId, [relay.requestId]);
+      return { reached: true, outbound: { toPhone: phone, text: renderRelay(relay) } };
+    }
+    this.opts.pendingRelays.record(companyId, relay);
+    return { reached: true };
+  }
+
+  /** "Sent" or "they'll get it next time they text": the sender is told which one is true. */
+  promise(name: string): string {
+    return this.opts.delivery === "instant" ? "" : ` ${name} will see it next time they text me.`;
+  }
+
+  async say(actor: HarnessActor, to: Person, text: string): Promise<{ reached: boolean; reply: string; outbound?: Outbound }> {
+    const sent = this.deliver(actor.companyId, { toEmployeeId: to.employeeId, fromName: firstName(actor.displayName), text, kind: "said" });
+    return { ...sent, reply: sent.reached ? `${this.opts.delivery === "instant" ? "Sent to" : "Got it, I'll tell"} ${to.name}: "${text}".${this.promise(to.name)}` : noNumber(to) };
+  }
+
+  async ask(actor: HarnessActor, to: Person, text: string): Promise<{ reached: boolean; reply: string; outbound?: Outbound }> {
+    if (!actor.employeeId) return { reached: false, reply: "I can't pass questions along for you yet, because you're not on the team list." };
+    if (!this.phoneOf(actor.companyId, to.employeeId)) return { reached: false, reply: noNumber(to) };
+    const approver = (await this.managers(actor.companyId)).some((m) => m.employeeId === to.employeeId);
+    const dates = approver ? fullDaysOff(text, await this.opts.timezoneToday(actor.companyId)) : [];
+    const from = firstName(actor.displayName);
+    const { request, duplicate } = this.opts.requests.open(actor.companyId, {
+      fromEmployeeId: actor.employeeId, fromName: from, toEmployeeId: to.employeeId, toName: to.name,
+      kind: dates.length ? "time_off" : "question", text, dates,
+    });
+    if (duplicate) {
+      return { reached: true, reply: `I've already asked ${to.name} that, and there's no answer yet.${request.seenAt ? "" : this.promise(to.name)} I'll tell you as soon as I have one.` };
+    }
+    const when = dates.length ? ` (${dates.map(shortDate).join(", ")})` : "";
+    const sent = this.deliver(actor.companyId, { toEmployeeId: to.employeeId, fromName: from, text: `${text}${when}`, kind: "asked", requestId: request.id });
+    const wait = this.opts.delivery === "instant" ? `I asked ${to.name}` : `I'll ask ${to.name} next time they text me`;
+    return { ...sent, reply: `${wait}: "${text}"${when}. ${dates.length ? "It's not approved until they say yes. " : ""}I'll pass on the answer.` };
+  }
+
+  /** Questions this person has been shown and not answered. */
+  waitingFor(actor: HarnessActor): PersonRequest[] {
+    if (!actor.employeeId) return [];
+    return this.opts.requests.forPerson(actor.companyId, actor.employeeId)
+      .filter((r) => r.toEmployeeId === actor.employeeId && !r.answeredAt && r.seenAt);
+  }
+
+  askedBy(actor: HarnessActor): PersonRequest[] {
+    if (!actor.employeeId) return [];
+    return this.opts.requests.forPerson(actor.companyId, actor.employeeId).filter((r) => r.fromEmployeeId === actor.employeeId);
+  }
+
+  async answer(actor: HarnessActor, request: PersonRequest, decision: Decision, words: string): Promise<{ reply: string; outbound?: Outbound }> {
+    const by = firstName(actor.displayName);
+    const mayApprove = can(actor, "requests.approve");
+    if (request.kind === "time_off" && decision === "other") {
+      return { reply: `Just to be sure: is that a yes or a no to ${request.fromName}'s ${request.dates.map(shortDate).join(", ")} off?` };
+    }
+    if (!this.opts.requests.answer(actor.companyId, request.id, actor.employeeId!, decision, words)) {
+      return { reply: `You already answered ${request.fromName} on that one. Tell me what to pass on if it changed.` };
+    }
+    let booked = "";
+    if (request.kind === "time_off" && decision === "yes" && mayApprove && this.opts.approveTimeOff) {
+      const today = await this.opts.timezoneToday(actor.companyId);
+      const dates = request.dates.filter((d) => d >= today);
+      for (const date of dates) this.opts.approveTimeOff(actor.companyId, request.fromEmployeeId, date, actor.userId);
+      if (dates.length) booked = ` ${dates.map(shortDate).join(", ")} is marked off, so new schedules will leave ${request.fromName} out that day.`;
+    }
+    const sent = this.deliver(actor.companyId, {
+      toEmployeeId: request.fromEmployeeId, fromName: by, kind: "answered", requestId: request.id, text: describeAnswer(by, decision, request, words),
+    });
+    const what = decision === "other" ? `"${words}"` : decision;
+    const told = !sent.reached ? noNumber({ name: request.fromName })
+      : this.opts.delivery === "instant" ? `Told ${request.fromName}: ${what}.` : `Got it, I'll tell ${request.fromName} ${what}.${this.promise(request.fromName)}`;
+    return { reply: `${told}${booked}`, ...(sent.outbound ? { outbound: sent.outbound } : {}) };
+  }
+
+  /** Where this person's questions stand, optionally with one other person. */
+  status(actor: HarnessActor, withPerson?: Person, days = 7): string[] {
+    const since = new Date(this.opts.clock().getTime() - days * 86_400_000).toISOString();
+    const about = (id: string) => !withPerson || withPerson.employeeId === id;
+    const mine = this.askedBy(actor).filter((r) => about(r.toEmployeeId) && (r.answeredAt ?? r.createdAt) >= since);
+    const open = mine.filter((r) => !r.answeredAt);
+    // The latest answers only: "so yes or no?" is about the last thing asked.
+    const answered = mine.filter((r) => r.answeredAt).slice(open.length ? -1 : -2);
+    return [
+      ...this.waitingFor(actor).filter((r) => about(r.fromEmployeeId)).map((r) => `${r.fromName} is waiting for your answer: "${r.text}"`),
+      ...answered.map((r) => describeAnswer(r.toName, r.decision ?? "other", r, r.answer ?? "")),
+      ...open.map((r) => `${r.toName} hasn't answered "${r.text}" yet${r.seenAt ? "" : " (they haven't texted me since you asked)"}.`),
+    ];
+  }
+}
+
+export function describeAnswer(by: string, decision: Decision, request: Pick<PersonRequest, "text" | "dates">, words: string): string {
+  const when = request.dates.length ? ` (${request.dates.map(shortDate).join(", ")})` : "";
+  if (decision === "other") return `${by} answered "${request.text}"${when}: "${words}"`;
+  // A bare "yess" adds nothing; "no sorry, we're short that day" does.
+  const more = words.trim().split(/\s+/).length > 2 ? ` Their words: "${words}"` : "";
+  return `${by} said ${decision} to "${request.text}"${when}.${more}`;
+}
+
+export function renderRelay(r: PendingRelay): string {
+  if (r.kind === "answered") return r.text;
+  if (r.kind === "said") return `${r.fromName} says: "${r.text}"`;
+  return `${r.fromName} asks: "${r.text}" ${YES_NO_QUESTION.test(r.text) ? "Reply yes or no" : "Text me your answer"} and I'll tell ${r.fromName}.`;
+}
+
+const noNumber = (p: { name: string }) => `I don't have a phone number for ${p.name}, so I couldn't pass that on.`;
+
+export function contextOf(actor: HarnessActor): ServiceContext {
+  return {
+    companyId: actor.companyId,
+    actor: { userId: actor.userId, role: actor.role as Actor["role"], ...(actor.employeeId ? { employeeId: actor.employeeId } : {}), ...(actor.level ? { level: actor.level } : {}) },
+  };
+}

@@ -1,18 +1,18 @@
 /**
  * message_person: relay a short message to another person in the same company, through the assistant.
- * Communicating is open to everyone (not role-gated); it changes no company data (effect: none). The tool
- * resolves the recipient to a phone and returns a relay directive — the channel delivers it into that
- * person's own thread. The assistant cannot send on its own; it only hands the directive to the channel.
+ * Communicating is open to everyone (not role-gated); it changes no company data (effect: none). The
+ * messenger decides how it reaches them (held for their next text, or sent right away) and keeps questions
+ * open until they are answered. The model may shorten, never reword: wordsToPass() restores the sender's own.
  */
 import { z } from "zod";
+import type { PeopleMessenger } from "../channels/messenger";
 import { defineTool } from "../harness/toolRegistry";
 import type { ToolContext } from "../harness/types";
-import type { EmployeeDirectory, IdentityService, ServiceContext } from "../contracts";
-import type { PendingRelayStore } from "../channels/pendingRelays";
+import { isPermissionRequest, wordsToPass } from "../understanding/grounding";
 
 export const messagePersonSchema = z.strictObject({
   to: z.string().trim().min(1).max(80).describe('Who to reach: "manager", or a person\'s name (e.g. "Maya").'),
-  message: z.string().trim().min(1).max(600).describe("What to pass on, in the sender's words."),
+  message: z.string().trim().min(1).max(600).describe("What to pass on, copied from the sender's words. Do not rewrite it."),
 });
 
 export interface MessagePersonResult {
@@ -21,18 +21,11 @@ export interface MessagePersonResult {
   toPhone?: string;
   text?: string;
   reason?: "unreachable";
+  /** What the sender can truthfully be told. */
+  note?: string;
 }
 
-const firstName = (displayName: string) =>
-  displayName.replace(/\s*\(.*\)\s*$/, "").trim().split(/\s+/)[0] || displayName;
-
-export function createMessagePersonTool(opts: {
-  identities: IdentityService;
-  employees: EmployeeDirectory;
-  pendingRelays: PendingRelayStore;
-  /** "pending" holds the message for the recipient's next text; "instant" sends it right away. */
-  delivery: "pending" | "instant";
-}) {
+export function createMessagePersonTool(messenger: PeopleMessenger) {
   return defineTool<z.infer<typeof messagePersonSchema>, MessagePersonResult>({
     name: "message_person",
     description:
@@ -44,48 +37,22 @@ export function createMessagePersonTool(opts: {
     metadata: { access: "internal_read", effect: "none", approval: "never" },
     examples: [{ label: "ask the manager if I can take Friday off", input: { to: "manager", message: "can I take Friday off?" } }],
     async execute(input, ctx: ToolContext): Promise<MessagePersonResult> {
-      const company = ctx.actor.companyId;
-      const toManager = /^manager$/i.test(input.to.trim());
-      let toName = input.to.trim();
-      let employeeId: string | undefined;
-
-      if (toManager) {
-        toName = "the manager";
-        const manager = (await opts.identities.list(company)).find((a) => a.role === "manager");
-        employeeId = manager?.employeeId;
-      } else {
-        const svc: ServiceContext = {
-          companyId: company,
-          actor: { userId: ctx.actor.userId, role: ctx.actor.role as ServiceContext["actor"]["role"], employeeId: ctx.actor.employeeId },
-        };
-        const roster = await opts.employees.listEmployees(svc);
-        const needle = input.to.trim().toLowerCase();
-        const match = roster.find((e) => e.name.toLowerCase() === needle)
-          ?? roster.find((e) => firstName(e.name).toLowerCase() === needle)
-          ?? roster.find((e) => e.name.toLowerCase().includes(needle));
-        if (!match) return { delivered: false, toName, reason: "unreachable" };
-        toName = firstName(match.name);
-        employeeId = match.id;
+      const found = await messenger.find(ctx.actor, input.to);
+      if (found.status !== "found") {
+        return { delivered: false, toName: input.to, reason: "unreachable",
+          ...(found.status === "ambiguous" ? { note: `Ask which one: ${found.names.join(" or ")}.` } : {}) };
       }
-
-      // No one in the company by that name with a place to reach them.
-      if (!employeeId) return { delivered: false, toName, reason: "unreachable" };
-      const sender = firstName(ctx.actor.displayName);
-
-      if (opts.delivery === "instant") {
-        const phone = opts.identities.phoneFor?.(company, toManager ? { role: "manager" } : { employeeId });
-        if (!phone) return { delivered: false, toName, reason: "unreachable" };
-        const text = toManager ? `${sender} asks: ${input.message}` : `${sender} says: ${input.message}`;
-        return { delivered: true, toName, toPhone: phone, text };
-      }
-
-      // Hold it for the recipient's next message to the assistant.
-      opts.pendingRelays.record(company, { toEmployeeId: employeeId, fromName: sender, text: input.message });
-      return { delivered: true, toName };
+      const said = ctx.conversation?.userMessage;
+      const words = said ? wordsToPass(said, input.message, false) : input.message;
+      const question = /\?\s*$/.test(words) || (said !== undefined && isPermissionRequest(said));
+      const sent = question ? await messenger.ask(ctx.actor, found.person, words) : await messenger.say(ctx.actor, found.person, words);
+      if (!sent.reached) return { delivered: false, toName: found.person.name, reason: "unreachable", note: sent.reply };
+      return { delivered: true, toName: found.person.name, note: sent.reply,
+        ...(sent.outbound ? { toPhone: sent.outbound.toPhone, text: sent.outbound.text } : {}) };
     },
     formatForModel: (out) =>
       out.delivered
-        ? `Relayed to ${out.toName}. Tell the user you've passed it on.`
-        : `Couldn't reach "${out.toName}" — no one in the company by that name with a number on file. Tell the user.`,
+        ? `${out.note} Tell the user exactly that, in one short sentence.`
+        : out.note ?? `Couldn't reach "${out.toName}" — no one in the company by that name with a number on file. Tell the user.`,
   });
 }

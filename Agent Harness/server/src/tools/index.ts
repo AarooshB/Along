@@ -17,7 +17,7 @@ import { createScheduleTools } from "./scheduleTool";
 import { createTicketTools } from "./ticketTools";
 import { createSearchMemoryTool } from "./searchMemoryTool";
 import { createMessagePersonTool } from "./messagePersonTool";
-import { InMemoryPendingRelayStore, type PendingRelayStore } from "../channels/pendingRelays";
+import type { PeopleMessenger } from "../channels/messenger";
 import type { MemoryRecall } from "../memory/recall";
 
 /** Everything the harness depends on. Each entry is an interface from ../contracts. */
@@ -36,9 +36,9 @@ export interface Services {
  * Permissions (also enforced at execution time):
  *   tool                     manager  employee
  *   get_company_profile        yes      yes
- *   list_tickets               yes      yes
- *   create_ticket              yes      yes
- *   update_ticket              yes      status only: tickets assigned to them or they reported
+ *   list_tickets               yes      leads: all; staff: theirs, ones they reported, and role tasks
+ *   create_ticket              yes      leads: anyone; staff: themselves, a manager or a role
+ *   update_ticket              yes      leads: any; staff: status of theirs, everything on ones they made for themselves
  *   search_memory              yes      yes  (only what they may see; registered with long-term memory)
  *   generate_schedule          yes      no
  *   get_schedule               yes      yes
@@ -50,7 +50,7 @@ export interface Services {
 export function registerDefaultTools(
   registry: ToolRegistry,
   services: Services,
-  opts: { profileMode?: "full" | "tool"; defaultTimezone?: string; intake?: IntakeService; staffTexts?: StaffTextStore; memory?: MemoryRecall; pendingRelays?: PendingRelayStore; relayDelivery?: "pending" | "instant" } = {},
+  opts: { profileMode?: "full" | "tool"; defaultTimezone?: string; intake?: IntakeService; staffTexts?: StaffTextStore; memory?: MemoryRecall; messenger?: PeopleMessenger } = {},
 ): ToolRegistry {
   const register = (tool: ToolDefinition, category: string, keywords: string[], timeoutMs = 12_000) => {
     const scheduleWrite = category === "schedule" && tool.mutating;
@@ -91,11 +91,6 @@ export function registerDefaultTools(
   for (const tool of createTicketTools({ tickets: services.tickets, employees: services.employees, companyProfile: services.companyProfile, timezoneOf }))
     register(tool, "tickets", ["task", "ticket", "todo", "reminder", "order", "fix", "restock", "done", "stock"]);
   if (opts.memory) register(createSearchMemoryTool(opts.memory), "memory", ["said", "remember", "preference", "recall", "previous"]);
-  register(createMessagePersonTool({
-    identities: services.identities,
-    employees: services.employees,
-    pendingRelays: opts.pendingRelays ?? new InMemoryPendingRelayStore(),
-    delivery: opts.relayDelivery ?? "pending",
-  }), "relay", ["tell", "ask", "message", "let", "pass", "relay", "forward"]);
+  if (opts.messenger) register(createMessagePersonTool(opts.messenger), "relay", ["tell", "ask", "message", "let", "pass", "relay", "forward"]);
   return registry;
 }

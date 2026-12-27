@@ -5,6 +5,7 @@
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app";
+import { config } from "../src/config";
 import { applyContactOverrides } from "../src/bootstrap";
 import { UNKNOWN_SENDER_REPLY, type ImessageInbound } from "../src/channels/imessageGateway";
 import { normalizePhone } from "../src/channels/phone";
@@ -290,7 +291,7 @@ describe("I HTTP channel", () => {
 
   it("requires the channel key when one is configured and validates the body", async () => {
     const rt = testRuntime(new MockLLMClient([]), {
-      config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", apiKey: "s3cret", wakeWord: "along" } },
+      config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", apiKey: "s3cret", wakeWord: "along", relay: "pending" } },
     });
     const send = await start(rt);
     const msg = text(PHONES.priya, "I can't work Saturday");
@@ -314,5 +315,290 @@ describe("I HTTP channel", () => {
     expect((await send("/api/staff-texts", undefined, { "x-user-id": USERS.cafeEmployee })).status).toBe(403);
     const other = await send("/api/staff-texts", undefined, { "x-user-id": USERS.retailManager });
     expect(await other.json()).toEqual([]);
+  });
+});
+
+/** Seeded crunch-tutor contacts (server/data/companies/crunch-tutor.json → contacts). */
+const PHONES_CRUNCH = { manager: "+13105550401", employee: "+13105550403" };
+
+/** Business enabled so a manager can create documents over the channel; rules-only staff-text intake. */
+const businessRuntime = (llm: MockLLMClient) =>
+  testRuntime(llm, { config: { business: { ...config.business, enabled: true }, scheduleIntake: { useModel: false } } });
+
+const makePdf = () =>
+  callTools(["create_document", {
+    title: "Open tasks report", format: "pdf",
+    sections: [{ heading: "Open tasks", content: "Follow up on unpaid invoices by Friday." }],
+  }]);
+
+describe("I channel attachments", () => {
+  it("surfaces a document a manager created in a channel turn as an attachment", async () => {
+    const rt = businessRuntime(new MockLLMClient([makePdf(), say("I made the PDF report.")]));
+    try {
+      const out = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "make a PDF of my open tasks"));
+      expect(out.route).toBe("agent");
+      expect(out.attachments).toHaveLength(1);
+      expect(out.attachments![0]).toMatchObject({
+        id: expect.any(String), name: expect.stringContaining("open-tasks-report"), mimeType: expect.stringContaining("/"),
+      });
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("returns no attachments for a plain text turn", async () => {
+    const rt = businessRuntime(new MockLLMClient([say("Our refund policy is on file.")]));
+    try {
+      const out = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "what's our refund policy"));
+      expect(out.route).toBe("agent");
+      expect(out.attachments ?? []).toEqual([]);
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("surfaces no attachment when an employee asks for a file", async () => {
+    const rt = businessRuntime(new MockLLMClient([makePdf(), say("I can't do that for you.")]));
+    try {
+      const out = await rt.imessage.handle(text(PHONES_CRUNCH.employee, "make a PDF of my open tasks"));
+      expect(out.attachments ?? []).toEqual([]);
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("does not re-run or re-attach on redelivery of the same messageId", async () => {
+    const rt = businessRuntime(new MockLLMClient([makePdf(), say("I made the PDF report.")]));
+    try {
+      const first = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "make a PDF of my open tasks", { messageId: "dup-1" }));
+      const second = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "make a PDF of my open tasks", { messageId: "dup-1" }));
+      expect(first.attachments).toHaveLength(1);
+      expect(second.attachments).toEqual(first.attachments);
+      // Only one file exists: the second delivery replayed the stored result instead of creating another.
+      expect(rt.business!.workspace.list(await rt.resolveActor(USERS.crunchManager), "document")).toHaveLength(1);
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("ignores an unmapped sender", async () => {
+    const rt = businessRuntime(new MockLLMClient([]));
+    try {
+      const out = await rt.imessage.handle(text("+19995550000", "make a PDF"));
+      expect(out.route).toBe("unknown_sender");
+      expect(out.reply).toBe(UNKNOWN_SENDER_REPLY);
+      expect(out.attachments ?? []).toEqual([]);
+    } finally {
+      rt.db.close();
+    }
+  });
+});
+
+describe("I channel artifact download", () => {
+  let close: (() => void) | undefined;
+  afterEach(() => close?.());
+
+  async function serve(rt: TestRuntime) {
+    const server = createApp(rt).listen(0);
+    await new Promise((r) => server.once("listening", r));
+    close = () => server.close();
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    return (path: string, init: RequestInit = {}) => fetch(base + path, init);
+  }
+
+  const BIZ = "biz-token";
+  const CHAN = "chan-key";
+  const artifactRt = () =>
+    testRuntime(new MockLLMClient([makePdf(), say("I made the PDF report.")]), {
+      config: {
+        business: { ...config.business, enabled: true, apiToken: BIZ },
+        scheduleIntake: { useModel: false },
+        imessage: { contacts: "", apiKey: CHAN, wakeWord: "along", relay: "pending" },
+      },
+    });
+  // Channel calls present the channel key (route) and the business token (playground middleware).
+  const AUTH = { authorization: `Bearer ${CHAN}`, "x-along-business-token": BIZ };
+  const artifactUrl = (id: string, sender: string) =>
+    `/api/channels/imessage/artifacts/${id}?sender=${encodeURIComponent(sender)}`;
+
+  it("serves the file to a sender in the owning company, and refuses everyone else", async () => {
+    const rt = artifactRt();
+    try {
+      const req = await serve(rt);
+      const made = (await (await req("/api/channels/imessage/inbound", {
+        method: "POST",
+        headers: { "content-type": "application/json", ...AUTH },
+        body: JSON.stringify(text(PHONES_CRUNCH.manager, "make a PDF of my open tasks")),
+      })).json()) as { attachments: { id: string }[] };
+      const id = made.attachments[0].id;
+
+      const ok = await req(artifactUrl(id, PHONES_CRUNCH.manager), { headers: AUTH });
+      expect(ok.status).toBe(200);
+      expect(ok.headers.get("content-disposition")).toContain("open-tasks-report");
+      expect((await ok.arrayBuffer()).byteLength).toBeGreaterThan(0);
+
+      // A manager of a different company (cafe) cannot read a crunch-tutor file.
+      expect((await req(artifactUrl(id, PHONES.maya), { headers: AUTH })).status).toBe(404);
+      // An unmapped sender is refused.
+      expect((await req(artifactUrl(id, "+19995550000"), { headers: AUTH })).status).toBe(403);
+      // The channel key is required (business token alone is not enough).
+      expect((await req(artifactUrl(id, PHONES_CRUNCH.manager), { headers: { "x-along-business-token": BIZ } })).status).toBe(401);
+      // The business playground token is required by the shared /api middleware.
+      expect((await req(artifactUrl(id, PHONES_CRUNCH.manager), { headers: { authorization: `Bearer ${CHAN}` } })).status).toBe(401);
+      // A well-formed but unknown id is not found.
+      expect((await req(artifactUrl("00000000-0000-4000-8000-000000000000", PHONES_CRUNCH.manager), { headers: AUTH })).status).toBe(404);
+    } finally {
+      rt.db.close();
+    }
+  });
+});
+
+const CRUNCH = { manager: "+13105550401", maya: "+13105550403", jordan: "+13105550404" };
+// Instant relay (Option A): the tool returns a phone and the gateway emits an outbound directive.
+const instant = (llm: MockLLMClient) =>
+  testRuntime(llm, { config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", apiKey: undefined, wakeWord: "along", relay: "instant" } } });
+const relayScript = (to: string, message: string) =>
+  new MockLLMClient([callTools(["message_person", { to, message }]), say("Passed it on.")]);
+type ChatResult = Awaited<ReturnType<TestRuntime["chat"]>>;
+const relayOutput = (r: ChatResult) => r.toolResults.find((t) => t.tool === "message_person")?.output as
+  { delivered: boolean; toPhone?: string; text?: string; reason?: string } | undefined;
+const chat = (rt: TestRuntime, userId: string, message: string) =>
+  rt.chat({ userId, sessionId: `relay-${userId}`, message });
+
+describe("I relay tool", () => {
+  it("reverse-resolves a person to their phone (manager by role, staff by employee id)", async () => {
+    const rt = runtime();
+    try {
+      const dir = rt.local!.directory;
+      expect(dir.phoneFor(COMPANIES.crunch, { role: "manager" })).toBe(CRUNCH.manager);
+      expect(dir.phoneFor(COMPANIES.crunch, { employeeId: "ct-t1" })).toBe(CRUNCH.maya); // mapped via user account
+      expect(dir.phoneFor(COMPANIES.crunch, { employeeId: "ct-t2" })).toBe(CRUNCH.jordan); // mapped via employee id
+      expect(dir.phoneFor(COMPANIES.crunch, { employeeId: "ghost" })).toBeUndefined();
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("relays staff -> manager, naming the sender", async () => {
+    const rt = instant(relayScript("manager", "can I take Friday off?"));
+    try {
+      const out = relayOutput(await chat(rt, USERS.crunchEmployee, "ask the manager if I can take Friday off"));
+      expect(out).toMatchObject({ delivered: true, toPhone: CRUNCH.manager });
+      expect(String(out?.text)).toMatch(/Maya.*Friday/);
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("relays manager -> a named staff member", async () => {
+    const rt = instant(relayScript("Maya", "your shift moved to 5pm"));
+    try {
+      const out = relayOutput(await chat(rt, USERS.crunchManager, "tell Maya her shift moved to 5pm"));
+      expect(out).toMatchObject({ delivered: true, toPhone: CRUNCH.maya });
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("relays staff -> staff (relaying is not role-gated)", async () => {
+    const rt = instant(relayScript("Jordan", "can you cover me?"));
+    try {
+      const out = relayOutput(await chat(rt, USERS.crunchEmployee, "ask Jordan to cover me"));
+      expect(out).toMatchObject({ delivered: true, toPhone: CRUNCH.jordan });
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("reports when it can't reach the person, and changes nothing", async () => {
+    const rt = runtime(relayScript("Zzz", "hi"));
+    try {
+      const before = (await rt.services.tickets.listTickets(await svcCtx(rt, USERS.crunchEmployee))).length;
+      const out = relayOutput(await chat(rt, USERS.crunchEmployee, "tell Zzz hi"));
+      expect(out).toMatchObject({ delivered: false, reason: "unreachable" });
+      expect(out?.toPhone).toBeUndefined();
+      const after = (await rt.services.tickets.listTickets(await svcCtx(rt, USERS.crunchEmployee))).length;
+      expect(after).toBe(before);
+    } finally {
+      rt.db.close();
+    }
+  });
+});
+
+describe("I relay delivery", () => {
+  it("surfaces a manager's relay as an outbound directive", async () => {
+    const rt = instant(new MockLLMClient([callTools(["message_person", { to: "Maya", message: "shift at 5pm" }]), say("Told Maya.")]));
+    try {
+      const out = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "tell Maya her shift is at 5pm"));
+      expect(out.outbound).toEqual([{ toPhone: CRUNCH.maya, text: expect.stringContaining("shift at 5pm") }]);
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("routes a staff relay request to the agent even when it reads as availability", async () => {
+    const rt = instant(new MockLLMClient([callTools(["message_person", { to: "manager", message: "can I take Friday off?" }]), say("Passed it to Alex.")]));
+    try {
+      const out = await rt.imessage.handle(text(PHONES_CRUNCH.employee, "ask the manager if I can take Friday off"));
+      expect(out.route).toBe("agent");
+      expect(out.outbound?.[0]).toMatchObject({ toPhone: CRUNCH.manager });
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("emits no outbound for a plain turn", async () => {
+    const rt = runtime(new MockLLMClient([say("Our hours are 9 to 5.")]));
+    try {
+      const out = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "what are our hours"));
+      expect(out.outbound ?? []).toEqual([]);
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("emits no outbound when the person can't be reached", async () => {
+    const rt = runtime(new MockLLMClient([callTools(["message_person", { to: "Zzz", message: "hi" }]), say("Couldn't find Zzz.")]));
+    try {
+      const out = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "tell Zzz hi"));
+      expect(out.outbound ?? []).toEqual([]);
+    } finally {
+      rt.db.close();
+    }
+  });
+
+  it("does not re-send the relay on redelivery of the same messageId", async () => {
+    const rt = instant(new MockLLMClient([callTools(["message_person", { to: "Maya", message: "x" }]), say("ok")]));
+    try {
+      const first = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "tell Maya x", { messageId: "rdup" }));
+      const second = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "tell Maya x", { messageId: "rdup" }));
+      expect(first.outbound).toHaveLength(1);
+      expect(second.outbound).toEqual(first.outbound);
+    } finally {
+      rt.db.close();
+    }
+  });
+});
+
+describe("I relay fallback (deliver on next contact)", () => {
+  it("holds a relay and delivers it the next time the recipient texts, once", async () => {
+    const rt = runtime(new MockLLMClient([
+      callTools(["message_person", { to: "manager", message: "can I take Friday off?" }]), say("I'll let Alex know."),
+      say("Hey, how can I help?"),
+      say("Sure thing."),
+    ]));
+    try {
+      // Maya asks the manager — held for the manager, no proactive push.
+      const asked = await rt.imessage.handle(text(PHONES_CRUNCH.employee, "ask the manager if I can take Friday off"));
+      expect(asked.outbound ?? []).toEqual([]);
+      // The manager's next message carries the relayed request.
+      const first = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "hi"));
+      expect(first.reply).toMatch(/Maya.*Friday/);
+      // Delivered once, not again.
+      const second = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "anything for me?"));
+      expect(second.reply ?? "").not.toMatch(/Friday/);
+    } finally {
+      rt.db.close();
+    }
   });
 });

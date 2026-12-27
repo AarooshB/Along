@@ -3,7 +3,7 @@ import express, { type NextFunction, type Request, type Response } from "express
 import { z } from "zod";
 import type { Runtime } from "../bootstrap";
 import { canReadArtifacts, sendArtifact } from "../adapters/http/businessArtifacts";
-import { artifactRefSchema } from "../business/workspace";
+import { turnAttachments } from "../business/attachments";
 import type { Actor } from "../contracts";
 import type { AgentTurnResult, ChatMessage, ToolExecutionResult } from "../harness/types";
 import { PHOTON_MANAGER_CHANNEL } from "../memory";
@@ -236,17 +236,6 @@ function managerReply(rt: Runtime, result: AgentTurnResult): string {
   // Preserve the exact business preview and the evidence rendered by the execution pipeline.
   if (result.toolResults.some(({ tool }) => rt.registry.get(tool)?.metadata.business)) return tidyReceipts(result.reply);
   return humanize(friendlyTimes(result.reply));
-}
-
-/** Files a turn created (documents, spreadsheets, exports, charts), in creation order, once each. */
-export function turnAttachments(result: AgentTurnResult): ManagerAttachment[] {
-  const files = new Map<string, ManagerAttachment>();
-  for (const call of result.toolResults) {
-    if (!call.ok || call.resultKind !== "artifact" || call.status === "failed") continue;
-    const parsed = artifactRefSchema.safeParse(call.output);
-    if (parsed.success) files.set(parsed.data.id, { id: parsed.data.id, name: parsed.data.name, mimeType: parsed.data.mimeType });
-  }
-  return [...files.values()];
 }
 
 function storedAttachments(receipt: Receipt): ManagerAttachment[] {

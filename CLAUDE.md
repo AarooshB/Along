@@ -98,3 +98,26 @@ Each project has its own guide. Follow it when you edit:
   model). 240 messages are stored. See `Agent Harness/docs/manager-conversation.md` → *Long conversations*.
   Also: "how much is unpaid?" filters the Paid column in code, and "what was the first thing I asked you today?"
   is answered from the transcript. Test it with `bench/live-manager/long.json`.
+- 2026-12-19: multi-number texting. Several people text one Photon number in **staff mode**
+  (`./launch.sh reliability-autonomy staff`); each is identified by their phone (`IMESSAGE_CONTACTS`), gets
+  their persona's permissions, and keeps a separate memory. Files a **manager** asks for now come back as
+  attachments over the channel (a manager may use business tools over iMessage; staff may not). `launch.sh`
+  staff mode derives the listener allow-list from `IMESSAGE_CONTACTS` and forwards `BUSINESS_API_TOKEN`.
+  Verify off Photon with `npx tsx scripts/live-channel.ts bench/live-channel/conversations.json` (needs Ollama).
+  Design/plan under `Agent Harness/docs/superpowers/`. Switched on Photon in staff mode (manager mode is off);
+  the launch.sh change was ported to `Along/launch.sh`.
+- 2026-12-19: relay between people. The `message_person` tool lets anyone ask the assistant to pass a message
+  to anyone else in the company ("ask the manager if I can take Friday off", "tell Maya yes") — delivered into
+  the recipient's own thread via `imessage(app).space.create(phone)`, naming the sender; both directions.
+  Relaying is open to all; only *changing* company data stays manager-only. Code: `tools/messagePersonTool.ts`,
+  `IdentityService.phoneFor`, `channels/relays.ts` → `ImessageOutcome.outbound`, and the listener's
+  `sendTo`/`HarnessReply.outbound`. A relay request routes to the agent even when it reads as availability.
+  Design/plan under `Agent Harness/docs/superpowers/` (`*-manager-staff-relay*`). Verify off Photon with
+  `scripts/live-channel.ts`. Limit: no cross-turn relay rate-limit; recipient-side recall of a relayed message
+  isn't stored.
+- 2026-12-19: relay delivery mode. Photon's Free plan can't initiate messages (sends fail
+  "Target not allowed for this project"), so the default is **`IMESSAGE_RELAY=pending`**: a relay is held in
+  `pending_relays` and delivered on the recipient's **next** text (inside their own thread, which Photon
+  allows). The instant/proactive path (Option A) is built and tested — set **`IMESSAGE_RELAY=instant`** in
+  `.along-env/agent-harness.env` once the Photon plan allows agent-initiated sends.
+  **TODO (owner, after paying for Photon): upgrade the plan, then set `IMESSAGE_RELAY=instant` for instant relay.**

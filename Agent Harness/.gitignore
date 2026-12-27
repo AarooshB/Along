@@ -10,3 +10,6 @@ node_modules
 .venv/
 .pytest_cache/
 __pycache__/
+
+# Timestamped output of the live run scripts (live-manager, live-channel).
+bench/**/20[0-9][0-9]-*/

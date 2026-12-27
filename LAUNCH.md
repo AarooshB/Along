@@ -16,6 +16,62 @@
 
 Example: `./launch.sh reliability-autonomy` (business integrations + reliability work).
 
+## Several people texting one number (staff mode)
+
+One Photon number serves everyone. Each person texts it from their own phone; the assistant knows who they
+are from their number, applies that person's permissions, and keeps a separate memory per person (managers
+see everyone's, staff see their own). Files a manager asks for come back as attachments.
+
+**Set once in `.along-env/agent-harness.env`** (private; the launcher copies it into the branch on launch):
+
+```
+IMESSAGE_CONTACTS=+13105550401=crunch-manager, +13105550403=crunch-employee
+```
+
+`phone=userId` (an account) or `phone=companyId/employeeId` (roster staff). The listener's allow-list is
+taken from these phones automatically — you do **not** set `ALLOWED_PHONE_NUMBERS` for staff mode (that one
+is only for manager mode, which needs a single phone). `BUSINESS_API_TOKEN` (already in that file) is passed
+to the listener so files work when business tools are on.
+
+```bash
+./launch.sh reliability-autonomy staff
+```
+
+If this branch was already launched in another mode, its `.env` files exist and won't be refreshed from
+`.along-env`; delete `Along-Business-Integrations/Agent Harness/.env` and
+`Along-Business-Integrations/Interaction Interface/.env` first so the new `IMESSAGE_CONTACTS` is picked up.
+(Staff mode stops manager mode — only one Photon connection runs at a time.)
+
+### What to text (to see it working)
+
+From the **manager** phone (+1 510 963 1068):
+- `what can you help me with?` → it introduces itself.
+- `make a PDF report of my open tasks` → a reply **and a PDF attachment** arrive.
+- `our refund window is 14 days` then, later, `what's our refund window?` → it recalls 14 days (memory).
+
+From the **employee** phone (+1 510 461 3107):
+- `hi` → it greets Maya by name (it knows who you are).
+- `I can't work next Tuesday, I have an exam` → it acknowledges the availability for the next schedule.
+- `make me a PDF of the company's open tasks` → it declines (staff can't create business files).
+
+Back on the **manager** phone: `what did Maya say about Tuesday?` → it recalls Maya's note (managers see
+staff memory; the other way around is blocked). Read `./launch.sh logs agent` as they text.
+
+### Passing messages between the two (relay)
+
+Anyone can ask the assistant to carry a message to anyone else in the company — it delivers it to that
+person's own thread and names the sender. Changing company data stays manager-only; passing a message is open
+to everyone.
+
+- From the **employee** phone: `ask the manager if I can take Friday off` → the **manager** phone receives
+  "Maya asks: can I take Friday off?".
+- From the **manager** phone: `tell Maya yes, Friday off is approved` → the **employee** phone receives
+  "Alex says: yes, Friday off is approved".
+
+Cold-start caveat: the first message to a person reliably lands only if that number already has a thread with
+the Photon number. Both of your phones have texted it, so they're fine; a brand-new number should text the
+assistant once first.
+
 ## What the script does
 
 1. **Folder.** The git repo is `Along/`. Each branch runs from its own git worktree folder

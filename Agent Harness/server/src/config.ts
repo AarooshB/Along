@@ -41,6 +41,12 @@ export const config = {
     contacts: env.IMESSAGE_CONTACTS ?? "",
     apiKey: env.CHANNEL_API_KEY || undefined,
     wakeWord: env.IMESSAGE_WAKE_WORD?.trim() || "along",
+    /**
+     * How a relayed message reaches its recipient. "pending" (default) holds it and delivers it the next
+     * time the recipient texts the assistant — works on Photon plans that can't initiate conversations.
+     * "instant" sends it to their thread right away (needs a Photon plan that allows agent-initiated sends).
+     */
+    relay: /^instant$/i.test(env.IMESSAGE_RELAY ?? "") ? ("instant" as const) : ("pending" as const),
   },
   /**
    * Long-term memory (docs/memory.md): transcript of every text conversation, consolidated facts

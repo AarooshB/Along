@@ -66,6 +66,12 @@ export interface IdentityService {
    * Optional so remote identity providers can opt in.
    */
   resolvePhone?(phone: string): Promise<Actor | null>;
+  /**
+   * Reverse of resolvePhone: the E.164 phone of a person in this company (by employee id, user id, or
+   * role), for relaying a message to them. Undefined when the person has no number on file. Optional so
+   * remote identity providers can opt in.
+   */
+  phoneFor?(companyId: string, target: { employeeId?: string; userId?: string; role?: string }): string | undefined;
 }
 
 // ───────────────────────────── Company profile (Memory Engine) ─────────────────────────────

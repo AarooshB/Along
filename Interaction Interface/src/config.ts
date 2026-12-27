@@ -49,6 +49,9 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     ollamaModel,
     harnessUrl,
     harnessApiKey: env.HARNESS_API_KEY?.trim() || undefined,
+    // When the harness runs with business tools enabled, its /api is gated by a playground token the
+    // channel presents as x-along-business-token. Unset otherwise, and unused in manager mode.
+    businessToken: env.BUSINESS_API_TOKEN?.trim() || undefined,
   };
 
   if (mode === "agenttest1") {

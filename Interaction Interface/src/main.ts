@@ -17,7 +17,7 @@ async function main(): Promise<void> {
   const mode = config.mode === "echo" ? { mode: "echo" as const }
     : config.mode === "harness" ? {
       mode: "harness" as const,
-      harness: new HttpHarnessRelay(config.harnessUrl, config.harnessApiKey),
+      harness: new HttpHarnessRelay(config.harnessUrl, config.harnessApiKey, undefined, undefined, "harness", config.businessToken),
     } : config.mode === "agenttest1" ? {
       mode: "agenttest1" as const,
       harness: new HttpHarnessRelay(config.harnessUrl, config.photonAgentApiKey, undefined, undefined, "agenttest1"),

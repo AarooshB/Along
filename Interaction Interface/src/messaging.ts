@@ -22,6 +22,8 @@ export interface IncomingMessage {
   send(text: string): Promise<SendResult>;
   /** Sends a file into the same conversation. Absent when the provider cannot send files. */
   sendFile?(file: OutboundFile): Promise<SendResult["status"]>;
+  /** Sends a message to another person (their own thread), by E.164 handle. Absent when unsupported. */
+  sendTo?(handle: string, text: string): Promise<SendResult["status"]>;
 }
 
 export interface OutboundFile {

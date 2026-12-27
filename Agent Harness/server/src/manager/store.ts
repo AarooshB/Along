@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DB } from "../local/db";
+import type { Attachment } from "../business/attachments";
 import type { ToolContext, ToolExecutionResult } from "../harness/types";
 
 export interface ManagerConnection {
@@ -31,11 +32,7 @@ export interface Receipt {
 }
 
 /** A workspace file the listener downloads and sends with the reply. */
-export interface ManagerAttachment {
-  id: string;
-  name: string;
-  mimeType: string;
-}
+export type ManagerAttachment = Attachment;
 
 export interface Proposal {
   token: string;

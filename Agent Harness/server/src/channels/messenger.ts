@@ -81,6 +81,18 @@ export class PeopleMessenger {
     return { status: "unknown" };
   }
 
+  async employeeOf(companyId: string, userId: string): Promise<string | undefined> {
+    // People known only by their number have no account: their id carries the roster id (localDirectory.resolvePhone).
+    const staff = `staff:${companyId}:`;
+    if (userId.startsWith(staff)) return userId.slice(staff.length);
+    return (await this.opts.identities.list(companyId)).find((a) => a.userId === userId)?.employeeId;
+  }
+
+  /** Everyone on the team list, the asker included. */
+  async team(actor: HarnessActor): Promise<Person[]> {
+    return (await this.opts.employees.listEmployees(contextOf(actor))).map((e) => ({ employeeId: e.id, name: firstName(e.name), fullName: e.name }));
+  }
+
   /** Manager accounts, nearest level first. */
   async managers(companyId: string): Promise<Actor[]> {
     return (await this.opts.identities.list(companyId)).filter((a) => a.role === "manager" && a.employeeId)
@@ -128,8 +140,9 @@ export class PeopleMessenger {
     }
     const when = dates.length ? ` (${dates.map(shortDate).join(", ")})` : "";
     const sent = this.deliver(actor.companyId, { toEmployeeId: to.employeeId, fromName: from, text: `${text}${when}`, kind: "asked", requestId: request.id });
+    const quoted = `"${text}"${when}`;
     const wait = this.opts.delivery === "instant" ? `I asked ${to.name}` : `I'll ask ${to.name} next time they text me`;
-    return { ...sent, reply: `${wait}: "${text}"${when}. ${dates.length ? "It's not approved until they say yes. " : ""}I'll pass on the answer.` };
+    return { ...sent, reply: `${wait}: ${quoted}${/[?!.]"$/.test(quoted) ? "" : "."} ${dates.length ? "It's not approved until they say yes. " : ""}I'll pass on the answer.` };
   }
 
   /** Questions this person has been shown and not answered. */
@@ -177,7 +190,11 @@ export class PeopleMessenger {
     const open = mine.filter((r) => !r.answeredAt);
     // The latest answers only: "so yes or no?" is about the last thing asked.
     const answered = mine.filter((r) => r.answeredAt).slice(open.length ? -1 : -2);
+    // "what did jordan ask me?" after it was answered.
+    const theirs = withPerson && actor.employeeId ? this.opts.requests.forPerson(actor.companyId, actor.employeeId)
+      .filter((r) => r.toEmployeeId === actor.employeeId && r.fromEmployeeId === withPerson.employeeId && r.answeredAt && r.answeredAt >= since).slice(-1) : [];
     return [
+      ...theirs.map((r) => `${r.fromName} asked "${r.text}". You ${r.decision === "yes" || r.decision === "no" ? `said ${r.decision}` : `answered "${r.answer ?? ""}"`}.`),
       ...this.waitingFor(actor).filter((r) => about(r.fromEmployeeId)).map((r) => `${r.fromName} is waiting for your answer: "${r.text}"`),
       ...answered.map((r) => describeAnswer(r.toName, r.decision ?? "other", r, r.answer ?? "")),
       ...open.map((r) => `${r.toName} hasn't answered "${r.text}" yet${r.seenAt ? "" : " (they haven't texted me since you asked)"}.`),

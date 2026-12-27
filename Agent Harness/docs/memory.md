@@ -57,16 +57,21 @@ flowchart LR
 5. **Rewrites the digest** for each day the batch touched.
 6. **Expires** facts whose `validUntil` has passed. "Saturday" is remembered until that Saturday. "This weekend" lasts until Sunday. "Saturdays" and "every Saturday" don't expire.
 
+7. **Adds search words** (`enrich.ts`, periodic run only). The model suggests other words for each new fact ("pasta": italian, noodles). They are search keys only and are never shown or treated as something a person said.
+
+"Ask the manager if I can take Friday off" is a question for someone else, so it is not stored as availability.
+
 `POST /api/memory/consolidate?rebuild=1` drops the records, digests and cursors and recomputes them from the transcript. Use it after changing the extraction rules.
 
 ## Reading: profile, recent messages, search
 
 `MemoryRecall` (`recall.ts`) builds what the model sees on each turn, and the context builder adds it to the system prompt:
 
-- **Team memory.** These are the current facts the actor may see, their own first and then newest first, each dated with where it was said. About 2,500 characters at most; anything over is left for `search_memory`. A correction names the fact it replaces ("this REPLACES the earlier …"). The model is told that memory beats its own earlier replies.
+- **Team memory.** These are the current facts the actor may see, those related to the new text first, then their own, then newest, each dated with where it was said. About 2,500 characters at most; anything over is left for `search_memory`. A correction names the fact it replaces ("this REPLACES the earlier …"). The model is told that memory beats its own earlier replies.
 - **Earlier in this conversation.** For an iMessage conversation, the last 7 daily digests before today.
 - **Recent messages in this conversation.** The last 30 messages, from everyone in a group chat, at most about 4,000 characters. The message being answered isn't included here, because it is the user turn.
-- **`search_memory({query})`.** A keyword search: aliases first (names, roles, "broken", "policy"), then fact text, then the raw transcript, like Instinct's grep. When nothing matches, the result tells the model to say it doesn't know.
+- **Older related texts.** Up to three older texts that share words with the new one, so the model doesn't have to think of searching.
+- **`search_memory({query})`.** A ranked keyword search over facts and the transcript (`match.ts`). Rare words count for more than common ones, a likely typo still matches ("pazta"), and a time in the question ("yesterday", "last week", "3 days ago") limits the dates. When nothing matches, the result tells the model to say it doesn't know.
 
 ## Privacy
 
@@ -76,7 +81,8 @@ Code decides who sees what (`visibility.ts`), not the prompt.
 | --- | --- | --- |
 | Group chat | `company` | Everyone in the company |
 | A staff member's DM | `person:<employeeId>` | That person and managers |
-| A manager's DM | `managers` | Managers |
+| A manager's DM | `managers` | Managers and the owner |
+| The owner's DM | `owners` | The owner. Texts saved before 2026-12-27 keep the `managers` audience. |
 
 The profile, the recent messages, the digests, `search_memory` and the `/api/memory` and `/api/conversations` routes all filter by audience. A fact keeps the audience of the message it came from. So Priya's DM about her exams never reaches a coworker, even though it is about scheduling. Every query is also scoped by the trusted `companyId`.
 

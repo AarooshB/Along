@@ -1,7 +1,7 @@
 /** The model-backed interpreter: one short, schema-constrained call at temperature 0. */
 import { z } from "zod";
 import type { LLMClient } from "../harness/types";
-import { INTENTS, TOPICS, type InterpretInput, type Interpreter, type Understanding } from "./types";
+import { INTENTS, TOPICS, type Act, type InterpretInput, type Interpreter, type Understanding } from "./types";
 
 const ANSWERS = ["yes", "no", "other", "none"] as const;
 const CHANGES = ["done", "start", "reopen", "rename", "due", "assign", "none"] as const;
@@ -14,24 +14,35 @@ const understandingSchema = z.object({
 });
 
 const text = { type: "string" };
-export const UNDERSTANDING_FORMAT = {
-  type: "object",
-  properties: {
-    acts: {
-      type: "array", minItems: 1, maxItems: 3,
-      items: {
-        type: "object",
-        properties: {
-          intent: { type: "string", enum: INTENTS }, person: text, text, answer: { type: "string", enum: ANSWERS },
-          task: text, change: { type: "string", enum: CHANGES }, due: text,
+/** The choice for a name that isn't on the team list, so the model is never forced onto the wrong person. */
+export const NOT_ON_TEAM = "someone not on the team list";
+
+/**
+ * The form for this moment. What can't be true isn't offered: no answering when nothing is waiting, no
+ * changing tasks when there are none, and only real people as `person`.
+ */
+export function formatFor(i: InterpretInput) {
+  const intents = INTENTS.filter((x) => (x !== "answer_request" || i.waitingForSender.length) && (x !== "change_task" || i.tasks.length));
+  const person = { type: "string", enum: ["", "me", "everyone", "the manager", ...i.team, NOT_ON_TEAM] };
+  return {
+    type: "object",
+    properties: {
+      acts: {
+        type: "array", minItems: 1, maxItems: 3,
+        items: {
+          type: "object",
+          properties: {
+            intent: { type: "string", enum: intents }, person, text, answer: { type: "string", enum: ANSWERS },
+            task: text, change: { type: "string", enum: CHANGES }, due: text,
+          },
+          required: ["intent", "person", "text", "answer", "task", "change", "due"],
         },
-        required: ["intent", "person", "text", "answer", "task", "change", "due"],
       },
+      topic: { type: "string", enum: TOPICS },
     },
-    topic: { type: "string", enum: TOPICS },
-  },
-  required: ["acts", "topic"],
-};
+    required: ["acts", "topic"],
+  };
+}
 
 const INSTRUCTIONS = `You read one new text message sent to Along, a team's text assistant, and fill in a form saying what the sender wants. You never reply to them. Use the recent texts to understand short follow-ups.
 
@@ -47,7 +58,7 @@ One act per thing the sender wants (usually one). intent:
 - other: everything else: greetings, small talk, company questions, making or reading schedules, documents, PDFs, spreadsheets, email, web lookups, math, reporting something broken.
 
 Fields ("" when not said, never guess):
-- person: who it is for or about. A name, "the manager", "everyone", or "me" for the sender. Work out "him", "her", "them" from the recent texts.
+- person: who it is for or about. A name, "the manager", "everyone", or "me" for the sender. Work out "him", "her", "them" from the recent texts. A name that isn't on the team: "someone not on the team list".
 - text: the words to pass on or the answer, copied from the text. For other acts, the part of the text it came from.
 - answer: only for answer_request, or a yes/no the sender wants passed on. Otherwise "none".
 - task: the task's name in the sender's own words, without "a task called". For change_task, which task. "" if they have not named it.
@@ -61,6 +72,8 @@ Waiting: Omar asks "can I swap Tuesday with Lee?" | "sure thing" → answer_requ
 Along: What should I call the task? | "restock cups, give it to lee" → create_task, person Lee, task "restock cups"
 "done with the cups" → change_task, change done, task "cups"
 "has omar gotten back to me" → check_messages, person Omar
+Along just asked: Who should do it? | "lee" → create_task, person Lee, with the task and due from the recent texts
+"again" or "check again" → the same thing the sender last asked for
 "who's working tomorrow" → other, topic schedule`;
 
 export class ModelInterpreter implements Interpreter {
@@ -72,11 +85,11 @@ export class ModelInterpreter implements Interpreter {
       const response = await this.llm.chat({
         // The instructions come first and never change, so the model server can reuse its prompt cache.
         messages: [{ role: "system", content: INSTRUCTIONS }, { role: "user", content: situation(input) }],
-        format: UNDERSTANDING_FORMAT,
+        format: formatFor(input),
         maxOutputTokens: 500,
         signal: input.signal ? AbortSignal.any([input.signal, timeout]) : timeout,
       });
-      return understandingSchema.parse(JSON.parse(response.content));
+      return tidy(understandingSchema.parse(JSON.parse(response.content)));
     } catch (err) {
       input.signal?.throwIfAborted();
       this.opts.log?.(`understanding failed, using keyword routing: ${err instanceof Error ? err.name : "error"}`);
@@ -85,8 +98,27 @@ export class ModelInterpreter implements Interpreter {
   }
 }
 
+/** Small models write "none" into empty fields, and fold a second request into the first act's spare fields. */
+function tidy(u: Understanding): Understanding {
+  const blank = (s: string) => (/^(?:none|n\/a|null|unknown|not said)$/i.test(s) ? "" : s);
+  const acts = u.acts.flatMap((raw): Act[] => {
+    const act = { ...raw, person: blank(raw.person), text: blank(raw.text), task: blank(raw.task), due: blank(raw.due) };
+    const folded = ["pass_message", "ask_person", "availability"].includes(act.intent) && act.task && act.text &&
+      !act.text.toLowerCase().includes(act.task.toLowerCase()) && !act.task.toLowerCase().includes(act.text.toLowerCase());
+    if (!folded) return [act];
+    return [{ ...act, task: "" }, { intent: "create_task", person: "me", text: act.task, answer: "none", task: act.task, change: "none", due: act.due }];
+  });
+  return { ...u, acts };
+}
+
 const oneLine = (s: string, max = 240) => { const t = s.replace(/\s+/g, " ").trim(); return t.length > max ? `${t.slice(0, max - 1)}…` : t; };
 const list = (title: string, lines: string[]) => (lines.length ? `${title}:\n${lines.map((l) => `- ${l}`).join("\n")}\n` : "");
+
+/** A short text after a question from the assistant is nearly always the answer to it. */
+function lastQuestion(i: InterpretInput): string {
+  const last = i.recent.at(-1);
+  return last?.from === "Along" && /\?\s*$/.test(last.text) ? `Along just asked: ${oneLine(last.text.split("\n").at(-1)!)}\n` : "";
+}
 
 export function situation(i: InterpretInput): string {
   return [
@@ -95,6 +127,7 @@ export function situation(i: InterpretInput): string {
     list("The sender asked", i.askedBySender.map((r) => `${r.to}: "${oneLine(r.text)}" (${r.status})`)),
     list("Open tasks", i.tasks.map((t) => `#${t.id} ${oneLine(t.title, 80)} (${t.assignee})`)),
     list("Recent texts, oldest first", i.recent.map((m) => `${m.from}: ${oneLine(m.text)}`)),
+    lastQuestion(i),
     `New text from ${i.sender.name}: ${i.text.slice(0, 2000)}`,
   ].filter(Boolean).join("\n");
 }

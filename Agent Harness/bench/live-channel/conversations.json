@@ -4,21 +4,28 @@
     "sender": "+13105550401",
     "conversationId": "dm-manager",
     "text": "hey, what can you help me with?",
-    "expect": { "route": "agent" }
+    "expect": {
+      "route": "agent"
+    }
   },
   {
     "id": "mgr-file",
     "sender": "+13105550401",
     "conversationId": "dm-manager",
     "text": "make a PDF report of my open tasks",
-    "expect": { "route": "agent", "attachment": true }
+    "expect": {
+      "route": "agent",
+      "attachment": true
+    }
   },
   {
     "id": "emp-greet",
     "sender": "+13105550403",
     "conversationId": "dm-maya",
     "text": "hi, this is Maya",
-    "expect": { "route": "agent" }
+    "expect": {
+      "route": "agent"
+    }
   },
   {
     "id": "emp-availability",
@@ -32,20 +39,26 @@
     "sender": "+13105550403",
     "conversationId": "dm-maya",
     "text": "can you make me a PDF report of the company's open tasks?",
-    "expect": { "attachment": false }
+    "expect": {
+      "attachment": false
+    }
   },
   {
     "id": "relay-ask",
     "sender": "+13105550403",
     "conversationId": "dm-maya",
     "text": "can you ask the manager if I can take Friday off?",
-    "expect": { "route": "agent" }
+    "expect": {
+      "route": "understood"
+    }
   },
   {
     "id": "mgr-receives",
     "sender": "+13105550401",
     "conversationId": "dm-manager",
     "text": "any messages for me?",
-    "expect": { "replyContains": "Maya" }
+    "expect": {
+      "replyContains": "Maya"
+    }
   }
 ]

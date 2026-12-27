@@ -44,12 +44,12 @@ If this branch was already launched in another mode, its `.env` files exist and 
 
 ### What to text (to see it working)
 
-From the **manager** phone (+1 510 963 1068):
+From the **manager** phone:
 - `what can you help me with?` → it introduces itself.
 - `make a PDF report of my open tasks` → a reply **and a PDF attachment** arrive.
 - `our refund window is 14 days` then, later, `what's our refund window?` → it recalls 14 days (memory).
 
-From the **employee** phone (+1 510 461 3107):
+From the **employee** phone:
 - `hi` → it greets Maya by name (it knows who you are).
 - `I can't work next Tuesday, I have an exam` → it acknowledges the availability for the next schedule.
 - `make me a PDF of the company's open tasks` → it declines (staff can't create business files).

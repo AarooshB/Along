@@ -32,7 +32,7 @@ import { type Outbound, turnRelays } from "./relays";
 import { contextOf, firstName, renderRelay, type PeopleMessenger } from "./messenger";
 import type { PendingRelay } from "./pendingRelays";
 import { isSimpleAcknowledgement } from "../harness/toolSelection";
-import { parseToolApprovalCommand } from "../harness/approvalCommands";
+import { parseToolApprovalCommand, resolveToolApproval } from "../harness/approvalCommands";
 import type { ToolRegistry } from "../harness/toolRegistry";
 import type { DB } from "../local/db";
 import { Actions, type ActionContext } from "../understanding/actions";
@@ -114,6 +114,7 @@ export const UNKNOWN_SENDER_REPLY =
 
 /** Shown instead of internal errors when a turn can't finish. */
 const TROUBLE_REPLY = "Sorry, I couldn't get that done just now. Give me a minute and send it again.";
+const QUESTION = /^\W*(?:what|when|who|which|where|how|am|is|are|do|does|did)\b/i;
 const GREETING = /^\s*(?:h(?:i|ey)|hello|good (?:morning|evening))/i;
 const first = (actor: Pick<Actor, "displayName">) => firstName(actor.displayName);
 
@@ -217,7 +218,12 @@ export class ImessageGateway {
     const managerDm = actor.role === "manager" && msg.chatType === "dm";
 
     let topic: Topic | undefined;
-    if (msg.chatType === "dm" && this.opts.interpreter && !parseToolApprovalCommand(msg.text)) {
+    const command = parseToolApprovalCommand(msg.text);
+    if (command && managerDm) {
+      const decided = await this.approve(command, msg, actor);
+      if (decided) return { reply: decided, route: "understood", sender };
+    }
+    if (msg.chatType === "dm" && this.opts.interpreter && (!command || managerDm)) {
       const understood = await this.understand(msg, actor, sender, sentAt, held);
       if ("outcome" in understood) return understood.outcome;
       topic = understood.topic;
@@ -251,6 +257,21 @@ export class ImessageGateway {
 
     const turn = await this.agentTurn(actor, msg, text, topic);
     return { reply: turn.reply, route: "agent", sender, staffText, turn, attachments: turnAttachments(turn), outbound: turnRelays(turn) };
+  }
+
+  /**
+   * "APPROVE" from a manager in their own chat. The store only releases actions proposed to this person in
+   * this conversation. A bare "approve" that could also mean a coworker's question is asked about, not guessed.
+   */
+  private async approve(command: NonNullable<ReturnType<typeof parseToolApprovalCommand>>, msg: z.infer<typeof imessageInboundSchema>, actor: Actor): Promise<string | undefined> {
+    const ctx = { actor, now: this.opts.clock(), sessionId: `imessage:${msg.conversationId}`, source: "direct" as const };
+    const questions = this.opts.messenger.waitingFor(actor);
+    if (!command.token && questions.length) {
+      if (!this.opts.registry.pendingApprovals(ctx)) return undefined;
+      return `Which one: the action I'm holding for you, or ${questions.map((r) => `${r.fromName}'s question`).join(" or ")}? ` +
+        `For the action, reply ${command.action === "approve" ? "APPROVE" : "CANCEL"} with its code. For a question, say who, like "yes to ${questions[0].fromName}".`;
+    }
+    return (await resolveToolApproval(this.opts.registry, command, ctx)).reply;
   }
 
   /**
@@ -294,22 +315,23 @@ export class ImessageGateway {
     if (!reading) return {};
     this.log(`imessage understood: ${reading.acts.map((a) => a.intent).join(" + ")} (${reading.topic})`);
 
+    // "when do i work next week" is a question, never a statement about availability.
     // Managers' "Sam can't work Saturday" is an instruction for the schedule, which the agent handles.
-    const acts = reading.acts.map((a): Act => (a.intent === "availability" && actor.role === "manager" ? { ...a, intent: "other" } : a));
-    if (acts.every((a) => a.intent === "other")) return { topic: reading.topic };
+    const acts = reading.acts.map((a): Act => (a.intent === "availability" && (actor.role === "manager" || QUESTION.test(msg.text)) ? { ...a, intent: "other" } : a));
 
     const ctx: ActionContext = {
-      ...base, text: msg.text, earlier: fromSender, today: dateInTimezone(now, timezone), only: acts.length === 1,
+      ...base, text: msg.text, earlier: fromSender, today: dateInTimezone(now, timezone), only: acts.length === 1, topic: reading.topic,
       replies: recent.filter((m) => m.senderKind === "assistant").map((m) => m.text),
     };
     const replies: string[] = [];
     const outbound: Outbound[] = [];
     const forAgent: string[] = [];
+    let agentTopic = reading.topic;
     let staffText: ImessageOutcome["staffText"];
     for (const [index, act] of acts.entries()) {
       const part = act.text && saidIn(act.text, msg.text) ? act.text : "";
       if (act.intent === "availability") {
-        const captured = await this.captureStaffText(actor, msg, acts.length > 1 && part ? part : msg.text, sentAt);
+        const captured = await this.captureStaffText(actor, msg, acts.length > 1 && part ? part : msg.text, sentAt, false, true);
         if (captured) {
           staffText = captured.staffText;
           replies.push(acknowledgement(actor, captured.reading));
@@ -317,17 +339,20 @@ export class ImessageGateway {
         continue;
       }
       const result = await this.actions.run(act, ctx, index);
-      if (!result.handled) { forAgent.push(part); continue; }
+      if (!result.handled) { forAgent.push(part); agentTopic = result.topic ?? agentTopic; continue; }
       // What was just delivered already says it; "nothing new" underneath would contradict it.
-      const repeats = act.intent === "check_messages" && held.length > 0;
-      if (!repeats) replies.push(result.reply);
+      if (act.intent === "check_messages" && held.length) {
+        const delivered = held.map(renderRelay);
+        const news = result.reply.split("\n").filter((line) => !delivered.includes(line) && !line.startsWith("Nothing new"));
+        if (news.length) replies.push(news.join("\n"));
+      } else replies.push(result.reply);
       outbound.push(...(result.outbound ?? []));
     }
-    if (!replies.length && forAgent.length) return { topic: reading.topic };
+    if (!replies.length && forAgent.length) return { topic: agentTopic };
     const rest = [...new Set(forAgent.filter(Boolean))].join("\n");
     if (!rest) return finish(replies.join("\n\n"), { staffText, outbound });
     // The agent gets only the part that is still open, so it can't redo what is already done.
-    const turn = await this.agentTurn(actor, msg, rest, reading.topic);
+    const turn = await this.agentTurn(actor, msg, rest, agentTopic);
     const reply = [...replies, turn.failed ? TROUBLE_REPLY : turn.reply].join("\n\n");
     return { outcome: { reply, route: "agent", sender, staffText, turn: { ...turn, failed: false }, attachments: turnAttachments(turn), outbound: [...outbound, ...turnRelays(turn)] } };
   }
@@ -342,7 +367,7 @@ export class ImessageGateway {
     });
   }
 
-  private async captureStaffText(actor: Actor, msg: z.infer<typeof imessageInboundSchema>, text: string, sentAt: string, understoodOtherwise = false) {
+  private async captureStaffText(actor: Actor, msg: z.infer<typeof imessageInboundSchema>, text: string, sentAt: string, understoodOtherwise = false, saidAvailability = false) {
     if (!actor.employeeId) return undefined;
     const ctx: ServiceContext = {
       companyId: actor.companyId,
@@ -357,7 +382,9 @@ export class ImessageGateway {
     // "Actually I can work Saturday after all" states nothing new, but it cancels an earlier text:
     // save it with the others so the schedule intake sees the late correction.
     const correction = !reading.schedulingRelated && isCorrection(text) && this.hasRecentStaffText(actor.companyId, speaker.id, sentAt);
-    if (!reading.schedulingRelated && !correction) return undefined;
+    // Read as availability but not a pattern the rules know: kept word for word for the manager's next schedule.
+    const unsure = saidAvailability && /\b(?:work|free|available|availability|mornings?|afternoons?|evenings?|nights?|weekends?|(?:mon|tues|wednes|thurs|fri|satur|sun)days?)\b/i.test(text);
+    if (!reading.schedulingRelated && !correction && !unsure) return undefined;
     // The model read this as something else ("and what are our hours"): only a plain, complete statement overrides it.
     if (understoodOtherwise && !reading.constraints.some((c) => c.status === "apply")) return undefined;
 

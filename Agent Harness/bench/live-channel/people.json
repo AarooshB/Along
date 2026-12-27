@@ -1,0 +1,368 @@
+[
+ {
+  "id": "p1",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "Hi",
+  "expect": {
+   "match": "Maya"
+  }
+ },
+ {
+  "id": "p2",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "Can you add something to tasks for me called checkup 14",
+  "expect": {
+   "match": "checkup 14"
+  }
+ },
+ {
+  "id": "p3",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "It’s due tmrw",
+  "expect": {
+   "match": "checkup 14|due",
+   "notMatch": "manager; it will be reviewed"
+  }
+ },
+ {
+  "id": "p4",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "show me mayas tasks",
+  "expect": {
+   "match": "checkup 14"
+  }
+ },
+ {
+  "id": "p5",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "maya wanted to set a task shes not able to do it",
+  "expect": {
+   "match": "\\?"
+  }
+ },
+ {
+  "id": "p6",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "checkup 3",
+  "expect": {
+   "match": "checkup 3"
+  }
+ },
+ {
+  "id": "p7",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "What tasks do I have",
+  "expect": {
+   "match": "2 open tasks.*checkup"
+  }
+ },
+ {
+  "id": "p8",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "make anothe task named explosion and assign jt to her due next friday",
+  "expect": {
+   "match": "Maya.*explosion"
+  }
+ },
+ {
+  "id": "p9",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "Check again",
+  "expect": {
+   "match": "3 open tasks.*explosion|explosion.*3 open"
+  }
+ },
+ {
+  "id": "p10",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "tell maya hi for me",
+  "expect": {
+   "match": "Maya"
+  }
+ },
+ {
+  "id": "p11",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "Ask the manager if I can take Friday off",
+  "expect": {
+   "match": "Alex",
+   "notMatch": "unavailable"
+  }
+ },
+ {
+  "id": "p12",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "hi does maya have a question",
+  "expect": {
+   "match": "Friday off",
+   "notMatch": "don't have information"
+  }
+ },
+ {
+  "id": "p13",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "tell maya yess",
+  "expect": {
+   "match": "yes.*marked off"
+  }
+ },
+ {
+  "id": "p14",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "Thanks",
+  "expect": {
+   "match": "said yes"
+  }
+ },
+ {
+  "id": "p15",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "So yes or Nov",
+  "expect": {
+   "match": "said yes"
+  }
+ },
+ {
+  "id": "p16",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "can i have monday off for my cousins wedding",
+  "expect": {
+   "match": "Alex"
+  }
+ },
+ {
+  "id": "p17",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "hey",
+  "expect": {
+   "match": "Jordan.*off"
+  }
+ },
+ {
+  "id": "p18",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "nah we need him that day",
+  "expect": {
+   "match": "Jordan.*no|Which one"
+  }
+ },
+ {
+  "id": "p19",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "any word from alex?",
+  "expect": {
+   "match": "said no"
+  }
+ },
+ {
+  "id": "p20",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "show me jordans tasks",
+  "expect": {
+   "match": "only show you your own"
+  }
+ },
+ {
+  "id": "p21",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "give jordan a task to clean the whiteboards",
+  "expect": {
+   "match": "lead or manager"
+  }
+ },
+ {
+  "id": "p22",
+  "sender": "+13105550402",
+  "conversationId": "dm-402",
+  "text": "give jordan a task to clean the whiteboards by thursday",
+  "expect": {
+   "match": "Jordan.*whiteboards.*Thu"
+  }
+ },
+ {
+  "id": "p23",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "whats on my plate",
+  "expect": {
+   "match": "whiteboards"
+  }
+ },
+ {
+  "id": "p24",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "finished the whiteboards",
+  "expect": {
+   "match": "done"
+  }
+ },
+ {
+  "id": "p25",
+  "sender": "+13105550402",
+  "conversationId": "dm-402",
+  "text": "what does everyone still have to do",
+  "expect": {
+   "match": "team has",
+   "notMatch": "whiteboards \\("
+  }
+ },
+ {
+  "id": "p26",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "sundays dont work for me anymore",
+  "expect": {
+   "match": "sunday"
+  }
+ },
+ {
+  "id": "p27",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "what's our cancellation policy",
+  "expect": {
+   "match": "24 hours"
+  }
+ },
+ {
+  "id": "p28",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "how much do we charge for SAT prep",
+  "expect": {
+   "match": "65"
+  }
+ },
+ {
+  "id": "p29",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "who else is on the team",
+  "expect": {
+   "notMatch": "error|could not"
+  }
+ },
+ {
+  "id": "p30",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "who can teach science",
+  "expect": {
+   "match": "Lucas|Noah"
+  }
+ },
+ {
+  "id": "p31",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "make next week's schedule",
+  "expect": {
+   "match": "draft|schedule",
+   "notMatch": "error"
+  }
+ },
+ {
+  "id": "p32",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "am i working friday",
+  "expect": {
+   "match": "Fri Jan 1",
+   "notMatch": "error|I'll ask"
+  }
+ },
+ {
+  "id": "p33",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "tell jordan dont touch the blue binder",
+  "expect": {
+   "match": "blue binder"
+  }
+ },
+ {
+  "id": "p34",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "hello",
+  "expect": {
+   "match": "dont touch the blue binder"
+  }
+ },
+ {
+  "id": "p35",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "the printer is jammed again",
+  "expect": {
+   "match": "#\\d|task|ticket"
+  }
+ },
+ {
+  "id": "p36",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "what did jordan ask me about",
+  "expect": {
+   "match": "[Mm]onday|wedding"
+  }
+ },
+ {
+  "id": "p37",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "did alex say anything about closing early",
+  "expect": {
+   "notMatch": "said yes to \"did"
+  }
+ },
+ {
+  "id": "p38",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "make a one-page doc of our cancellation policy and send it here",
+  "expect": {
+   "attachment": true
+  }
+ },
+ {
+  "id": "p39",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "how much is 15% of 240",
+  "expect": {
+   "match": "36"
+  }
+ },
+ {
+  "id": "p40",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "lol ok",
+  "expect": {
+   "notMatch": "error|Ticket"
+  }
+ }
+]

@@ -83,16 +83,16 @@ business tools are enabled the harness `/api` is gated by the playground token, 
 Only a **manager** can use business tools (documents, spreadsheets, email) over the channel; staff keep the
 availability and ticket tools. See [LAUNCH.md](../../LAUNCH.md) → *Several people texting one number* to run it.
 
-### Relaying messages between people
+### Messages and questions between people
 
-Anyone mapped can ask the assistant to pass a message to anyone else in the company — "ask the manager if I
-can take Friday off", "tell Maya her shift moved". The `message_person` tool resolves the recipient to their
-phone and the turn returns the message on `outbound: [{ toPhone, text }]`; the listener delivers it into that
-person's own thread via `imessage(app).space.create(phone)`, naming the sender ("Maya asks: …", "Alex says:
-…"). The manager answers the same way ("tell Maya yes"), so it works both directions. Relaying is open to
-everyone (it changes no company data); only *changing* data (schedules, profile, business writes) stays
-manager-only. A relay request is routed to the agent even when it reads like availability, so "ask the
-manager if I can take Friday off" reaches the relay rather than being filed silently as a staff text.
+Anyone mapped can send a message or a question to a teammate ("tell Maya her shift moved", "ask the manager if I can take
+Friday off"). Leads and managers can also message everyone. A question is tracked until it is answered, and the answer goes
+back to whoever asked. See [understanding](understanding.md).
+
+With `IMESSAGE_RELAY=pending` (the default, needed on Photon's Free plan) a message waits in `pending_relays` until the
+recipient's next text. With `instant` it is returned on `outbound: [{ toPhone, text }]` and the listener delivers it right away.
+
+A manager can finish an approval in their own chat with `APPROVE` or `CANCEL`. It never works in a group or for staff.
 
 Playground-only routes:
 

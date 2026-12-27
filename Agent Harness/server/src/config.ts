@@ -49,7 +49,11 @@ export const config = {
     relay: /^instant$/i.test(env.IMESSAGE_RELAY ?? "") ? ("instant" as const) : ("pending" as const),
   },
   /** Read each direct text with the model before acting on it (docs/understanding.md). UNDERSTANDING=off uses keyword routing only. */
-  understanding: { enabled: bool(env.UNDERSTANDING, true) },
+  understanding: {
+    enabled: bool(env.UNDERSTANDING, true),
+    /** Let the background memory job ask the model for other search words for each fact (never for facts). */
+    enrichMemory: bool(env.MEMORY_ENRICH, true),
+  },
   /** Hierarchy overrides: ACCESS_LEVELS="companyId/employeeId=owner|manager|lead|staff, …" (access/levels.ts). */
   accessLevels: env.ACCESS_LEVELS ?? "",
   /**

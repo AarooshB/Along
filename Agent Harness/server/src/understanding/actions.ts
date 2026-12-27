@@ -7,14 +7,15 @@ import { can } from "../access/levels";
 import { shortDate, shortTime } from "../channels/classifyStaffText";
 import { firstName, type PeopleMessenger, type Person } from "../channels/messenger";
 import type { Outbound } from "../channels/relays";
-import type { Actor, Ticket } from "../contracts";
+import type { Actor, ScheduleDraft, Ticket } from "../contracts";
 import type { ToolRegistry } from "../harness/toolRegistry";
 import type { ToolContext } from "../harness/types";
 import { groundedShare, stems, timesMentioned } from "../tools/common";
 import { addDays, WEEKDAYS, weekdayOf } from "../util/dates";
 import { resolveRelativeDate } from "../utility/dateTime";
 import { datesIn, decisionIn, saidIn, wordsToPass } from "./grounding";
-import type { Act } from "./types";
+import { NOT_ON_TEAM } from "./interpret";
+import type { Act, Topic } from "./types";
 
 export interface ActionContext {
   actor: Actor;
@@ -30,10 +31,11 @@ export interface ActionContext {
   messageKey: string;
   /** True when the text holds a single request. */
   only: boolean;
+  topic?: Topic;
 }
 
 /** `handled: false` hands this part of the text to the agent. */
-export type ActionResult = { handled: true; reply: string; outbound?: Outbound[] } | { handled: false };
+export type ActionResult = { handled: true; reply: string; outbound?: Outbound[] } | { handled: false; topic?: Topic };
 
 const reply = (text: string, ...outbound: (Outbound | undefined)[]): ActionResult =>
   ({ handled: true, reply: text, outbound: outbound.filter((o): o is Outbound => !!o) });
@@ -42,11 +44,32 @@ const isSelf = (who: string) => !who.trim() || /^(?:me|myself|i|self)$/i.test(wh
 const EVERYONE = /^(?:everyone|everybody|all|the team|team|staff|the staff|us|we)$/i;
 /** Asked in `answer` when several questions are open; the next text only has to name one. */
 const WHICH = "Which one is that for?";
+/** "make a doc of our refund policy": the thing itself is wanted now. "remind me to make a doc" is a task. */
+const MAKE_FILE = /^\W*(?:(?:hey|hi|ok|along|please|pls|can|could|would|you|i|need|want|to|just)\W+)*(?:make|create|write|draft|put together|generate|build|prepare|send|export|give)\b(?=.*\b(?:docs?|documents?|pdf|docx|word|spreadsheets?|excel|xlsx|csv|one.?pager|reports?|handouts?|flyers?|memo|checklists?|table)\b)(?!.*\b(?:tasks?\s+(?:to|for|called|named)|to-?do|remind)\b)/is;
+/** "am I working friday", "who's on tomorrow": a question the saved schedule answers. */
+const WHO_WORKS = /\b(?:(?:am|is|are|do|does|when|who(?:['’]?s)?|what (?:days?|times?|hours)|which days?)\b.{0,40}\b(?:work(?:s|ing)?|(?:on|in)(?=\W*$| shift| to(?:day|night|morrow)| tmrw| this| next| (?:mon|tue|wed|thu|fri|sat|sun))|scheduled|shifts?)|(?:my|whose) (?:shifts?|schedule|hours))\b/i;
+/** Anything that asks for a new or different schedule, or who could step in, needs the solver or the agent. */
+const SCHEDULE_CHANGE = /\b(?:make|create|generate|build|draft|redo|remake|plan|change|update|fix|swap|switch|cover|free|available|can|could|should|validate|check)\b/i;
+/** Something at work is broken or has run out: someone has to deal with it, so it always becomes a ticket. */
+const PROBLEM = /\b(?:is|are|'s|s|we're|were|got|keeps?|has|have|just)\s+(?:\w+\s+){0,2}(?:broken|broke|jammed|jamming|leaking|leaks?|clogged|flooded|not working|stopped working|ran out|out of (?!town|office|the|work|it|my|here|school))\b|\b(?:stopped working|isn['’]?t working|doesn['’]?t work|won['’]?t (?:turn on|start|open|close|print)|ran out of)\b/i;
+const TO_EVERYONE = /^\W*(?:(?:hey|hi|ok|along|please|pls|can|could|would|you|u|also|and)\W+)*(?:tell|let|text|message|remind|inform|notify)\s+(?:the\s+)?(?:(?:whole|entire)\s+)?(?:team|staff|crew|everyone|everybody|all(?:\s+the)?\s+(?:tutors|staff|team))\b/i;
+const MAKE_SCHEDULE = /\b(?:make|create|generate|build|draft|redo|remake|do|plan)\b(?:\W+[\w'’]+){0,4}\W+(?:schedule|roster|rota)\b/i;
+/** "she's not able to do it" is a sentence about someone, not the name of a task. */
+const NOT_A_TITLE = /^(?:an?\s+|the\s+|new\s+)*(?:task|to-?do|reminder|something)$|^(?:i|he|she|they|we|you|it|this|that)(?:['’]?(?:s|re|m|ll|ve|d))?\s+(?:is|are|was|not|can|can't|cant|could|wants?|needs?|has|have)\b/i;
+/** "did alex say anything about …", "what did jordan ask me": looking back, never a new question for them. */
+const LOOKING_BACK = /\b(?:did|has|have|what|any(?:thing)?)\b.{0,40}\b(?:say|said|ask(?:ed)?|answer(?:ed)?|repl(?:y|ied)|respond(?:ed)?|gotten back|get back|got back|mention(?:ed)?)\b/i;
+const ABOUT_TASKS = /\b(?:tasks?|to-?dos?|(?:have|has|need|needs|left|still) to (?:do|finish)|my plate|my list)\b|\bworking on\W*$/i;
+/** The person whose task list a reply showed ("You have 2 open tasks", "Maya has no open tasks"). */
+const SHOWED_TASKS = /\b(You|The team|\p{Lu}[\p{L}'-]*) (?:have|has) (?:no|\d+)(?: open)? tasks?\b/u;
 
 export class Actions {
   constructor(private readonly deps: { messenger: PeopleMessenger; registry: ToolRegistry }) {}
 
   async run(act: Act, ctx: ActionContext, index: number): Promise<ActionResult> {
+    // "let the whole team know …" is for everyone, whichever single person the model picked.
+    if (ctx.only && TO_EVERYONE.test(ctx.text)) return this.tellEveryone(act, ctx);
+    // "am I working friday", "is maya on wednesday": the saved schedule knows, whatever the text was read as.
+    if (ctx.only && ["other", "ask_person", "check_messages", "list_tasks"].includes(act.intent) && this.asksWhoWorks(ctx)) return this.readSchedule(ctx);
     switch (act.intent) {
       case "pass_message": return this.passMessage(act, ctx);
       case "ask_person": return this.askPerson(act, ctx);
@@ -55,7 +78,11 @@ export class Actions {
       case "list_tasks": return this.listTasks(act, ctx);
       case "create_task": return this.createTask(act, ctx, index);
       case "change_task": return this.changeTask(act, ctx, index);
-      default: return AGENT;
+      default:
+        if (!ctx.only) return AGENT;
+        if (PROBLEM.test(ctx.text) && !/\?|^\W*(?:what|who|when|where|why|how|did|is|are|was)\b/i.test(ctx.text) && ctx.text.length <= 160) return this.reportProblem(ctx, index);
+        if (/^\W*(?:what|whats|what's|show|list|anything|do i)\b/i.test(ctx.text) && ABOUT_TASKS.test(ctx.text)) return this.listTasks(act, ctx);
+        return AGENT;
     }
   }
 
@@ -66,11 +93,35 @@ export class Actions {
     if (found.status === "found") return { person: found.person };
     if (found.status === "ambiguous") return { ask: `Which one do you mean: ${found.names.join(" or ")}?` };
     if (found.status === "self") return { ask: "That would go to you. Who should I send it to?" };
-    return { ask: `I don't see "${who}" on the team list. Who did you mean?` };
+    return { ask: who === NOT_ON_TEAM ? "I don't see that person on the team list. Who did you mean?" : `I don't see "${who}" on the team list. Who did you mean?` };
+  }
+
+  /** Teammates named in the text itself ("mayas tasks"), whoever the reading picked. */
+  private async namedIn(ctx: ActionContext): Promise<Person[]> {
+    const said = new Set(ctx.text.toLowerCase().replace(/[‘’]/g, "'").match(/[\p{L}]+(?:'[\p{L}]+)*/gu) ?? []);
+    return (await this.deps.messenger.team(ctx.actor)).filter((p) => {
+      const name = firstName(p.fullName).toLowerCase();
+      return said.has(name) || said.has(`${name}s`) || said.has(`${name}'s`);
+    });
+  }
+
+  /**
+   * "so yes or no?" is read by the model as asking or telling the manager something new. A new message names
+   * someone or is about the sender; a few words that do neither follow up on the last question they asked.
+   */
+  private async followsUp(act: Act, ctx: ActionContext): Promise<boolean> {
+    const before = this.deps.messenger.askedBy(ctx.actor).at(-1);
+    if (!before) return false;
+    if (act.intent === "ask_person" && act.text && !saidIn(act.text, ctx.text) && saidIn(act.text, before.text)) return true;
+    return ctx.text.trim().split(/\s+/).length <= 5 && !/\b(?:i|me|my|we|us|our|he|she|him|her|them|tell|ask|check|let|manager|boss)\b/i.test(ctx.text) &&
+      /\?|\b(?:yes|no\w?|approved|or|so|and|well|news|update)\b/i.test(ctx.text) && !(await this.namedIn(ctx)).length;
   }
 
   private async passMessage(act: Act, ctx: ActionContext): Promise<ActionResult> {
+    if (await this.followsUp(act, ctx)) return this.checkMessages({ ...act, person: "", text: "" }, { ...ctx, topic: undefined });
     if (!act.person) return reply("Who should I tell?");
+    if (/\be-?mail\b/i.test(ctx.text) && !(await this.namedIn(ctx)).length) return { handled: false, topic: "email" };
+    if (EVERYONE.test(act.person)) return this.tellEveryone(act, ctx);
     const who = await this.person(act.person, ctx);
     if ("ask" in who) return reply(who.ask);
     const words = wordsToPass(ctx.text, act.text, ctx.only);
@@ -84,18 +135,59 @@ export class Actions {
     return reply(sent.reply, sent.outbound);
   }
 
+  private async tellEveryone(act: Act, ctx: ActionContext): Promise<ActionResult> {
+    if (!can(ctx.actor, "people.broadcast")) return reply("Only a lead or manager can message the whole team. I can pass it on to one person. Who should I tell?");
+    const words = wordsToPass(ctx.text, ctx.only ? "" : act.text, ctx.only);
+    const others = (await this.deps.messenger.team(ctx.actor)).filter((p) => p.employeeId !== ctx.actor.employeeId);
+    const sent = others.map((p) => ({ p, ...this.deps.messenger.deliver(ctx.actor.companyId, {
+      toEmployeeId: p.employeeId, fromName: firstName(ctx.actor.displayName), text: words, kind: "said",
+    }) }));
+    const reached = sent.filter((s) => s.reached).map((s) => s.p.name);
+    const missed = sent.filter((s) => !s.reached).map((s) => s.p.name);
+    if (!reached.length) return reply("I don't have a phone number for anyone else on the team yet, so I couldn't pass that on.");
+    return reply(`I'll tell ${missed.length ? reached.join(", ") : "everyone"}: "${words}".${this.deps.messenger.promise("Each of them")}` +
+      (missed.length ? ` I don't have a number for ${missed.join(", ")}.` : ""), ...sent.map((s) => s.outbound));
+  }
+
+  /** "The printer is jammed again": filed for the nearest manager in the sender's words. */
+  private async reportProblem(ctx: ActionContext, index: number): Promise<ActionResult> {
+    const above = await this.deps.messenger.find(ctx.actor, "the manager");
+    const boss = above.status === "found" && ctx.actor.role !== "manager" ? above.person : undefined;
+    const assignee = boss?.employeeId ?? ctx.actor.employeeId;
+    if (!assignee) return AGENT;
+    const plain = ctx.text.replace(/^\W*(?:(?:hey|hi|ok|along|btw|fyi|um|the|our)\W+)*/i, "").replace(/[\s.!]+$/, "");
+    const title = `${plain[0]?.toUpperCase() ?? ""}${plain.slice(1)}`.slice(0, 120);
+    const known = (await this.deps.registry.execute("create_ticket", { title, assignee }, this.toolContext(ctx, `problem${index}`)));
+    if (!known.ok) return AGENT;
+    const { ticket, deduplicated } = known.output as { ticket: Ticket; deduplicated: boolean };
+    if (deduplicated) return reply(`${boss?.name ?? "You"} already ${boss ? "has" : "have"} that one: #${ticket.id} ${ticket.title}.`);
+    const told = boss && this.deps.messenger.deliver(ctx.actor.companyId, {
+      toEmployeeId: boss.employeeId, fromName: firstName(ctx.actor.displayName), kind: "answered",
+      text: `${firstName(ctx.actor.displayName)} reported a problem: #${ticket.id} ${ticket.title}.`,
+    });
+    return reply(`Thanks for the heads up. I filed #${ticket.id} ${ticket.title}${boss ? ` for ${boss.name}` : ""}.`, told?.outbound);
+  }
+
   private async askPerson(act: Act, ctx: ActionContext): Promise<ActionResult> {
+    if (await this.followsUp(act, ctx)) return this.checkMessages({ ...act, person: "", text: "" }, { ...ctx, topic: undefined });
+    if (LOOKING_BACK.test(ctx.text) && !/\b(?:ask|tell|check with)\s+(?:the\s+)?(?:manager|boss|\p{L}+)\s+(?:if|whether|what|when|why|how)\b/iu.test(ctx.text)) return this.checkMessages(act, ctx);
     const who = await this.person(act.person || "the manager", ctx);
     // The top of the company asking "the manager" is really talking to the assistant.
     if ("ask" in who) return isSelf(act.person) || /manager|boss|owner/i.test(act.person) ? AGENT : reply(who.ask);
-    const sent = await this.deps.messenger.ask(ctx.actor, who.person, wordsToPass(ctx.text, act.text, ctx.only));
+    const sent = await this.deps.messenger.ask(ctx.actor, who.person, asQuestion(wordsToPass(ctx.text, act.text, ctx.only)));
     return reply(sent.reply, sent.outbound);
   }
 
   private async answerRequest(act: Act, ctx: ActionContext): Promise<ActionResult> {
-    let open = this.deps.messenger.waitingFor(ctx.actor);
+    const waiting = this.deps.messenger.waitingFor(ctx.actor);
+    let open = waiting;
     if (!open.length) return AGENT;
-    if (act.person && !isSelf(act.person)) {
+    // With several people waiting, a name counts only if the sender said it or their last reply was about one
+    // person. A yes sent to the wrong person is worse than one more short question.
+    const people = new Set(open.map((r) => r.fromEmployeeId));
+    const lastNames = [...new Set(open.map((r) => r.fromName))].filter((name) => ctx.replies.at(-1)?.includes(name));
+    const sure = people.size === 1 || lastNames.length === 1 || (await this.namedIn(ctx)).length > 0;
+    if (sure && act.person && !isSelf(act.person)) {
       const found = await this.deps.messenger.find(ctx.actor, act.person);
       if (found.status === "found") open = open.filter((r) => r.fromEmployeeId === found.person.employeeId);
       // A yes meant for someone with nothing open is a message, not an answer to someone else's question.
@@ -103,7 +195,8 @@ export class Actions {
     }
     // Two questions from the same person: the day or words in the answer may single one out.
     if (open.length > 1) {
-      const dates = datesIn(ctx.text, ctx.today);
+      // "thursdays fine" is about Thursday.
+      const dates = datesIn(ctx.text.replace(/\b(\w+day)['’]?s\b/gi, "$1"), ctx.today);
       const narrowed = open.filter((r) => r.dates.some((d) => dates.includes(d)));
       if (narrowed.length === 1) open = narrowed;
     }
@@ -123,12 +216,23 @@ export class Actions {
   }
 
   private async checkMessages(act: Act, ctx: ActionContext): Promise<ActionResult> {
+    // "check again" repeats the last look at a task list; "what does everyone still have to do" is one.
+    const shown = /\bagain\b/i.test(ctx.text) && ctx.text.trim().split(/\s+/).length <= 4 ? SHOWED_TASKS.exec(ctx.replies.at(-1) ?? "") : null;
+    if (shown) return this.listTasks({ ...act, person: shown[1] === "You" ? "me" : shown[1] === "The team" ? "everyone" : shown[1] }, ctx);
+    if (ABOUT_TASKS.test(ctx.text) || (ctx.topic === "tasks" && isSelf(act.person))) return this.listTasks(act, ctx);
     let person: Person | undefined;
     if (!isSelf(act.person) && !EVERYONE.test(act.person)) {
       const found = await this.deps.messenger.find(ctx.actor, act.person);
       if (found.status === "found") person = found.person;
     }
-    const lines = this.deps.messenger.status(ctx.actor, person);
+    let lines = this.deps.messenger.status(ctx.actor, person);
+    // "what did maya say about weekends?" looks for something in old conversations unless a question covers it.
+    const about = /\babout\s+(.{3,})/i.exec(ctx.text)?.[1];
+    if (about) {
+      const topic = stems(about);
+      lines = lines.filter((line) => [...stems(line)].some((s) => topic.has(s)));
+      if (!lines.length) return { handled: false, topic: "memory" };
+    }
     return reply(lines.join("\n") || (person ? `Nothing new from ${person.name}.` : "Nothing new for you right now."));
   }
 
@@ -152,6 +256,12 @@ export class Actions {
   }
 
   private async listTasks(act: Act, ctx: ActionContext): Promise<ActionResult> {
+    const readAsSelf = isSelf(act.person) || firstName(act.person) === firstName(ctx.actor.displayName);
+    if (readAsSelf && !/\b(?:i|my|mine)\b/i.test(ctx.text)) {
+      const named = await this.namedIn(ctx);
+      if (named.length === 1) act = { ...act, person: named[0].fullName };
+      else if (/\b(?:everyone|everybody|the team|whole team)\b/i.test(ctx.text)) act = { ...act, person: "everyone" };
+    }
     let tasks = (await this.tickets(ctx)).filter((t) => t.status !== "done");
     let owner = "You have";
     let whose = "";
@@ -161,7 +271,7 @@ export class Actions {
     } else if (!isSelf(act.person) && !EVERYONE.test(act.person)) {
       const found = await this.deps.messenger.find(ctx.actor, act.person);
       if (found.status === "ambiguous") return reply(`Which one do you mean: ${found.names.join(" or ")}?`);
-      if (found.status === "unknown") return reply(`I don't see "${act.person}" on the team list. Whose tasks did you mean?`);
+      if (found.status === "unknown") return reply("I don't see that person on the team list. Whose tasks did you mean?");
       if (found.status === "found") {
         if (!can(ctx.actor, "tasks.view_team")) {
           return reply(`I can only show you your own tasks. ${found.person.name}'s are visible to ${found.person.name}, leads and managers.`);
@@ -177,8 +287,8 @@ export class Actions {
     if (/\b(?:overdue|late|past due)\b/i.test(ctx.text)) {
       tasks = tasks.filter((t) => t.dueDate && t.dueDate < ctx.today);
       when = " overdue";
-    } else if (act.due && saidIn(act.due, ctx.text)) {
-      const week = /\bthis week\b/i.test(act.due) ? addDays(ctx.today, 6 - WEEKDAYS.indexOf(weekdayOf(ctx.today))) : undefined;
+    } else if (/\bthis week\b/i.test(ctx.text) || (act.due && saidIn(act.due, ctx.text))) {
+      const week = /\bthis week\b/i.test(ctx.text) ? addDays(ctx.today, 6 - WEEKDAYS.indexOf(weekdayOf(ctx.today))) : undefined;
       const day = week ?? resolveRelativeDate(act.due, ctx.today)?.date;
       if (day) {
         tasks = tasks.filter((t) => t.dueDate && (week ? t.dueDate <= day : t.dueDate === day));
@@ -193,13 +303,15 @@ export class Actions {
   }
 
   private async createTask(act: Act, ctx: ActionContext, index: number): Promise<ActionResult> {
+    if (MAKE_FILE.test(ctx.text)) return { handled: false, topic: "files" };
+    if (MAKE_SCHEDULE.test(ctx.text) && !/\b(?:tasks?|remind|to-?do)\b/i.test(ctx.text)) return { handled: false, topic: "schedule" };
     const mine = isSelf(act.person) || EVERYONE.test(act.person);
     let assignee = ctx.actor.employeeId ?? act.person;
     let name = "you";
     if (!mine) {
       const found = await this.deps.messenger.find(ctx.actor, act.person);
       if (found.status === "ambiguous") return reply(`Who is it for: ${found.names.join(" or ")}?`);
-      if (found.status === "unknown") return reply(`I don't see "${act.person}" on the team list. Who should do it?`);
+      if (found.status === "unknown") return reply("I don't see that person on the team list. Who should do it?");
       if (found.status === "found") {
         assignee = found.person.employeeId;
         name = found.person.name;
@@ -209,10 +321,13 @@ export class Actions {
     const said = [...ctx.earlier.slice(-3), ctx.text].join("\n");
     const title = act.task.replace(/^["'“]+|["'”.]+$/g, "").trim();
     // A name is only a name if the sender said it: "maya wanted to set a task" doesn't have one yet.
-    if (title.length < 3 || !stems(title).size && !saidIn(title, said) || /^(?:an?\s+|the\s+|new\s+)*(?:task|to-?do|reminder|something)$/i.test(title) || groundedShare(title, said) < 0.75) {
+    if (title.length < 3 || !stems(title).size && !saidIn(title, said) || NOT_A_TITLE.test(title) || groundedShare(title, said) < 0.75) {
       return reply(`Sure. What should I call ${name === "you" ? "the task" : `${name}'s task`}?`);
     }
     const due = this.due(act, said, ctx.today);
+    // "It's due tomorrow" right after "add X" completes X. It isn't a second X.
+    const same = (await this.tickets(ctx)).find((t) => t.status !== "done" && t.assigneeEmployeeId === assignee && t.title.toLowerCase() === title.toLowerCase());
+    if (same && due.date && !same.dueDate) return this.changeTask({ ...act, change: "due", task: title }, { ...ctx, text: `${ctx.text} #${same.id}` }, index);
     const result = await this.deps.registry.execute("create_ticket", {
       title, assignee, ...(due.date ? { dueDate: due.date } : {}), ...(due.time ? { dueTime: due.time } : {}),
     }, this.toolContext(ctx, `create${index}`));
@@ -241,6 +356,9 @@ export class Actions {
     if (picked === "none") return reply("I don't see a matching open task. Which one do you mean?");
     if (Array.isArray(picked)) return reply(`Which one: ${picked.slice(0, 5).map((t) => `#${t.id} ${t.title}`).join(", ")}?`);
 
+    if (/\b(?:delete|remove|get rid of|cancel|scrap)\b/i.test(ctx.text) && ["done", "none"].includes(act.change)) {
+      return reply(`I can't delete tasks. I can mark #${picked.id} ${picked.title} as done, or give it to someone else. Which would you like?`);
+    }
     const change: Record<string, unknown> = { ticketId: picked.id };
     let person: Person | undefined;
     switch (act.change) {
@@ -248,7 +366,8 @@ export class Actions {
       case "start": change.status = "in_progress"; break;
       case "reopen": change.status = "open"; break;
       case "rename": {
-        const title = act.text.replace(/^["'“]+|["'”.]+$/g, "").trim();
+        const title = act.text.replace(/^\W*(?:(?:actually|please|pls|no|ok)\W+)*(?:(?:re)?name|call|change)\b.*?\b(?:it|that|this|name|title|\d+)(?:\s+to)?\s+/i, "")
+          .replace(/\s+(?:instead|please|pls)\W*$/i, "").replace(/^["'“]+|["'”.]+$/g, "").trim();
         if (title.length < 3 || !saidIn(title, ctx.text)) return reply(`What should I call #${picked.id} instead?`);
         change.title = title;
         break;
@@ -262,7 +381,11 @@ export class Actions {
       }
       case "assign": {
         if (isSelf(act.person)) { change.assignee = ctx.actor.employeeId; break; }
-        const who = await this.person(act.person, ctx);
+        // "move priyas grading to lucas" names two people: the one after "to" gets it.
+        const named = await this.namedIn(ctx);
+        const receiver = /\b(?:to|for)\s+([\p{L}'-]+)\W*(?:instead|please|pls)?\W*$/iu.exec(ctx.text)?.[1]?.toLowerCase();
+        const target = named.find((p) => firstName(p.fullName).toLowerCase() === receiver);
+        const who = target && target.employeeId !== ctx.actor.employeeId ? { person: target } : await this.person(act.person, ctx);
         if ("ask" in who) return reply(who.ask);
         person = who.person;
         change.assignee = person.employeeId;
@@ -292,8 +415,53 @@ export class Actions {
     return reply(done[act.change], told?.outbound);
   }
 
+  // ── Schedule ──
+
+  private asksWhoWorks(ctx: ActionContext): boolean {
+    const t = ctx.text;
+    return WHO_WORKS.test(t) && !SCHEDULE_CHANGE.test(t) && !/\b(?:ask|tell|manager|boss|off|ok|okay|cool|fine|if|working on)\b/i.test(t) &&
+      (datesIn(t, ctx.today).length > 0 || ctx.topic === "schedule" || /\bwhat days|\bwhen\b.*\bi\b|\bmy (?:shifts?|schedule|hours)\b/i.test(t));
+  }
+
+  /** Reads the saved draft for one person or day. Making or changing a schedule stays with the agent and solver. */
+  private async readSchedule(ctx: ActionContext): Promise<ActionResult> {
+    const result = await this.deps.registry.execute("get_schedule", {}, this.toolContext(ctx, "schedule"));
+    if (!result.ok) return result.errorType === "not_found" || /no schedule/i.test(result.message) ? reply("There's no schedule saved yet.") : AGENT;
+    const draft = result.output as ScheduleDraft;
+    const { assignments, weekStart, periodEnd } = draft.result;
+    if (!assignments.length) return AGENT;
+
+    const named = await this.namedIn(ctx);
+    const everyone = /\bwho(?:['’]?s)?\b/i.test(ctx.text) && !/\b(?:i|me|my)\b/i.test(ctx.text);
+    let id = everyone && !named.length ? undefined : ctx.actor.employeeId;
+    let subject = "You're";
+    if (named.length === 1 && named[0].employeeId !== ctx.actor.employeeId) {
+      id = named[0].employeeId;
+      subject = `${named[0].name} is`;
+    } else if (named.length > 1) return AGENT;
+
+    const days = datesIn(ctx.text, ctx.today);
+    const day = days.length === 1 && !/\bweek\b/i.test(ctx.text) ? days[0] : undefined;
+    const span = weekStart ? `${shortDate(weekStart)}${periodEnd ? ` to ${shortDate(periodEnd)}` : ""}` : "";
+    if (day && ((weekStart && day < weekStart) || (periodEnd && day > periodEnd))) {
+      return reply(`The latest schedule only covers ${span}, so I can't tell for ${shortDate(day)} yet.`);
+    }
+    const shifts = assignments.filter((a) => (!day || a.date === day) && (!id || a.employeeIds.includes(id)));
+    const note = `This is from draft #${draft.id}, which ${draft.result.draftStatus === "incomplete" ? "still has gaps and " : ""}can still change.`;
+    if (!shifts.length) {
+      return reply(id ? `${subject} not on the schedule${day ? ` for ${shortDate(day)}` : ` for ${span}`}. ${note}` : `No one is on the schedule for ${day ? shortDate(day) : span}. ${note}`);
+    }
+    const lines = shifts.slice(0, 14).map((a) => {
+      const others = a.employeeNames.filter((_, i) => a.employeeIds[i] !== id).map(firstName);
+      const who = id ? (others.length ? `, with ${others.join(", ")}` : "") : `: ${others.join(", ")}`;
+      return `${shortDate(a.date)} ${shortTime(a.start)}–${shortTime(a.end)}${who}`;
+    });
+    if (shifts.length > lines.length) lines.push(`…and ${shifts.length - lines.length} more.`);
+    return reply(`${id ? `${subject} on:` : "On the schedule:"}\n${lines.join("\n")}\n${note}`);
+  }
+
   private async creatorOf(ticket: Ticket, ctx: ActionContext): Promise<string | undefined> {
-    return (await this.deps.messenger.managers(ctx.actor.companyId)).find((m) => m.userId === ticket.createdBy)?.employeeId;
+    return this.deps.messenger.employeeOf(ctx.actor.companyId, ticket.createdBy);
   }
 
   /** The task they mean: its number, then its name, then the one just talked about, then the only one. */
@@ -332,6 +500,17 @@ export class Actions {
     // "5pm" with no day means today. A bare "5:30" is left out when it could be morning or evening.
     return { ...(date ? { date } : times.length === 1 ? { date: today } : {}), ...(times.length === 1 ? { time: times[0] } : {}) };
   }
+}
+
+/** "if I can take Friday off" → "Can I take Friday off?", so the other person reads a question. */
+function asQuestion(words: string): string {
+  const todo = /^to\s+(.+)$/is.exec(words.trim());
+  if (todo) return `Can you ${todo[1].replace(/[.?!\s]+$/, "")}?`;
+  const m = /^(?:if|whether)\s+(i|he|she|they|we|you|it|there|[\p{Lu}][\p{L}'-]*)\s+(can|could|should|would|will|is|are|was|has|have|may|am)\s+(.+)$/isu.exec(words.trim());
+  if (!m) return words;
+  const verb = m[2].toLowerCase();
+  const who = m[1].toLowerCase() === "i" ? "I" : /^\p{Lu}/u.test(m[1]) ? m[1] : m[1].toLowerCase();
+  return `${verb[0].toUpperCase()}${verb.slice(1)} ${who} ${m[3].replace(/[.?!\s]+$/, "")}?`;
 }
 
 function forRole(assignee: string, actor: Actor): boolean {

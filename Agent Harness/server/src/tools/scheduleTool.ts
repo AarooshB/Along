@@ -4,7 +4,7 @@ import type { ScheduleResult, SchedulingService } from "../contracts";
 import { ServiceError } from "../contracts/errors";
 import { agentScheduleRequestSchema, scheduleIdSchema, scheduleRequestSchema } from "../contracts/schemas";
 import { scheduleDraftSchema, scheduleResultSchema, solverValidationSchema } from "../contracts/schedulingSchemas";
-import type { ReplyGuardResult } from "../harness/replyGuard";
+import { errorForPeople, type ReplyGuardResult } from "../harness/replyGuard";
 import { defineTool, ToolInputError } from "../harness/toolRegistry";
 import { looksLikeThread } from "../scheduling/intake";
 import type { ToolResultSummary } from "../harness/types";
@@ -124,7 +124,8 @@ export function checkSchedulingReply(reply: string, results: ToolResultSummary[]
   if (!last.ok) {
     if (last.tool === "generate_schedule" && last.errorType !== "execution_error" && !/\b(saved|created|generated|ready|done|fully staffed)\b/i.test(reply) &&
         /\?|\b(manager|confirm|missing|need|requires|can't|cannot|couldn't|could not)\b/i.test(reply)) return { reply };
-    return corrected(last.error?.replace(/^Invalid arguments for "[^"]+": /, "") ?? "The scheduling request failed.");
+    return corrected(errorForPeople(last.error?.replace(/^Invalid arguments for "[^"]+": /, "") ?? "") ||
+      "I couldn't make that schedule. Tell me which dates to cover and who is off, and I'll try again.");
   }
   if (last.tool === "validate_schedule") {
     const check = solverValidationSchema.parse(last.output).validation;

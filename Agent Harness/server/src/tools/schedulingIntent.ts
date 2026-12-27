@@ -73,6 +73,13 @@ export function schedulingIntent(input: ScheduleRequest, ctx: ToolContext): Sche
   if (/\bonly\s+(?:work|start|stay|be available)\b/i.test(said) && !limits.length) {
     throw new ToolInputError("Use availabilityLimits for the allowed hours the user gave.");
   }
+  // "schedule next week pls" with nobody's availability in it: a day off the model carried over from earlier
+  // texts is dropped, not an error. Approved days off are already on the roster the solver uses.
+  if (!/\b(?:off|out|away|sick|busy|vacation|only|until|till|after|before|not|no|without|except|un-?available|available|free|morning|afternoon|evening)\b|n['’]?t\b/i.test(said) &&
+      [...absences, ...limits].every((change) => !mentionsName(said, change.employee))) {
+    absences = [];
+    limits = [];
+  }
   const spokenHours = timesMentioned(authored);
   const knownTimes = new Set(["00:00", "24:00", ...spokenHours]);
   if (morningWords.test(authored)) knownTimes.add("12:00");

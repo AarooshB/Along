@@ -8,6 +8,7 @@ import type { Employee } from "../contracts";
 import { describeConstraint } from "../scheduling/intake/service";
 import type { ExtractedConstraint } from "../scheduling/intake/types";
 import { addDays, weekdayOf, WEEKDAYS } from "../util/dates";
+import { asksThroughAssistant } from "../understanding/grounding";
 import type { FactKind, MemoryType } from "./types";
 
 export interface FactCandidate {
@@ -145,7 +146,8 @@ export function extractFacts(input: {
   // Questions ("Along, what did Sam say was broken?") ask about facts; they don't state any.
   const question = isQuestion(text);
 
-  for (const c of input.constraints) {
+  // "Ask the manager if I can take Friday off" says nothing yet about Friday: the answer does (channels/requests.ts).
+  for (const c of asksThroughAssistant(text) ? [] : input.constraints) {
     if (c.status === "rejected" || !c.employeeId) continue;
     const subject = roster.find((e) => e.id === c.employeeId);
     if (!subject) continue;

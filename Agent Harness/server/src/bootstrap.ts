@@ -39,6 +39,7 @@ import { ModelInterpreter } from "./understanding/interpret";
 import type { Interpreter } from "./understanding/types";
 import { dateInTimezone } from "./util/dates";
 import { LongTermMemory } from "./memory";
+import { suggestAliases } from "./memory/enrich";
 import { registerExternalTools, type ExternalOverrides } from "./tools/externalTools";
 import { missingBusinessOperand, routeExternal } from "./tools/externalRouting";
 import { createBusinessIntegrations, type BusinessIntegrations, type BusinessOverrides } from "./business";
@@ -243,6 +244,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
       profileMode: config.profileContextMode,
       employees: services.employees,
       memory,
+      openRequests: (actor) => messenger.status(actor),
       managerOnly: overrides.managerOnly,
       compact: overrides.compactContext ?? config.dynamicToolSelection,
     }),
@@ -291,7 +293,10 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
       if (!memory) return () => {};
       const companies = () => (db.prepare(`SELECT DISTINCT company_id FROM channel_messages`).all() as { company_id: string }[]).map((r) => r.company_id);
       const tick = () => {
-        for (const id of companies()) memory.consolidate(id).catch((err) => console.error(`[memory] ${id}: ${String(err)}`));
+        for (const id of companies()) {
+          memory.consolidate(id).then(() => (config.understanding.enrichMemory ? memory.enrich(id, suggestAliases(precise())) : 0))
+            .catch((err) => console.error(`[memory] ${id}: ${String(err)}`));
+        }
       };
       tick();
       const timer = setInterval(tick, Math.max(1, config.memory.consolidateEveryMinutes) * 60_000);

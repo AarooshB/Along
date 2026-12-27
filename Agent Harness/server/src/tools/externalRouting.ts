@@ -25,7 +25,7 @@ const WEAK_EXTERNAL =
 
 /** The company's own records: these questions belong to the profile, tickets, schedules or memory. */
 const INTERNAL =
-  /\b(?:tasks?|tickets?|to-?dos?|reminders?|shifts?|schedules?|drafts?|roster|availability|polic(?:y|ies)|(?:our|my) (?:hours|prices|pricing|rates|staff|team|tutors|employees|students|customers|address|phone)|phone numbers?|emails?)\b/i;
+  /\b(?:tasks?|tickets?|to-?dos?|reminders?|shifts?|schedules?|drafts?|roster|availability|polic(?:y|ies)|(?:our|my) (?:hours|prices|pricing|rates|staff|team|tutors|employees|students|customers|address|phone)|phone numbers?|emails?|we (?:offer|teach|have(?! to)|charge|sell|serve|tutor|open|close|provide|accept))\b/i;
 
 /** Public facts no company record holds: exam dates, holidays, books and resources (live 2026-12-13). */
 const PUBLIC_INFO =

@@ -18,6 +18,7 @@
 import type { CompanyProfile, CompanyProfileService, EmployeeDirectory } from "../contracts";
 import { MANAGER_ROLE } from "../channels/classifyStaffText";
 import type { ContextBuilder } from "../harness/agent";
+import type { HarnessActor } from "../harness/types";
 import { PHOTON_MANAGER_CHANNEL, type LongTermMemory } from "../memory";
 import { addDays, dateInTimezone, nextMonday, timeInTimezone, WEEKDAYS, weekdayOf } from "../util/dates";
 import { hoursOnDay, missingProfileFields, renderProfileForModel } from "./profileText";
@@ -32,6 +33,8 @@ export interface ContextBuilderOptions {
   employees?: EmployeeDirectory;
   /** Long-term memory, rendered into the prompt every turn (read-only). */
   memory?: LongTermMemory;
+  /** Where this person's questions to others stand (channels/messenger.ts). */
+  openRequests?: (actor: HarnessActor) => string[];
   managerOnly?: boolean;
   compact?: boolean;
 }
@@ -110,14 +113,25 @@ export function createContextBuilder(opts: ContextBuilderOptions): ContextBuilde
     let memoryChars = 0;
     if (opts.memory && (!externalOnly || conversationId)) {
       const block = opts.memory.recall.render(
-        { companyId: actor.companyId, role: actor.role, employeeId: actor.employeeId },
-        { conversationId, digestChannel: managerConversation ? PHOTON_MANAGER_CHANNEL : undefined, includeRecent: !managerConversation, now, timezone },
+        { companyId: actor.companyId, role: actor.role, employeeId: actor.employeeId, level: actor.level },
+        { conversationId, ...(managerConversation ? {} : { query: userText }), digestChannel: managerConversation ? PHOTON_MANAGER_CHANNEL : undefined, includeRecent: !managerConversation, now, timezone },
       );
       if (block) {
         sections.push(block, ``);
         memoryChars = block.length;
       }
     }
+
+    // Who is on the team and what they do. Without it the model says "I don't have a list" (live 2026-12-27).
+    if (opts.employees && imessageId && !externalOnly) {
+      const roster = await opts.employees.listEmployees({
+        companyId: actor.companyId, actor: { userId: actor.userId, role: actor.role as "manager" | "employee", employeeId: actor.employeeId },
+      }).catch(() => []);
+      if (roster.length && roster.length <= 30) sections.push(`Team: ${roster.map((e) => `${e.name} (${[e.role, ...(e.skills ?? [])].filter(Boolean).join(", ")})`).join("; ")}.`, ``);
+    }
+
+    const waiting = imessageId && chatType !== "group" ? opts.openRequests?.(actor) ?? [] : [];
+    if (waiting.length) sections.push(`Questions between ${actor.displayName} and others (the record; don't guess beyond it):\n${waiting.map((w) => `- ${w}`).join("\n")}`, ``);
 
     const allowed = (t: string) => allowedTools.includes(t);
     // Optional tools get their rule only on turns where they are offered (short prompts).

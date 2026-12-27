@@ -90,7 +90,7 @@ export function registerDefaultTools(
   }
   for (const tool of createTicketTools({ tickets: services.tickets, employees: services.employees, companyProfile: services.companyProfile, timezoneOf }))
     register(tool, "tickets", ["task", "ticket", "todo", "reminder", "order", "fix", "restock", "done", "stock"]);
-  if (opts.memory) register(createSearchMemoryTool(opts.memory), "memory", ["said", "remember", "preference", "recall", "previous"]);
+  if (opts.memory) register(createSearchMemoryTool(opts.memory, timezoneOf), "memory", ["said", "remember", "preference", "recall", "previous"]);
   if (opts.messenger) register(createMessagePersonTool(opts.messenger), "relay", ["tell", "ask", "message", "let", "pass", "relay", "forward"]);
   return registry;
 }

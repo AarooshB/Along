@@ -16,14 +16,16 @@ export function saidIn(claim: string, source: string): boolean {
   return words(claim).filter((w) => !LIGHT.has(w)).every((w) => said.some((s) => same(s, w)));
 }
 
-const NAME = String.raw`(?:the\s+|my\s+|our\s+)?[\p{L}][\p{L}'-]*`;
+const NAME = String.raw`(?:(?:the\s+)?(?:whole|entire)\s+(?:team|staff|crew)|(?:the\s+|my\s+|our\s+)?[\p{L}][\p{L}'-]*)`;
 const LEAD_IN = new RegExp(
-  String.raw`^\s*(?:(?:hey|hi|ok|okay|yes|and|also|please|pls|along|can|could|would|will|you|just)[\s,]+)*(?:tell|ask|let|text|message|msg|remind|inform)\s+${NAME}` +
+  String.raw`^\s*(?:(?:hey|hi|ok|okay|yes|and|also|please|pls|along|can|could|would|will|you|u|just)[\s,]+)*(?:tell|ask|let|text|message|msg|remind|inform)\s+${NAME}` +
   String.raw`(?:\s+(?:know|and\s+\p{L}+))?[\s,:]*(?:that\s+)?`, "iu");
 
 /** "tell maya don't come in at 5" → "don't come in at 5". */
+const FIND_OUT = /^\s*(?:(?:hey|hi|ok|okay|also|please|pls|along|can|could|would|will|you)[\s,]+)*(?:see|check|find out|figure out)\s+(?=(?:if|whether)\b)/i;
+
 export function withoutLeadIn(text: string): string {
-  const rest = text.replace(LEAD_IN, "").replace(/\s+(?:for me|please|pls|thanks)[.!]*\s*$/i, "").trim();
+  const rest = text.replace(FIND_OUT, "").replace(LEAD_IN, "").replace(/\s+(?:for me|please|pls|thanks)[.!]*\s*$/i, "").trim();
   return rest || text.trim();
 }
 
@@ -73,9 +75,9 @@ export function datesIn(text: string, today: string): string[] {
   return [...new Set(found)];
 }
 
-const OFF = /\b(?:off|vacation|pto|leave|holiday)\b/i;
+const OFF = /\b(?:off|vacation|pto|leave|holiday|miss|be out|be away)\b/i;
 const PARTIAL = /\b(?:leave|leaving|come|coming|start|get off|be off|off)\s+(?:early|late|at|by|around|after|before)\b|\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b|\b(?:morning|afternoon|evening|half|early|late|hour)\b/i;
-const RANGE = /\b(?:to|through|thru|until|till|week|weekend|weeks|month|every|or)\b|–|(?<=\d)-(?=\d)/i;
+const RANGE = /\bto\s+(?:the\s+)?(?:mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d)|\b(?:through|thru|until|till|week|weekend|weeks|month|every|or)\b|–|(?<=\d)-(?=\d)/i;
 
 /** Full days asked off. Part-days and ranges return none: they are still asked, but never booked automatically. */
 export function fullDaysOff(text: string, today: string): string[] {

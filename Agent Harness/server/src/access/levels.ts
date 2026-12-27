@@ -13,12 +13,14 @@ export type Capability =
   | "tasks.view_team"      // see tasks that belong to other people
   | "tasks.assign_others"  // give a coworker a task
   | "tasks.edit_team"      // change tasks that belong to other people
+  | "people.broadcast"     // send one message to the whole team
   | "requests.approve";    // a yes here is an approval (time off), not just an answer
 
 const MINIMUM: Record<Capability, AccessLevel> = {
   "tasks.view_team": "lead",
   "tasks.assign_others": "lead",
   "tasks.edit_team": "lead",
+  "people.broadcast": "lead",
   "requests.approve": "manager",
 };
 

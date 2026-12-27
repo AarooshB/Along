@@ -406,6 +406,11 @@ export class ToolRegistry {
   }
 
   /** Bare "approve" / "cancel": acts only when exactly one action is pending for this caller and conversation. */
+  /** Actions waiting for this caller's approval in this conversation. */
+  pendingApprovals(ctx: ToolContext): number {
+    return this.approvals?.count?.(ctx) ?? 0;
+  }
+
   async resolveOnly(action: "approve" | "cancel", ctx: ToolContext): Promise<{ pending: number; result?: ToolExecutionResult }> {
     if (ctx.signal?.aborted || !this.approvals?.takeOnly) return { pending: 0 };
     const { pending, call, key } = this.approvals.takeOnly(ctx, action);

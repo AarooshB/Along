@@ -117,7 +117,9 @@ const list = (title: string, lines: string[]) => (lines.length ? `${title}:\n${l
 /** A short text after a question from the assistant is nearly always the answer to it. */
 function lastQuestion(i: InterpretInput): string {
   const last = i.recent.at(-1);
-  return last?.from === "Along" && /\?\s*$/.test(last.text) ? `Along just asked: ${oneLine(last.text.split("\n").at(-1)!)}\n` : "";
+  // Messages from other people follow the assistant's own words, so its question need not be the last line.
+  const asked = last?.from === "Along" ? last.text.split("\n").filter((line) => /\?\s*$/.test(line)).at(-1) : undefined;
+  return asked ? `Along just asked: ${oneLine(asked)}\n` : "";
 }
 
 export function situation(i: InterpretInput): string {

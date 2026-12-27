@@ -168,7 +168,10 @@ export class ImessageGateway {
     if (outcome.turn?.failed) outcome.reply = TROUBLE_REPLY;
     if (held.length) {
       this.opts.messenger.shown(actor, held);
-      outcome.reply = [held.map(renderRelay).join("\n"), outcome.reply].filter(Boolean).join("\n\n");
+      // Their own text is answered first, then what others sent. Whatever is being delivered is said only once.
+      const delivered = held.map(renderRelay);
+      const own = (outcome.reply ?? "").split("\n").filter((line) => !delivered.includes(line.trim())).join("\n").trim();
+      outcome.reply = [own, delivered.join("\n")].filter(Boolean).join("\n\n");
     }
     // A failed turn is not kept, so sending the text again can still work.
     if (!outcome.turn?.failed) this.remember(actor.companyId, replayKey, outcome);
@@ -290,7 +293,7 @@ export class ImessageGateway {
     };
     if (isSimpleAcknowledgement(msg.text)) {
       // "hi" or "thanks" needs no model. With something waiting, what is waiting is the reply.
-      if (held.length) return finish("");
+      if (held.length) return finish(GREETING.test(msg.text) ? `Hey ${first(actor)}!` : "");
       return finish(/thank/i.test(msg.text) ? "Anytime!" : /bye/i.test(msg.text) ? "Talk soon!" : GREETING.test(msg.text) ? `Hey ${first(actor)}! What do you need?` : "👍");
     }
 
@@ -341,11 +344,8 @@ export class ImessageGateway {
       const result = await this.actions.run(act, ctx, index);
       if (!result.handled) { forAgent.push(part); agentTopic = result.topic ?? agentTopic; continue; }
       // What was just delivered already says it; "nothing new" underneath would contradict it.
-      if (act.intent === "check_messages" && held.length) {
-        const delivered = held.map(renderRelay);
-        const news = result.reply.split("\n").filter((line) => !delivered.includes(line) && !line.startsWith("Nothing new"));
-        if (news.length) replies.push(news.join("\n"));
-      } else replies.push(result.reply);
+      // "Nothing new" next to something new would contradict it.
+      if (!held.length || !result.reply.startsWith("Nothing new")) replies.push(result.reply);
       outbound.push(...(result.outbound ?? []));
     }
     if (!replies.length && forAgent.length) return { topic: agentTopic };

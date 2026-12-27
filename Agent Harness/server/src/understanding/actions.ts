@@ -225,7 +225,9 @@ export class Actions {
       const found = await this.deps.messenger.find(ctx.actor, act.person);
       if (found.status === "found") person = found.person;
     }
-    let lines = this.deps.messenger.status(ctx.actor, person);
+    // An old, settled question from them is only news to someone asking about it.
+    const settled = /\b(?:ask(?:ed|ing)?|questions?|want(?:ed|s)?|said|say)\b/i.test(ctx.text);
+    let lines = this.deps.messenger.status(ctx.actor, person, settled);
     // "what did maya say about weekends?" looks for something in old conversations unless a question covers it.
     const about = /\babout\s+(.{3,})/i.exec(ctx.text)?.[1];
     if (about) {

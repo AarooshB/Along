@@ -183,7 +183,7 @@ export class PeopleMessenger {
   }
 
   /** Where this person's questions stand, optionally with one other person. */
-  status(actor: HarnessActor, withPerson?: Person, days = 7): string[] {
+  status(actor: HarnessActor, withPerson?: Person, settled = true, days = 7): string[] {
     const since = new Date(this.opts.clock().getTime() - days * 86_400_000).toISOString();
     const about = (id: string) => !withPerson || withPerson.employeeId === id;
     const mine = this.askedBy(actor).filter((r) => about(r.toEmployeeId) && (r.answeredAt ?? r.createdAt) >= since);
@@ -191,7 +191,7 @@ export class PeopleMessenger {
     // The latest answers only: "so yes or no?" is about the last thing asked.
     const answered = mine.filter((r) => r.answeredAt).slice(open.length ? -1 : -2);
     // "what did jordan ask me?" after it was answered.
-    const theirs = withPerson && actor.employeeId ? this.opts.requests.forPerson(actor.companyId, actor.employeeId)
+    const theirs = settled && withPerson && actor.employeeId ? this.opts.requests.forPerson(actor.companyId, actor.employeeId)
       .filter((r) => r.toEmployeeId === actor.employeeId && r.fromEmployeeId === withPerson.employeeId && r.answeredAt && r.answeredAt >= since).slice(-1) : [];
     return [
       ...theirs.map((r) => `${r.fromName} asked "${r.text}". You ${r.decision === "yes" || r.decision === "no" ? `said ${r.decision}` : `answered "${r.answer ?? ""}"`}.`),

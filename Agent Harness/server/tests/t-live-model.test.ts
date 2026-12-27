@@ -102,7 +102,7 @@ describe("T sentences that are not what they look like", () => {
     // Someone else's new question arrives in the same reply without hiding the answer.
     await text(MAYA, "can I leave early", [act({ intent: "ask_person", person: "the manager", text: "can I leave early" })]);
     const out = await text(ALEX, "what did jordan ask me about", [act({ intent: "check_messages", person: "Jordan" })]);
-    expect(out.reply).toMatch(/leave early.*monday off.*You said no/s);
+    expect(out.reply).toMatch(/monday off.*You said no.*leave early/s);
   });
 });
 
@@ -363,5 +363,41 @@ describe("T approving something by text", () => {
     expect(resolve).not.toHaveBeenCalled();
     pending(0);
     expect((await text(ALEX, "approve", [act({ intent: "answer_request", person: "Maya", text: "approve", answer: "yes" })])).reply).toMatch(/tell Maya yes/);
+  });
+});
+
+describe("T owner's Photon test, 2026-12-27", () => {
+  const friday = [act({ intent: "ask_person", person: "the manager", text: "if I can take Friday off" })];
+
+  it("answers the person first, then passes on what was waiting", async () => {
+    const text = start(["Hey! Not much, you?"]);
+    await text(MAYA, "Can u ask the manager if I can take Friday off", friday);
+    const out = (await text(ALEX, "hey ehats up", other)).reply!;
+    expect(out).toMatch(/^Hey! Not much, you\?\n\nMaya asks: "Can I take Friday off\?/);
+    await text(MAYA, "tell alex hi", [act({ intent: "pass_message", person: "Alex", text: "hi" })]);
+    expect((await text(ALEX, "hey")).reply).toBe('Hey Alex!\n\nMaya says: "hi"');
+  });
+
+  it("says an answer once, however 'So?' was read", async () => {
+    for (const intent of ["ask_person", "pass_message", "check_messages", "other"] as const) {
+      const text = start(['Alex said yes to "Can I take Friday off?" (Fri Nov 20). Their words: "yea you can take it off"']);
+      await text(MAYA, "Can u ask the manager if I can take Friday off", friday);
+      await text(ALEX, "hey");
+      await text(ALEX, "tell maya yea you can take it off", [act({ intent: "answer_request", person: "Maya", text: "yea you can take it off", answer: "yes" })]);
+      const out = (await text(MAYA, "So?", [act({ intent, person: "the manager", text: "So?" })])).reply!;
+      expect(out.match(/Alex said yes/g)).toHaveLength(1);
+      rt.db.close();
+    }
+    start();
+  });
+
+  it("'did she do it' brings the finished task, not an old question", async () => {
+    const text = start();
+    await text(MAYA, "Can u ask the manager if I can take Friday off", friday);
+    await text(ALEX, "hey");
+    await text(ALEX, "yes", [act({ intent: "answer_request", person: "Maya", text: "yes", answer: "yes" })]);
+    await text(ALEX, "give maya checkup 5", [act({ intent: "create_task", person: "Maya", task: "checkup 5" })]);
+    await text(MAYA, "finished checkup 5", [act({ intent: "change_task", change: "done", task: "checkup 5" })]);
+    expect((await text(ALEX, "did she do it", [act({ intent: "check_messages", person: "Maya" })])).reply).toBe("Maya finished #1 checkup 5.");
   });
 });

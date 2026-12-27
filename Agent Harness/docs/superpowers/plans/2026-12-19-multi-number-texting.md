@@ -19,7 +19,7 @@
 - Tests never read `.env`, never call real providers/Photon, and never POST to the manager API or touch the live manager DB.
 - Interaction Interface code and tests require Node 24 (`npx -y -p node@24 npm test` there).
 - Keep routing in code, not prompts. Code (not the model) decides identity, permissions, and schedules.
-- Demo company is **crunch-tutor**: `+15109631068 → crunch-manager` (manager), `+15104613107 → crunch-employee` (employee).
+- Demo company is **crunch-tutor**: `+13105550401 → crunch-manager` (manager), `+13105550403 → crunch-employee` (employee).
 
 ## Review Focus
 
@@ -101,7 +101,7 @@
 
 - [ ] **Step 1: Write the failing tests** (Node 24 Vitest):
   - harness.test: a `harness`-mode relay whose fake `fetch` returns `{ reply, attachments: [{id: <uuid>, name, mimeType}] }` → `relay()` resolves to `{ text, attachments }` (today it drops them).
-  - harness.test: `download(att, signal, "+15109631068")` in harness mode requests the channel artifact URL with `?sender=+15109631068` and the bearer key, and returns the bytes; assert the requested URL and header.
+  - harness.test: `download(att, signal, "+13105550401")` in harness mode requests the channel artifact URL with `?sender=+13105550401` and the bearer key, and returns the bytes; assert the requested URL and header.
   - engine.test: in harness mode with a reply carrying one attachment and a stub `incoming.sendFile`, `respond()` calls `download` with the inbound `senderId` and then `incoming.sendFile` once.
 - [ ] **Step 2: Run to verify they fail** — Run (in `Interaction Interface/`): `npx -y -p node@24 npm test` · Expected: FAIL.
 - [ ] **Step 3: Implement** the three changes above; keep `agenttest1` behavior byte-for-byte unchanged.
@@ -136,7 +136,7 @@
 **Interfaces:**
 - Produces: `npx tsx scripts/live-channel.ts bench/live-channel/conversations.json` — drives scripted turns from two personas through the **real** model and the real gateway on a throwaway SQLite DB (model after `scripts/live-manager.ts`; never touches the iPhone thread or the manager DB), printing each reply and asserting the checks below; non-zero exit on failure.
 
-- [ ] **Step 1:** Write `conversations.json`: an ordered list of `{ sender, conversationId, text, expect }` turns for `+15109631068` (manager) and `+15104613107` (employee) covering: identity (each persona greeted/handled as itself), an employee being refused a manager-only action, a fact stated by one persona and later recalled for that persona but not the other, and the manager creating a file (assert an attachment id comes back).
+- [ ] **Step 1:** Write `conversations.json`: an ordered list of `{ sender, conversationId, text, expect }` turns for `+13105550401` (manager) and `+13105550403` (employee) covering: identity (each persona greeted/handled as itself), an employee being refused a manager-only action, a fact stated by one persona and later recalled for that persona but not the other, and the manager creating a file (assert an attachment id comes back).
 - [ ] **Step 2:** Write `scripts/live-channel.ts` to load the seeds, apply the two contact overrides, run each turn through `rt.imessage.handle`, and assert each `expect` (route, non-empty reply, attachment presence, recall/denial). Print a PASS/FAIL summary.
 - [ ] **Step 3: Run it** (Ollama up): `npx tsx scripts/live-channel.ts bench/live-channel/conversations.json` · Expected: all turns PASS. Fix any real failure red-green (add the regression to Task 1/2/4's suite, then fix).
 - [ ] **Step 4: Commit** — `test(channel): multi-person live verification script`.
@@ -149,7 +149,7 @@
 - Modify: `LAUNCH.md` (top-of-repo) and `Agent Harness/docs/imessage-channel.md`
 - Modify (at run time, not committed; secrets): `.along-env/agent-harness.env`, `.along-env/interaction-interface.env`
 
-- [ ] **Step 1:** Document, and set in `.along-env`, the multi-persona config: `IMESSAGE_CONTACTS=+15109631068=crunch-manager, +15104613107=crunch-employee` in `agent-harness.env`; `ALLOWED_PHONE_NUMBERS=+15109631068,+15104613107` in `interaction-interface.env`; note that deleting the branch `.env` copies forces a re-copy. Confirm `./launch.sh reliability-autonomy staff` carries both through (it copies `.along-env` → branch `.env` and sets `MODE=harness` + `CHANNEL_API_KEY`); if a value is not carried, add the one line to `launch.sh` and note it.
+- [ ] **Step 1:** Document, and set in `.along-env`, the multi-persona config: `IMESSAGE_CONTACTS=+13105550401=crunch-manager, +13105550403=crunch-employee` in `agent-harness.env`; `ALLOWED_PHONE_NUMBERS=+13105550401,+13105550403` in `interaction-interface.env`; note that deleting the branch `.env` copies forces a re-copy. Confirm `./launch.sh reliability-autonomy staff` carries both through (it copies `.along-env` → branch `.env` and sets `MODE=harness` + `CHANNEL_API_KEY`); if a value is not carried, add the one line to `launch.sh` and note it.
 - [ ] **Step 2:** Write the exact texts to send: from the manager phone ("make a PDF of my open tasks", then "what's our refund policy") and from the employee phone (an availability text, then a manager-only request that should be refused), plus a next-day recall check — each with what the owner should see (reply, file arriving, refusal, recalled fact).
 - [ ] **Step 3: Commit** the doc changes — `docs: multi-number Photon setup and test script`.
 

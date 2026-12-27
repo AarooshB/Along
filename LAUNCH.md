@@ -25,7 +25,7 @@ see everyone's, staff see their own). Files a manager asks for come back as atta
 **Set once in `.along-env/agent-harness.env`** (private; the launcher copies it into the branch on launch):
 
 ```
-IMESSAGE_CONTACTS=+15109631068=crunch-manager, +15104613107=crunch-employee
+IMESSAGE_CONTACTS=+13105550401=crunch-manager, +13105550403=crunch-employee
 ```
 
 `phone=userId` (an account) or `phone=companyId/employeeId` (roster staff). The listener's allow-list is

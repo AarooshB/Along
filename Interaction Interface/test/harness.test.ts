@@ -116,8 +116,8 @@ test("downloads a channel artifact scoped to the sender, with the channel key an
     return new Response(Buffer.from("%PDF-1.4 example"), { headers: { "content-type": "application/pdf" } });
   };
   const relay = new HttpHarnessRelay("http://127.0.0.1:3001/", "chan-key", request, undefined, "harness", "biz-token");
-  const file = await relay.download!(PDF, new AbortController().signal, "+15109631068");
-  assert.equal(calls[0].url, `http://127.0.0.1:3001/api/channels/imessage/artifacts/${UUID}?sender=%2B15109631068`);
+  const file = await relay.download!(PDF, new AbortController().signal, "+13105550401");
+  assert.equal(calls[0].url, `http://127.0.0.1:3001/api/channels/imessage/artifacts/${UUID}?sender=%2B13105550401`);
   assert.equal(calls[0].headers.authorization, "Bearer chan-key");
   assert.equal(calls[0].headers["x-along-business-token"], "biz-token");
   assert.equal(file.name, "open-tasks-report.pdf");

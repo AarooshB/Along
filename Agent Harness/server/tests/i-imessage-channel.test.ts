@@ -291,7 +291,7 @@ describe("I HTTP channel", () => {
 
   it("requires the channel key when one is configured and validates the body", async () => {
     const rt = testRuntime(new MockLLMClient([]), {
-      config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", apiKey: "s3cret", wakeWord: "along", relay: "pending" } },
+      config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", contactsOnly: false, apiKey: "s3cret", wakeWord: "along", relay: "pending" } },
     });
     const send = await start(rt);
     const msg = text(PHONES.priya, "I can't work Saturday");
@@ -413,7 +413,7 @@ describe("I channel artifact download", () => {
       config: {
         business: { ...config.business, enabled: true, apiToken: BIZ },
         scheduleIntake: { useModel: false },
-        imessage: { contacts: "", apiKey: CHAN, wakeWord: "along", relay: "pending" },
+        imessage: { contacts: "", contactsOnly: false, apiKey: CHAN, wakeWord: "along", relay: "pending" },
       },
     });
   // Channel calls present the channel key (route) and the business token (playground middleware).
@@ -456,7 +456,7 @@ describe("I channel artifact download", () => {
 const CRUNCH = { manager: "+13105550401", maya: "+13105550403", jordan: "+13105550404" };
 // Instant relay (Option A): the tool returns a phone and the gateway emits an outbound directive.
 const instant = (llm: MockLLMClient) =>
-  testRuntime(llm, { config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", apiKey: undefined, wakeWord: "along", relay: "instant" } } });
+  testRuntime(llm, { config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", contactsOnly: false, apiKey: undefined, wakeWord: "along", relay: "instant" } } });
 const relayScript = (to: string, message: string) =>
   new MockLLMClient([callTools(["message_person", { to, message }]), say("Passed it on.")]);
 type ChatResult = Awaited<ReturnType<TestRuntime["chat"]>>;

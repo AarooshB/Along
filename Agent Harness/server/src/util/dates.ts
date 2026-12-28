@@ -80,3 +80,12 @@ export function timeInTimezone(now: Date, timeZone: string): string {
     hourCycle: "h23",
   }).format(now);
 }
+
+/** Wall-clock date and time in a timezone → the instant. A time skipped by daylight saving moves forward. */
+export function zonedToUtc(date: string, time: string, timeZone: string): Date {
+  const wanted = Date.parse(`${date}T${time}:00Z`);
+  const shown = (at: number) => Date.parse(`${dateInTimezone(new Date(at), timeZone)}T${timeInTimezone(new Date(at), timeZone)}:00Z`);
+  let at = wanted - (shown(wanted) - wanted);
+  at -= shown(at) - wanted;
+  return new Date(at);
+}

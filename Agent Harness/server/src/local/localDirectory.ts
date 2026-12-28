@@ -87,6 +87,11 @@ export class LocalDirectory implements IdentityService, EmployeeDirectory {
       .run(phone, contact.companyId, contact.employeeId ?? null, contact.userId ?? null);
   }
 
+  /** Drops every phone link, so only the numbers added next can be texted or recognised. */
+  clearContacts(): void {
+    this.db.prepare(`DELETE FROM phone_contacts`).run();
+  }
+
   /** Company of a known user id (sync; used when applying contact overrides at startup). */
   userCompany(userId: string): string | undefined {
     const row = this.db.prepare(`SELECT company_id FROM users WHERE user_id = ?`).get(userId) as { company_id: string } | undefined;

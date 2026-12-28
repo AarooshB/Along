@@ -22,7 +22,7 @@ function start(replies: string[] = [], relay: "pending" | "instant" = "pending")
   const queue: (Understanding | null)[] = [];
   seen = [];
   rt = testRuntime(new MockLLMClient(replies.map((r) => say(r))), {
-    config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", apiKey: undefined, wakeWord: "along", relay } },
+    config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", contactsOnly: false, apiKey: undefined, wakeWord: "along", relay } },
     interpreter: { interpret: async (input) => { seen.push(input); return queue.shift() ?? null; } },
   });
   return async (sender: string, text: string, acts?: Act[], extra: { topic?: Understanding["topic"]; messageId?: string } = {}): Promise<ImessageOutcome> => {

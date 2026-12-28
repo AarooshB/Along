@@ -83,6 +83,14 @@ export class LongTermMemory {
     if (this.auto) this.consolidator.schedule(actor.companyId);
   }
 
+  /** A message the assistant sent into someone's own chat without being texted first. */
+  recordSent(input: { actor: Actor; channel: string; conversationId: string; messageId: string; text: string }): void {
+    this.transcript.record(input.actor.companyId, {
+      channel: input.channel, conversationId: input.conversationId, chatType: "dm", audience: audienceOf("dm", input.actor),
+      messageId: input.messageId, senderKind: "assistant", senderName: ASSISTANT_NAME, text: input.text, sentAt: this.clock().toISOString(),
+    });
+  }
+
   consolidate(companyId: string) {
     return this.consolidator.run(companyId);
   }

@@ -28,6 +28,19 @@ export interface HarnessRelay {
   download?(attachment: HarnessAttachment, signal: AbortSignal, sender?: string): Promise<OutboundFile>;
 }
 
+/** A message that isn't a reply (a reminder), to a person or into a group. */
+export interface OutboxMessage {
+  readonly id: number;
+  readonly text: string;
+  readonly toPhone?: string;
+  readonly toConversation?: string;
+}
+
+export interface HarnessOutbox {
+  claimOutbox(signal: AbortSignal): Promise<OutboxMessage[]>;
+  reportOutbox(id: number, status: "accepted" | "failed" | "uncertain" | "retry", signal: AbortSignal): Promise<void>;
+}
+
 const MAX_ATTACHMENTS = 5;
 const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 const ATTACHMENT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -44,7 +57,8 @@ function parseAttachments(value: unknown): HarnessAttachment[] {
 }
 
 const E164 = /^\+[1-9]\d{6,14}$/;
-const MAX_OUTBOUND = 5;
+/** One message to the whole team is one per person. */
+const MAX_OUTBOUND = 100;
 
 function parseOutbound(value: unknown): HarnessOutbound[] {
   if (!Array.isArray(value)) return [];
@@ -69,7 +83,7 @@ class RetryableRelayError extends Error {}
 /** The manager is processing a turn and the receipt must remain eligible for redelivery. */
 export class ManagerTurnPendingError extends Error {}
 
-export class HttpHarnessRelay implements HarnessRelay {
+export class HttpHarnessRelay implements HarnessRelay, HarnessOutbox {
   private readonly endpoint: string;
   private readonly baseUrl: string;
   private readonly apiKey: string | undefined;
@@ -124,6 +138,38 @@ export class HttpHarnessRelay implements HarnessRelay {
     return { name: attachment.name, mimeType: attachment.mimeType, bytes };
   }
 
+  async claimOutbox(signal: AbortSignal): Promise<OutboxMessage[]> {
+    const { messages } = await this.outboxCall("claim", {}, signal) as { messages?: unknown };
+    return (Array.isArray(messages) ? messages : []).flatMap((item) => {
+      const { id, text, toPhone, toConversation } = (item ?? {}) as Record<string, unknown>;
+      if (typeof id !== "number" || typeof text !== "string" || !text.trim()) return [];
+      return [{
+        id, text,
+        ...(typeof toPhone === "string" && E164.test(toPhone) ? { toPhone } : {}),
+        ...(typeof toConversation === "string" ? { toConversation } : {}),
+      }];
+    });
+  }
+
+  async reportOutbox(id: number, status: "accepted" | "failed" | "uncertain" | "retry", signal: AbortSignal): Promise<void> {
+    await this.outboxCall(`${id}/result`, { status }, signal);
+  }
+
+  private async outboxCall(path: string, body: object, signal: AbortSignal): Promise<object> {
+    const response = await this.request(`${this.baseUrl}/api/channels/imessage/outbox/${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...this.authHeaders() },
+      redirect: "error",
+      signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`The harness outbox is unavailable (HTTP ${response.status}).`);
+    }
+    return (await response.json() ?? {}) as object;
+  }
+
   async relay(message: NormalizedMessage, signal: AbortSignal): Promise<string | HarnessReply | null> {
     const body = JSON.stringify({
       conversationId: message.conversationId,
@@ -132,6 +178,7 @@ export class HttpHarnessRelay implements HarnessRelay {
       text: message.text,
       sentAt: message.timestamp,
       ...(this.mode === "harness" ? { chatType: message.chatType ?? "dm" } : {}),
+      ...(message.provider === "whatsapp" ? { channel: "whatsapp" } : {}),
     });
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]);
     if (this.mode !== "agenttest1") return this.relayOnce(body, deadline);

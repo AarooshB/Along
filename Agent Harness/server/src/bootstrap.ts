@@ -32,6 +32,8 @@ import { focusTicketTools } from "./tools/ticketTools";
 import { ImessageGateway } from "./channels/imessageGateway";
 import { SqliteStaffTextStore, type StaffTextStore } from "./channels/staffTexts";
 import { SqlitePendingRelayStore } from "./channels/pendingRelays";
+import { OutboxStore } from "./channels/outbox";
+import { Reminders } from "./reminders/service";
 import { PeopleMessenger } from "./channels/messenger";
 import { RequestStore } from "./channels/requests";
 import { parseAccessLevels } from "./access/levels";
@@ -155,6 +157,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     clock,
     useModel: config.scheduleIntake.useModel,
   });
+  if (!overrides.managerOnly && config.imessage.contactsOnly) local.directory.clearContacts();
   if (!overrides.managerOnly) applyContactOverrides(local.directory, config.imessage.contacts);
   const staffTexts = new SqliteStaffTextStore(db, clock);
   for (const { companyId, employeeId, level } of parseAccessLevels(config.accessLevels)) local.directory.setLevel(companyId, employeeId, level);
@@ -174,6 +177,13 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     revokeTimeOff: services.employees === local.directory
       ? (companyId, employeeId, date) => local.directory.revokeTimeOff(companyId, employeeId, date) : undefined,
   });
+  // Reminders need a channel that can text first; elsewhere "remind me" stays a task.
+  const reminders = config.imessage.relay === "instant" && !overrides.managerOnly
+    ? new Reminders({
+        outbox: new OutboxStore(db, clock), messenger, clock, timezoneOf,
+        phoneFor: (companyId, employeeId) => services.identities.phoneFor?.(companyId, { employeeId }),
+      })
+    : undefined;
   const memory = config.memory.enabled
     ? new LongTermMemory({
         db,
@@ -251,6 +261,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     staffTexts,
     memory,
     messenger,
+    reminders,
     registry,
     db,
     interpreter: overrides.interpreter !== undefined ? overrides.interpreter ?? undefined

@@ -32,7 +32,9 @@ export class InteractionEngine {
 
     const key = JSON.stringify([incoming.message.provider, incoming.message.conversationId]);
     const previous = this.pending.get(key) ?? Promise.resolve();
-    const turn = previous.then(() => this.respond(incoming)).catch(() => {
+    const turn = previous.then(() => this.respond(incoming)).then(() => {
+      if (!this.shutdown.signal.aborted) incoming.done?.();
+    }).catch(() => {
       this.log("Could not process a conversation turn. Check that the SQLite database is writable.");
     });
     this.pending.set(key, turn);
@@ -61,7 +63,7 @@ export class InteractionEngine {
     const { message } = incoming;
     const { signal } = this.shutdown;
     const managerMode = this.replyMode.mode === "agenttest1";
-    if (signal.aborted || !this.store.recordInbound(message, managerMode)) return;
+    if (signal.aborted || !this.store.recordInbound(message, managerMode || !!incoming.done)) return;
 
     let text = `Echo: ${message.text}`;
     let attachments: readonly HarnessAttachment[] = [];

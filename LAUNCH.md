@@ -6,6 +6,7 @@
 ```bash
 ./launch.sh <branch>               # manager mode: text the Photon number as the manager
 ./launch.sh <branch> staff         # staff iMessage channel (DMs + group chats)
+./launch.sh whatsapp whatsapp      # the same over WhatsApp (GREEN-API); see Agent Harness/docs/whatsapp.md
 ./launch.sh <branch> playground    # browser playground at http://localhost:5173, no Photon
 
 ./launch.sh status                 # what's running, from which folder

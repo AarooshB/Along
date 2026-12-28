@@ -67,6 +67,9 @@ const SHOWED_TASKS = /\b(You|The team|\p{Lu}[\p{L}'-]*) (?:have|has) (?:no|\d+)(
 
 /** "wait, actually", "scratch that": something said before is being changed. */
 const REVERSAL = /\b(?:actually|scratch that|never ?mind|nvm|(?:changed?|changing) my mind|on second thought|wait|take (?:that|it) back|turns out|after all|cancel|undo|revoke)\b/i;
+/** "who sent that", right after someone's message or reminder arrived. */
+const WHO_SENT = /\bwho(?:['’]?s)?\b.{0,12}\b(?:sen[dt]|said|wrote|asked|from|was|is)\b.{0,12}(?:\b(?:that|this|it)\b|$)/i;
+const CAME_FROM = /(?:^|\n)(?:Reminder from ([\p{L}'-]+):|([\p{L}'-]+) (?:says|asks): )/u;
 const TELLING = /\b(?:tell|let|text|message|remind|inform|ask)\b/i;
 const WHEN_CAN = /\b(?:when|what (?:days?|hours|times?))\s+(?:(?:can|could)\b.{0,30}\bwork|(?:is|are|am)\b.{0,30}\b(?:free|available))\b|\bavailability\b/i;
 const WHO_OFF = /\b(?:who(?:['’]?s|\s+is|\s+has|\s+all)?|any(?:one|body)|is|does|has|when(?:['’]?s| is)?)\b.{0,40}\b(?:off|on (?:vacation|leave|pto))\b/i;
@@ -83,6 +86,8 @@ export class Actions {
     if (ctx.only && TO_EVERYONE.test(ctx.text)) return this.tellEveryone(act, ctx);
     // "am I working friday", "is maya on wednesday": the saved schedule knows, whatever the text was read as.
     if (ctx.only && ["other", "ask_person", "check_messages", "list_tasks"].includes(act.intent) && this.asksWhoWorks(ctx)) return this.readSchedule(ctx);
+    const sender = ctx.only && WHO_SENT.test(ctx.text) ? CAME_FROM.exec(ctx.replies.at(-1) ?? "") : null;
+    if (sender) return reply(`That was from ${sender[1] ?? sender[2]}.`);
     switch (act.intent) {
       case "pass_message": return this.passMessage(act, ctx);
       case "ask_person": return this.askPerson(act, ctx);

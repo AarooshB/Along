@@ -48,7 +48,8 @@ Each branch has its own folder (a git worktree). **Edit and commit in the folder
 | `harness-draft2` | Natural manager texting, web research and utility tools |
 | `business_integrations` | Documents, files, spreadsheets, mock email, restricted browser, approval-gated pipeline |
 | `reliability-autonomy` | Reliability and autonomy work (39/40 held-out), files sent to the iPhone as attachments |
-| `haiku` | **Latest.** Runs on Claude Haiku 5.5 (or the local model), plus fixes from two realistic weeks of texts |
+| `whatsapp` | **Latest.** WhatsApp through GREEN-API next to iMessage, messages sent first, timed reminders |
+| `haiku` | Runs on Claude Haiku 5.5 (or the local model), plus fixes from two realistic weeks of texts |
 | `full-optimization` | Understands each text before acting, questions and answers between people, access levels, better memory |
 
 Other GitHub branches (`along-evals`, `milestone-t-tickets`, `codex/interaction-interface`) are separate
@@ -137,3 +138,8 @@ Each project has its own guide. Follow it when you edit:
   over (a yes moves it), "when can Maya work" and "who's off Friday", only the message itself is passed on, and the assistant knows
   what it just delivered. Known gaps: no hand edits to a schedule ("swap Maya and Lucas"), and a "from now on" availability text is
   only read for 28 days. Try `bench/live-channel/week.json` and `week-2.json` and read the transcripts: they have few automatic checks.
+- 2026-12-28: `whatsapp` (from `haiku`). `./launch.sh whatsapp whatsapp` runs the staff channel over WhatsApp with GREEN-API (polling, no
+  webhook). Settings and the three testers' numbers are in `.along-env/whatsapp.env`, read on every launch. It has its own database
+  (`server/data/whatsapp.db`). Messages between people arrive right away and one-time reminders go out on their own; Photon keeps
+  its old behaviour. Setup, limits and the live checklist: `Agent Harness/docs/whatsapp.md`. The launch.sh change is ported to `Along/launch.sh`.
+  Tested with a pretend GREEN-API only. **Send no live WhatsApp message until the owner says testing may start.**

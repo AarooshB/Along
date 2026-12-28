@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Along launcher: run any branch of the Along repo, texting through Photon.
 #
-#   ./launch.sh <branch> [manager|staff|playground]   start that branch (default mode: manager)
+#   ./launch.sh <branch> [manager|staff|whatsapp|playground]   start that branch (default mode: manager)
 #   ./launch.sh status                                 what is running, and from which folder
 #   ./launch.sh logs [solver|agent|listener|web]       follow a log
 #   ./launch.sh stop                                   stop everything this script started
@@ -10,6 +10,7 @@
 # Modes
 #   manager     you text the Photon number as the manager (business tools, tasks, schedules)
 #   staff       staff iMessage channel: DMs + group chats from mapped phones (IMESSAGE_CONTACTS)
+#   whatsapp    like staff, over WhatsApp (GREEN-API) instead of Photon; settings in .along-env/whatsapp.env
 #   playground  browser playground only (http://localhost:5173), no Photon
 #
 # Keys live once in .along-env/ (private, chmod 600) and are copied into a branch's folder
@@ -87,7 +88,7 @@ node24() { # run a command with Node >= 24 (the Interaction Interface needs it)
 
 case "${1:-}" in
   ""|-h|--help|help)
-    sed -n '2,19p' "$HERE/$(basename "$0")" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    sed -n '2,20p' "$HERE/$(basename "$0")" | sed 's/^# \{0,1\}//'; exit 0 ;;
   stop)
     say "Stopping"; stop_all; exit 0 ;;
   status)
@@ -109,7 +110,7 @@ esac
 
 BRANCH=$1
 MODE=${2:-manager}
-case "$MODE" in manager|staff|playground) ;; *) die "Mode must be manager, staff or playground (got '$MODE')." ;; esac
+case "$MODE" in manager|staff|whatsapp|playground) ;; *) die "Mode must be manager, staff, whatsapp or playground (got '$MODE')." ;; esac
 [ -d "$REPO/.git" ] || die "Expected the Along git repo at $REPO"
 mkdir -p "$LOGS"
 
@@ -142,6 +143,29 @@ if [ -d "$II" ] && [ ! -f "$II/.env" ]; then
   cp "$ENVS/interaction-interface.env" "$II/.env"; ok "copied Photon keys"
 fi
 PORT=$(env_value "$AH/.env" PORT); PORT=${PORT:-3001}
+
+# WhatsApp settings are read fresh on every launch, and checked before anything running is stopped.
+WA="$ENVS/whatsapp.env"
+if [ "$MODE" = whatsapp ]; then
+  [ -f "$II/src/whatsapp.ts" ] || die "This branch has no WhatsApp support. Try: ./launch.sh whatsapp whatsapp"
+  [ -f "$WA" ] || { cp "$II/whatsapp.env.example" "$WA"; die "Created $WA. Fill it in, then run this again."; }
+  for k in GREEN_API_URL GREEN_API_INSTANCE_ID GREEN_API_TOKEN; do
+    [ -n "$(env_value "$WA" $k | tr -d '[:space:]')" ] || die "$k is empty in $WA. Fill it in, save, and run this again."
+  done
+  CONTACTS=$(env_value "$WA" WHATSAPP_CONTACTS)
+  if [ -z "$CONTACTS" ]; then
+    for pair in WHATSAPP_MANAGER_PHONE=crunch-manager WHATSAPP_EMPLOYEE_1_PHONE=crunch-employee WHATSAPP_EMPLOYEE_2_PHONE=crunch-tutor/ct-t2; do
+      phone=$(env_value "$WA" "${pair%%=*}" | tr -d ' ().-')
+      [ -n "$phone" ] || { warn "${pair%%=*} is empty, so that person can't text yet"; continue; }
+      CONTACTS="${CONTACTS:+$CONTACTS,}$phone=${pair#*=}"
+    done
+  fi
+  PHONES=$(printf '%s' "$CONTACTS" | tr ',' '\n' | sed 's/=.*//; s/[[:space:]]//g' | paste -sd, -)
+  [ -n "$PHONES" ] || die "Add at least one phone number in $WA."
+  printf '%s' "$PHONES" | tr ',' '\n' | grep -qvE '^\+[1-9][0-9]{7,14}$' && die "Phone numbers in $WA need the country code, like +13105550101."
+  [ -z "$(printf '%s' "$PHONES" | tr ',' '\n' | sort | uniq -d)" ] || die "Two people in $WA have the same phone number."
+  ok "WhatsApp settings ($(printf '%s' "$PHONES" | tr ',' '\n' | grep -c .) people)"
+fi
 
 # ── 3. Dependencies, installed only when missing ──
 [ -d "$AH/node_modules" ] || { say "Installing harness packages"; (cd "$AH" && npm ci --no-audit --no-fund >/dev/null); ok "harness packages"; }
@@ -194,6 +218,15 @@ case "$MODE" in
     BIZTOKEN=$(env_value "$AH/.env" BUSINESS_API_TOKEN)
     [ -n "$BIZTOKEN" ] && LISTENER_ENV+=("BUSINESS_API_TOKEN=$BIZTOKEN")
     ;;
+  whatsapp)
+    KEY=$(env_value "$AH/.env" CHANNEL_API_KEY)
+    if [ -z "$KEY" ]; then KEY=$(openssl rand -hex 16); printf '\nCHANNEL_API_KEY=%s\n' "$KEY" >>"$AH/.env"; ok "created CHANNEL_API_KEY"; fi
+    # Its own database, and only these people's numbers: this channel can text first, and the demo data has made-up numbers.
+    AGENT=(env "IMESSAGE_CONTACTS=$CONTACTS" IMESSAGE_CONTACTS_ONLY=true IMESSAGE_RELAY=instant DB_PATH=server/data/whatsapp.db npm run dev:server)
+    LISTENER_ENV=(MESSAGING_PROVIDER=whatsapp "HARNESS_URL=http://127.0.0.1:$PORT" "HARNESS_API_KEY=$KEY" "ALLOWED_PHONE_NUMBERS=$PHONES")
+    BIZTOKEN=$(env_value "$AH/.env" BUSINESS_API_TOKEN)
+    [ -n "$BIZTOKEN" ] && LISTENER_ENV+=("BUSINESS_API_TOKEN=$BIZTOKEN")
+    ;;
   playground)
     AGENT=(npm run dev)
     ;;
@@ -205,10 +238,13 @@ wait_for "agent on :$PORT" 90 port_up "$PORT" || die "Agent didn't start: ./laun
 
 if [ "$MODE" != playground ]; then
   [ -d "$II" ] || die "This branch has no 'Interaction Interface' folder, so it can't connect to Photon."
-  start_bg listener "$II" env "${LISTENER_ENV[@]}" bash -c "$(declare -f node24); node24 node --env-file-if-exists=.env src/main.ts"
-  listener_ready() { grep -q "authenticated" "$LOGS/listener.log" 2>/dev/null; }
-  if wait_for "Photon connected" 90 listener_ready; then :; else
-    tail -5 "$LOGS/listener.log" | sed 's/^/    /'; die "Photon listener didn't connect: ./launch.sh logs listener"
+  # The GREEN-API token is read from its file by node, so it never shows up in the process list.
+  ENV_FILE=(--env-file-if-exists=.env); APP=Photon; READY="authenticated"
+  if [ "$MODE" = whatsapp ]; then ENV_FILE=("--env-file=$WA"); APP=WhatsApp; READY="WhatsApp connected"; fi
+  start_bg listener "$II" env "${LISTENER_ENV[@]}" bash -c "$(declare -f node24)"'; node24 node "$@" src/main.ts' listener "${ENV_FILE[@]}"
+  listener_ready() { grep -q "$READY" "$LOGS/listener.log" 2>/dev/null; }
+  if wait_for "$APP connected" 90 listener_ready; then :; else
+    tail -5 "$LOGS/listener.log" | sed 's/^/    /'; die "$APP listener didn't connect: ./launch.sh logs listener"
   fi
 fi
 
@@ -217,6 +253,7 @@ say "Ready."
 case "$MODE" in
   manager)    echo "  Text your Photon number from the manager iPhone." ;;
   staff)      echo "  Text the Photon number from a phone listed in IMESSAGE_CONTACTS (DMs or the staff group)." ;;
+  whatsapp)   echo "  Text Along's WhatsApp number from a phone in .along-env/whatsapp.env, or add it to a group." ;;
   playground) echo "  Open http://localhost:5173" ;;
 esac
 echo "  ./launch.sh status | logs agent | stop"

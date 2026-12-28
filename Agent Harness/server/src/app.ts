@@ -74,7 +74,7 @@ export function createApp(rt: Runtime) {
       // Channel routes (inbound text, artifact download) are a trusted server-to-server path: the
       // listener proves itself to this middleware with the business token header and to the route with
       // the channel key. The browser playground uses the Authorization bearer instead.
-      const usesChannelKey = !!rt.config.imessage.apiKey && /^\/channels\/imessage\/(inbound|artifacts\/[^/]+)\/?$/i.test(req.path);
+      const usesChannelKey = !!rt.config.imessage.apiKey && /^\/channels\/imessage\/(inbound|artifacts\/[^/]+|outbox\/claim|outbox\/\d+\/result)\/?$/i.test(req.path);
       const supplied = usesChannelKey ? req.header("x-along-business-token")
         : /^Bearer ([^\s]+)$/i.exec(req.header("authorization") ?? "")?.[1];
       if (!matchesSecret(supplied, key)) {
@@ -353,6 +353,28 @@ export function createApp(rt: Runtime) {
       return;
     }
     await inbound(req, res);
+  });
+
+  // Messages the assistant sends on its own (reminders). The listener claims what is due and reports each result.
+  // POST /api/channels/imessage/outbox/claim        200: { messages: [{ id, text, toPhone? , toConversation? }] }
+  // POST /api/channels/imessage/outbox/:id/result   body: { status: "accepted" | "failed" | "uncertain" | "retry" }
+  // Always needs the channel key: the answer holds people's numbers.
+  const channelOnly = (req: Request, res: Response): boolean => {
+    const key = rt.config.imessage.apiKey;
+    if (key && bearerMatches(req.header("authorization"), key)) return true;
+    res.status(401).json({ error: "Missing or wrong channel API key." });
+    return false;
+  };
+  app.post("/api/channels/imessage/outbox/claim", async (req, res) => {
+    if (channelOnly(req, res)) res.json({ messages: await rt.imessage.outbox() });
+  });
+  app.post("/api/channels/imessage/outbox/:id/result", async (req, res) => {
+    if (!channelOnly(req, res)) return;
+    const status = z.enum(["accepted", "failed", "uncertain", "retry"]).safeParse(req.body?.status);
+    const id = Number(req.params.id);
+    if (!status.success || !Number.isInteger(id)) return void res.status(400).json({ error: "Unknown result." });
+    await rt.imessage.outboxResult(id, status.data);
+    res.json({ ok: true });
   });
 
   // GET /api/channels/imessage/artifacts/:id?sender=+1...   (called by the Photon Interaction Engine)

@@ -29,6 +29,8 @@ import type { AgentHarness } from "../harness/agent";
 import type { AgentTurnResult } from "../harness/types";
 import { type Attachment, turnAttachments } from "../business/attachments";
 import { type Outbound, turnRelays } from "./relays";
+import { type DueMessage, type Reminders } from "../reminders/service";
+import type { SendReport } from "./outbox";
 import { contextOf, firstName, renderRelay, type PeopleMessenger } from "./messenger";
 import type { PendingRelay } from "./pendingRelays";
 import { isSimpleAcknowledgement } from "../harness/toolSelection";
@@ -58,6 +60,8 @@ export const imessageInboundSchema = z.strictObject({
   text: z.string().trim().min(1).max(4000),
   sentAt: z.string().refine((s) => !Number.isNaN(Date.parse(s)), "sentAt must be an ISO timestamp").optional(),
   chatType: z.enum(["dm", "group"]).default("dm"),
+  /** Which app the text came through. Same people, rules and tools on each. */
+  channel: z.enum(["imessage", "whatsapp"]).default("imessage"),
 });
 
 export type ImessageInbound = z.input<typeof imessageInboundSchema>;
@@ -98,6 +102,8 @@ export interface ImessageGatewayOptions {
   memory?: LongTermMemory;
   /** Messages and questions between people. */
   messenger: PeopleMessenger;
+  /** Timed reminders. Absent on a channel that can only reply. */
+  reminders?: Reminders;
   registry: ToolRegistry;
   db: DB;
   /** Reads each direct text before anything acts on it. Without it (or when it fails) keyword routing decides. */
@@ -184,13 +190,16 @@ export class ImessageGateway {
       const own = (outcome.reply ?? "").split("\n").filter((line) => !delivered.includes(line.trim())).join("\n").trim();
       outcome.reply = [own, delivered.join("\n")].filter(Boolean).join("\n\n");
     }
+    if (msg.channel === "whatsapp" && !outcome.turn?.failed) {
+      for (const [i, o] of (outcome.outbound ?? []).entries()) await this.noteSent(o.toPhone, o.text, `${msg.messageId}:${i}`);
+    }
     // A failed turn is not kept, so sending the text again can still work.
     if (!outcome.turn?.failed) this.remember(actor.companyId, replayKey, outcome);
     if (this.opts.memory) {
       try {
         this.opts.memory.recordExchange({
           actor,
-          channel: "imessage",
+          channel: msg.channel,
           conversationId: msg.conversationId,
           chatType: msg.chatType,
           messageId: msg.messageId,
@@ -203,6 +212,35 @@ export class ImessageGateway {
       }
     }
     return outcome;
+  }
+
+  /** Messages the channel should send now without being texted first. */
+  async outbox(): Promise<DueMessage[]> {
+    return this.opts.reminders ? this.opts.reminders.due() : [];
+  }
+
+  async outboxResult(id: number, result: SendReport): Promise<void> {
+    const item = this.opts.reminders?.settle(id, result);
+    if (!item || item.status !== "sent") return;
+    const phone = item.employeeId ? this.opts.identities.phoneFor?.(item.companyId, { employeeId: item.employeeId }) : undefined;
+    if (phone) await this.noteSent(phone, item.text, `outbox:${item.id}`);
+  }
+
+  /**
+   * A message sent into someone's own chat is part of that conversation, so "what was that about?" or "done"
+   * makes sense afterwards. WhatsApp chats are named by the person's number, so the chat is known in advance.
+   */
+  private async noteSent(phone: string, text: string, id: string): Promise<void> {
+    const to = await this.opts.identities.resolvePhone?.(phone);
+    if (!to) return;
+    const conversationId = `whatsapp:${phone}`;
+    this.opts.harness.sessions.append({ companyId: to.companyId, userId: to.userId, sessionId: `imessage:${conversationId}` },
+      [{ role: "user", content: "(A message was sent to me.)" }, { role: "assistant", content: text }]);
+    try {
+      this.opts.memory?.recordSent({ actor: to, channel: "whatsapp", conversationId, messageId: `sent:${id}:${phone}`, text });
+    } catch (err) {
+      this.log(`memory: could not save a sent message: ${String(err)}`);
+    }
   }
 
   private replay(companyId: string, key: string): ImessageOutcome | undefined {
@@ -236,6 +274,18 @@ export class ImessageGateway {
     if (command && managerDm) {
       const decided = await this.approve(command, msg, actor);
       if (decided) return { reply: decided, route: "understood", sender };
+    }
+    if (this.opts.reminders && addressed) {
+      const set = await this.opts.reminders.handle({ actor, text, messageId: msg.messageId, conversationId: msg.conversationId, chatType: msg.chatType });
+      if (set) {
+        this.opts.harness.sessions.append({ companyId: actor.companyId, userId: actor.userId, sessionId: `imessage:${msg.conversationId}` },
+          [{ role: "user", content: msg.text }, { role: "assistant", content: set.reply }]);
+        if (!set.rest) return { reply: set.reply, route: "understood", sender };
+        const other = await this.route({ ...msg, text: set.rest }, handle, actor, held);
+        // The reminder is set either way, so a failure in the rest must not read as "nothing happened".
+        const reply = [set.reply, other.turn?.failed ? TROUBLE_REPLY : other.reply].filter(Boolean).join("\n\n");
+        return { ...other, reply, ...(other.turn ? { turn: { ...other.turn, failed: false } } : {}) };
+      }
     }
     if (msg.chatType === "dm" && this.opts.interpreter && (!command || managerDm)) {
       const understood = await this.understand(msg, actor, sender, sentAt, held);
@@ -412,7 +462,7 @@ export class ImessageGateway {
     if (understoodOtherwise && !reading.constraints.some((c) => c.status === "apply")) return undefined;
 
     const { duplicate } = this.opts.staffTexts.record(actor.companyId, {
-      channel: "imessage",
+      channel: msg.channel,
       conversationId: msg.conversationId,
       messageId: msg.messageId,
       employeeId: speaker.id,

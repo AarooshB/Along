@@ -20,6 +20,8 @@ export interface IncomingMessage {
   /** False when the connection is known closed before any send attempt. */
   canSend?(): boolean;
   send(text: string): Promise<SendResult>;
+  /** Called once the text is fully dealt with. A provider that has it offers unfinished texts again after a restart. */
+  done?(): void;
   /** Sends a file into the same conversation. Absent when the provider cannot send files. */
   sendFile?(file: OutboundFile): Promise<SendResult["status"]>;
   /** Sends a message to another person (their own thread), by E.164 handle. Absent when unsupported. */

@@ -50,6 +50,8 @@ export const config = {
    */
   imessage: {
     contacts: env.IMESSAGE_CONTACTS ?? "",
+    /** Forget every number that isn't in IMESSAGE_CONTACTS (the seeds hold made-up ones). Needed on a channel that can text first. */
+    contactsOnly: bool(env.IMESSAGE_CONTACTS_ONLY, false),
     apiKey: env.CHANNEL_API_KEY || undefined,
     wakeWord: env.IMESSAGE_WAKE_WORD?.trim() || "along",
     /**

@@ -156,6 +156,29 @@ function migrate(db: DB): void {
     );
     CREATE INDEX IF NOT EXISTS person_requests_people ON person_requests (company_id, to_employee_id, from_employee_id);
 
+    -- Messages the assistant sends on its own at a set time (channels/outbox.ts).
+    CREATE TABLE IF NOT EXISTS outbox (
+      id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+      company_id             TEXT NOT NULL,
+      to_employee_id         TEXT,
+      to_conversation_id     TEXT,
+      to_name                TEXT NOT NULL,
+      text                   TEXT NOT NULL,
+      send_at                TEXT NOT NULL,
+      status                 TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled', 'sending', 'sent', 'failed', 'uncertain', 'cancelled')),
+      attempts               INTEGER NOT NULL DEFAULT 0,
+      claimed_at             TEXT,
+      retry_at               TEXT,
+      settled_at             TEXT,
+      created_by_user_id     TEXT NOT NULL,
+      created_by_employee_id TEXT,
+      created_by_name        TEXT NOT NULL,
+      source_key             TEXT NOT NULL,
+      created_at             TEXT NOT NULL,
+      UNIQUE (company_id, source_key)
+    );
+    CREATE INDEX IF NOT EXISTS outbox_due ON outbox (status, send_at);
+
     -- Days off a manager approved. Merged into the roster, so every schedule run respects them.
     CREATE TABLE IF NOT EXISTS approved_time_off (
       company_id  TEXT NOT NULL,

@@ -224,6 +224,15 @@ test("polling recovers from dropped connections, rate limits and a relinked phon
   await r.stop();
 });
 
+test("an address that never answers says what to check", async () => {
+  const api = new FakeGreenApi();
+  api.answers.set("getWaSettings", [{ throws: "ETIMEDOUT" }, { throws: "ENOTFOUND" }]);
+  const r = run({ api });
+  await until(() => r.logs.includes("WhatsApp connected. Listening for texts."), "connected in the end");
+  assert.equal(r.logs.filter((l) => /didn't answer.*GREEN_API_URL.*Wi-Fi/.test(l)).length, 2);
+  await r.stop();
+});
+
 test("a send is repeated only when it certainly did not go out", async () => {
   for (const [answers, attempts] of [
     [[{ status: 429 }, { throws: "ENOTFOUND" }], 3], [[{ status: 502 }], 1], [[{ throws: "ECONNRESET" }], 1], [[{ status: 466 }], 1], [[{ status: 400 }], 1],

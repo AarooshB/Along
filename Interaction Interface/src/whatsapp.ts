@@ -106,7 +106,9 @@ export class WhatsAppMessagingProvider implements MessagingProvider {
           if (error instanceof GreenApiError && error.kind === "credentials") {
             throw new WhatsAppConnectionError("GREEN-API rejected the credentials. Check GREEN_API_URL, GREEN_API_INSTANCE_ID and GREEN_API_TOKEN.");
           }
-          this.log(`${error instanceof GreenApiError ? error.message : "Could not process a WhatsApp notification."} Retrying in ${retryMs / 1000}s.`);
+          const silent = !this.account.state && error instanceof GreenApiError && (error.kind === "unclear" || error.kind === "unreachable");
+          this.log(`${silent ? "GREEN-API didn't answer. Check that GREEN_API_URL is the apiUrl shown in the console, and that this Wi-Fi allows it."
+            : error instanceof GreenApiError ? error.message : "Could not process a WhatsApp notification."} Retrying in ${retryMs / 1000}s.`);
           // A refused call often means the phone was unlinked: look at the account again before polling.
           if (error instanceof GreenApiError && error.kind === "refused") this.account = { state: "" };
           await pause(retryMs, signal);

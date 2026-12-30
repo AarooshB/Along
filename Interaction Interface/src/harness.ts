@@ -162,6 +162,15 @@ export class HttpHarnessRelay implements HarnessRelay, HarnessOutbox {
     return { name: attachment.name, mimeType: attachment.mimeType, bytes: Buffer.concat(chunks, size) };
   }
 
+  async telegramTeam(command: object, signal: AbortSignal): Promise<{ reply: string; contacts: [string, string][] }> {
+    const response = await this.request(this.baseUrl + "/api/channels/imessage/team", {
+      method: "POST", headers: { "content-type": "application/json", ...this.authHeaders() },
+      redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]), body: JSON.stringify(command),
+    });
+    if (!response.ok) throw new Error("Team connection unavailable");
+    return await response.json() as { reply: string; contacts: [string, string][] };
+  }
+
   async claimOutbox(signal: AbortSignal, channel: OutboxChannel = "whatsapp"): Promise<OutboxMessage[]> {
     const { messages } = await this.outboxCall("claim", { channel }, signal) as { messages?: unknown };
     return (Array.isArray(messages) ? messages : []).flatMap((item) => {

@@ -70,3 +70,12 @@ The owner’s pilot uses `TELEGRAM_GROUP_MEMORY=company`. Tell staff before addi
 ### Telegram names for Crunch Tutor
 
 Set `TELEGRAM_ROSTER=crunch-tutor` in telegram.env. Map the verified owner to `crunch-manager` and each linked employee to a unique stable ID such as `staff-001` in TELEGRAM_CONTACTS. Never recycle IDs. On launch the listener looks up private Telegram display names for these IDs and prepares a private roster outside Git. Exact duplicate names stop startup. Refresh after profile changes by relaunching. Public guests stay separate. The business profile remains Crunch Tutor. New staff have no shift availability or hours assigned.
+
+### Quick staff onboarding
+
+1. In a private chat send `/onboard` (or `/join`). Accept the Telegram name or choose a recognizable name. Enter a job title, subjects or skills, regular availability in company time and maximum weekly hours. For example, `Mon-Fri 15-19; Sat 10-14`. Skip availability to stay off shift drafts.
+2. Check the preview. Send `save` or `/cancel`. Unfinished forms expire after 15 minutes or a listener restart. Existing linked staff can replace their own profiles through this flow. Access levels never change from a profile edit.
+3. A new person sends their single-use `/add CODE` privately to the manager. Verify the sender before entering it in the bot DM. It expires after 15 minutes. Ask them to send `/start` once approved.
+4. The manager can use `/team` to check membership and `/remove ID` to remove an employee added this way. Approved profiles persist in the private Telegram harness database. Removing access does not erase historical work records. Remove former staff from staff group chats separately.
+
+The Crunch Tutor pilot allows 30 people including the manager. Keep the owner configured in the private file. Use onboarding for all other employees. Only authorized staff groups share the staff workspace.

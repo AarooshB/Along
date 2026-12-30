@@ -15,7 +15,7 @@ import { WhatsAppStore } from "../../../Interaction Interface/src/whatsappStore.
 import { runOutbox } from "../../../Interaction Interface/src/outbox.ts";
 
 process.env.VITEST = "1";
-const { FIXED_NOW, testRuntime } = await import("../../server/tests/helpers.ts");
+const { FIXED_NOW, testRuntime, seedOf } = await import("../../server/tests/helpers.ts");
 const { config } = await import("../../server/src/config.ts");
 const { createApp } = await import("../../server/src/app.ts");
 const { MockLLMClient } = await import("../../server/src/llm/mockLlmClient.ts");
@@ -23,13 +23,19 @@ const act = (intent, person, text) => ({
   topic: "chat", acts: [{ intent, text, person, answer: text === "yes" ? "yes" : "none", task: "", change: "none", due: "" }],
 });
 
-async function fixture(t, channel, contacts) {
+async function fixture(t, channel, contacts, onboarding = false) {
   let now = +FIXED_NOW;
   const key = "fixture-only", businessToken = "fixture-business";
   const dir = mkdtempSync(join(tmpdir(), "along-transport-"));
+  const seed = structuredClone(seedOf("crunch-tutor"));
+  seed.employees = seed.employees.slice(0, 1);
+  seed.testUsers = seed.testUsers.slice(0, 1);
+  seed.accessLevels = { "ct-owner": "owner" };
+  seed.contacts = [];
   const rt = testRuntime(new MockLLMClient([]), {
+    ...(onboarding ? { companySeeds: [seed] } : {}),
     config: {
-      staffChannel: channel, dbPath: join(dir, "harness.sqlite"),
+      telegramRoster: onboarding ? "crunch-tutor" : undefined, staffChannel: channel, dbPath: join(dir, "harness.sqlite"),
       imessage: { ...config.imessage, contacts, contactsOnly: true, relay: "instant", apiKey: key },
       business: { ...config.business, enabled: true, email: "mock", browser: "fixture", apiToken: businessToken },
     },
@@ -190,3 +196,56 @@ for (const channel of ["imessage", "whatsapp"]) {
     assert.deepEqual(proactive, [[employee, 'Alex says: "bring milk"']]);
   });
 }
+
+test("Telegram onboarding from the real listener to a private, approved employee profile", async (t) => {
+  const f = await fixture(t, "telegram", "tg:411=crunch-manager", true);
+  const queue = [], replies = [];
+  const provider = new TelegramMessagingProvider({
+    connect: async () => ({ id: "123", username: "alongshop_bot", seesGroups: true, connectedAt: Date.now() - 5000 }),
+    updates: async (_, signal) => {
+      while (!queue.length) await wait(5, undefined, { signal });
+      return queue.splice(0);
+    },
+    send: async (to, text) => { replies.push({ to, text }); return { id: String(700 + replies.length), date: f.timestamp() }; },
+  }, f.store.telegramInbox(), { contacts: new Map([["411","crunch-manager"]]), groupIds: new Set(),
+    wakeWord: "along", team: f.relay }, () => {});
+  provider.onMessage(item => f.engine.receive(item));
+  const run = provider.start(f.controller.signal);
+  f.cleanup.push(() => run);
+  let seq = 0;
+  const send = async (id, text) => {
+    const n = replies.length;
+    queue.push({ update_id: ++seq, message: { from: { id, first_name: "Rishabh", is_bot: false },
+      chat: { type: "private", id }, message_id: seq, date: Math.floor(Date.now()/1000)+2, text } });
+    await f.until(() => replies.length > n, "missing reply to " + text);
+    assert.equal(replies.at(-1).to.chatId, String(id));
+    return replies.at(-1).text;
+  };
+  assert.match(await send(411,"How many employees do we have?"), /only person/);
+  assert.match(await send(422,"/onboard"), /Rishabh/);
+  assert.match(await send(422,"yes"), /job title/);
+  assert.match(await send(422,"Manager"), /non-management/);
+  await send(422,"Tutor");
+  await send(422,"Math, English");
+  assert.match(await send(422,"Mon-Fri 18-09"), /Try/);
+  await send(422,"Mon-Fri 15-19");
+  assert.match(await send(422,"20"), /max 20/);
+  const code = (await send(422,"save")).match(/\/add [A-F0-9]{10}/)[0];
+  assert.match(await send(422,code), /Only the linked manager/);
+  assert.match(await send(411,code), /Added Rishabh/);
+  assert.match(await send(411,code), /already used/);
+  assert.match(await send(422,"/start"), /Hi Rishabh/);
+  assert.match(await send(411,"Who's on my team?"), /2.*Rishabh/);
+  const emp = await f.rt.services.identities.resolvePhone("tg:422");
+  assert.equal(emp.role,"employee");
+  const people = await f.rt.services.employees.listEmployees(f.rt.serviceContext(emp));
+  assert.equal(people.find(p => p.name === "Rishabh").availability.length,5);
+  assert.doesNotMatch(JSON.stringify(await f.rt.services.companyProfile.getCompanyProfile(f.rt.serviceContext(emp))), /10 employees|8 tutors|Administrative Coordinator/);
+  assert.match(await send(411, "remind Rishabh in 2 minutes to unlock the door"), /Rishabh/);
+  f.advance(2);
+  const jobs = await f.relay.claimOutbox(f.controller.signal, "telegram");
+  assert.equal(jobs[0].toTelegramUserId,"422");
+  assert.match(await send(411, "/remove 422"), /Removed/);
+  assert.equal(await f.rt.services.identities.resolvePhone("tg:422"),null);
+  assert.match(await send(411,"Who's on my team?"), /only person/);
+});

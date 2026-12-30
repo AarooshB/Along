@@ -5,10 +5,12 @@ import { runOutbox } from "./outbox.ts";
 import { TELEGRAM_BATCH_SIZE, TelegramError, type TelegramAccount, type TelegramTarget, type TelegramTransport } from "./telegramApi.ts";
 import type { TelegramInbound, TelegramMembership, TelegramStore } from "./telegramStore.ts";
 
+import { Onboarding } from "./onboarding.ts";
 import type { AiProvider, ChatTurn } from "./ollama.ts";
 
 interface TelegramOptions {
   guest?: AiProvider;
+  team?: Pick<import("./harness.ts").HttpHarnessRelay, "telegramTeam">;
   contacts: ReadonlyMap<string, string>;
   groupIds: ReadonlySet<string>;
   wakeWord: string;
@@ -167,7 +169,7 @@ export class TelegramMessagingProvider implements MessagingProvider {
         this.guestHistory.delete(key);
         answer = "Cleared your demo history here.";
       } else if (!prompt || ["/start", "/help"].includes(prompt)) {
-        answer = "Hi! I’m Along. Ask me a question or tag me in a group. Public demo chats have no access to staff records or actions.";
+        answer = "Hi! I’m Along. Ask me a question or tag me in a group. Public demo chats have no access to staff records or actions." + (this.options.team && !group ? " Work at Crunch Tutor? Send /onboard." : "");
       } else {
         try {
           answer = (await ai.generate([...turns, question], signal)).slice(0, 4000);
@@ -182,6 +184,49 @@ export class TelegramMessagingProvider implements MessagingProvider {
         this.guestHistory.set(key, [...turns, question, { role: "assistant" as const, content: answer }].slice(-6));
       }
     }).catch(() => this.log("Telegram demo reply failed.")).finally(() => { this.waiting--; });
+  }
+
+  private onboarding = new Onboarding();
+  private dynamic = new Set<string>();
+
+  private async teamRequest(command: object, signal: AbortSignal) {
+    const result = await this.options.team!.telegramTeam(command, signal);
+    const contacts = new Map(this.options.contacts);
+    for (const id of this.dynamic) contacts.delete(id);
+    this.dynamic.clear();
+    for (const [id, account] of result.contacts) {
+      if (contacts.has(id)) continue;
+      contacts.set(id, account);
+      this.dynamic.add(id);
+    }
+    this.options.contacts = contacts;
+    return result.reply;
+  }
+
+  private async teamUpdate(raw: unknown, bot: TelegramAccount, signal: AbortSignal): Promise<boolean> {
+    if (!this.options.team) return false;
+    const src = telegramSource(raw, bot);
+    if (!src || src.group) return false;
+    const match = /^\/(onboard|join|add|remove|team|id)(?:@(\w+))?(?:\s+([a-z0-9_-]{1,32}))?$/i.exec(src.text);
+    if (match?.[2] && match[2].toLowerCase() !== bot.username.toLowerCase()) return false;
+    const op = match?.[1].toLowerCase(), sender = src.userId;
+    if (+src.date < Date.now() - 900000) return !!match;
+    const from = object(src.m.from);
+    const name = [from.first_name, from.last_name].filter(v => typeof v === "string").join(" ").trim();
+    const step = this.onboarding.read(sender, op ? "/" + op : src.text, name, this.options.contacts.get(sender) === "crunch-manager");
+    if (!step && !match) return false;
+    let answer: string;
+    try {
+      answer = step ? ("reply" in step ? step.reply : await this.teamRequest({ op: "join", sender, ...step.details }, signal))
+        : op === "id" ? "Your Telegram user ID is " + sender + "."
+        : await this.teamRequest({ op, sender, arg: match?.[3] ?? "" }, signal);
+      this.store.bindContacts(this.options.contacts, Math.ceil(Date.now() / 1000) * 1000);
+    } catch {
+      answer = "I couldn’t check team access. Please retry or ask the manager to check /team.";
+    }
+    try { await this.api.send({ chatId: sender }, answer.slice(0, 4096), signal); }
+    catch { this.log("Could not confirm Telegram team command."); }
+    return true;
   }
 
   private handler?: (incoming: IncomingMessage) => void;
@@ -210,6 +255,7 @@ export class TelegramMessagingProvider implements MessagingProvider {
         try {
           if (!bot) {
             const connected = await this.api.connect(signal);
+            if (this.options.team) await this.teamRequest({ op: "sync" }, signal);
             this.store.bindContacts(this.options.contacts, connected.connectedAt, {
               botId: connected.id, groupIds: this.options.groupIds,
             });
@@ -222,6 +268,10 @@ export class TelegramMessagingProvider implements MessagingProvider {
           for (const update of updates.sort((a, b) => a.update_id - b.update_id)) {
             if (signal.aborted) return;
             const fresh = update.update_id >= (this.store.offset() ?? 0);
+            if (fresh && this.options.team && await this.teamUpdate(update.message, bot, signal)) {
+              this.store.accept(bot.id, update.update_id);
+              continue;
+            }
             const item = this.store.inCurrentRoom(readTelegramMessage(update.message, bot, this.options));
             const change = membership(update.my_chat_member, bot, this.options);
             if (this.store.accept(bot.id, update.update_id, item, change) && item) pending.push(item);

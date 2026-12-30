@@ -14,6 +14,7 @@ const num = (v: string | undefined, d: number) => (v === undefined || v === "" ?
 export const config = {
   port: num(env.PORT, 3001),
   /** Set only by a dedicated staff listener. Disable every playground and testing-identity route. */
+  telegramRoster: env.TELEGRAM_ROSTER,
   staffChannel: env.STAFF_CHANNEL?.trim() || undefined,
   host: env.HARNESS_HOST || "127.0.0.1",
   /** Which model answers: the local one (ollama) or Claude (anthropic). */

@@ -31,6 +31,7 @@ function telegramSetup(log: Log): Setup {
   const harness = new HttpHarnessRelay(config.harnessUrl, config.harnessApiKey, undefined, undefined, "harness", config.businessToken);
   const store = new ConversationStore(config.databasePath, { keepContext: false });
   const provider = new TelegramMessagingProvider(new TelegramApi(config.token), store.telegramInbox(), {
+    team: process.env.TELEGRAM_ROSTER === "crunch-tutor" ? harness : undefined,
     guest: config.openDemo ? new OllamaProvider("qwen3.5:4b") : undefined,
     contacts: config.contacts, groupIds: config.groupIds, wakeWord: config.wakeWord,
     ...(config.contacts.size ? { outbox: harness } : {}),

@@ -247,6 +247,7 @@ export function createContextBuilder(opts: ContextBuilderOptions): ContextBuilde
     const facts = fitProfile(profileLines.join("\n"), room - reserve);
     const stable = [rulesText, facts].filter(Boolean).join("\n\n");
     const current = [clock];
+    if (team && chatType === "dm" && imessageId?.startsWith("telegram:")) team += " This live roster supersedes earlier headcounts and fictional team members in chat history.";
     if (team && payloadBytes(team) <= Math.min(1200, room - payloadBytes(facts))) current.push(team);
     if (waiting.length) {
       const lines = [`Questions between ${actor.displayName} and others (the record; don't guess beyond it):`];

@@ -318,7 +318,7 @@ case "$MODE" in
     ;;
   telegram)
     STAFF_ENV=("TELEGRAM_OPEN_DEMO=$TG_OPEN" STAFF_CHANNEL=telegram "IMESSAGE_CONTACTS=$CONTACTS" IMESSAGE_RELAY=instant "DB_PATH=server/data/telegram-$TG_BOT_ID.db")
-    if [ -n "$TG_ROSTER" ]; then STAFF_ENV+=("COMPANIES_DIR=$TG_ROSTER" ACCESS_LEVELS=); fi
+    if [ -n "$TG_ROSTER" ]; then STAFF_ENV+=("COMPANIES_DIR=$TG_ROSTER" TELEGRAM_ROSTER=crunch-tutor ACCESS_LEVELS=); fi
     LISTENER_ENV+=(MESSAGING_PROVIDER=telegram "TELEGRAM_OPEN_DEMO=$TG_OPEN")
     ;;
   playground)

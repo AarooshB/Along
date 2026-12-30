@@ -331,6 +331,14 @@ export class ImessageGateway {
     const room = msg.chatType === "group" ? this.groupRouting.read(msg.text) : undefined;
     const addressed = !room || room.addressed;
     const text = room?.text ?? msg.text;
+    if (!room && msg.channel === "telegram" && /^(?:(?:please |can you )?(?:show|list|name|tell me) (?:me )?(?:all )?(?:(?:my|our|the|current) )*(?:staff|team|employees|team members|roster)|who(?:['’]s| is| are|s) (?:on |in )?(?:my|our|the) (?:team|staff|employees|roster)|how many (?:staff|employees|people|team members|workers)(?: (?:do (?:we|i) (?:currently )?have|are there|are (?:in|on) (?:our|my|the) team|work (?:here|for me|at crunch tutor)|does (?:my company|our company|crunch tutor) have|are (?:in|at) (?:my company|our company|crunch tutor)))?(?: in total| right now| currently| at the moment)?|(?:what(?:['’]s| is) )?(?:our |my |the )?(?:team size|headcount|employee count))[?.! ]*$/i.test(text)) {
+      const team = await this.opts.messenger.team(actor);
+      const names = team.map(p => p.fullName).join(", ");
+      const reply = team.length === 1 && team[0].employeeId === actor.employeeId
+        ? "You’re the only person on the team, " + actor.displayName + ". No other employees are linked yet."
+        : "Team size including you: " + team.length + ". " + names;
+      return { reply, route: "understood", sender };
+    }
     if (!room && /^(?:next|more) messages[!.?]*$/i.test(text)) {
       return { reply: held.length ? null : "No more messages are waiting.", route: "understood", sender };
     }

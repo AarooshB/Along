@@ -120,6 +120,22 @@ export class LocalDirectory implements IdentityService, EmployeeDirectory {
     return out;
   }
 
+  changeTelegramEmployee(companyId: string, account: string, employee?: Employee): void {
+    if (!this.contactsOnly || (!account.startsWith("staff-") && account !== "crunch-manager")) throw new Error("Dedicated staff directory required.");
+    const roster = this.rosters.get(companyId)!;
+    if (employee) {
+      this.db.prepare("UPDATE users SET display_name=? WHERE company_id=? AND user_id=? AND employee_id=?")
+        .run(employee.name, companyId, account, employee.id);
+      const found = roster.employees.find(e => e.id === employee.id);
+      if (found) Object.assign(found, employee);
+      else roster.employees = [...roster.employees, employee];
+    } else if (account !== "crunch-manager") {
+      this.db.prepare("DELETE FROM phone_contacts WHERE company_id=? AND user_id=?").run(companyId, account);
+      this.db.prepare("DELETE FROM users WHERE company_id=? AND user_id=? AND role='employee'").run(companyId, account);
+      roster.employees = roster.employees.filter(e => e.id !== account);
+    }
+  }
+
   addUser(actor: Actor): void {
     this.db
       .prepare(

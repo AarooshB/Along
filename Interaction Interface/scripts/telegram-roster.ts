@@ -10,6 +10,12 @@ try {
   const api = new TelegramApi(cfg.token);
   const { profile, shiftTemplates, schedulingConstraints } = JSON.parse(
     readFileSync(new URL("../../Agent Harness/server/data/companies/crunch-tutor.json", import.meta.url), "utf8"));
+  profile.description = profile.description.replace(" with 10 employees", "");
+  profile.relevantBusinessInformation = profile.relevantBusinessInformation.filter(
+    (entry: { topic: string }) => !["team_structure", "company_size"].includes(entry.topic));
+  for (const policy of profile.companyPolicies) {
+    if (policy.topic === "billing") policy.details = policy.details.split(" The Administrative Coordinator")[0];
+  }
   const employees = [], testUsers = [];
   const seen = new Set<string>();
   if (![...cfg.contacts.values()].includes("crunch-manager")) throw new Error();

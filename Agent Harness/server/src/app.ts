@@ -7,6 +7,7 @@
  * client never sends a companyId for business data.
  */
 import { businessHealth } from "./business";
+import { teamCommand } from "./channels/telegramTeam";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
 import { UnknownUserError, type Runtime } from "./bootstrap";
@@ -69,7 +70,7 @@ export function createApp(rt: Runtime) {
     }
     app.use("/api", (req, res, next) => {
       res.set("Cache-Control", "no-store");
-      if (!/^\/channels\/imessage\/(inbound|artifacts\/[^/]+|outbox\/claim|outbox\/\d+\/result)\/?$/i.test(req.path)) {
+      if (!/^\/channels\/imessage\/(inbound|team|artifacts\/[^/]+|outbox\/claim|outbox\/\d+\/result)\/?$/i.test(req.path)) {
         return void res.sendStatus(404);
       }
       next();
@@ -87,7 +88,7 @@ export function createApp(rt: Runtime) {
       // Channel routes (inbound text, artifact download) are a trusted server-to-server path: the
       // listener proves itself to this middleware with the business token header and to the route with
       // the channel key. The browser playground uses the Authorization bearer instead.
-      const usesChannelKey = !!rt.config.imessage.apiKey && /^\/channels\/imessage\/(inbound|artifacts\/[^/]+|outbox\/claim|outbox\/\d+\/result)\/?$/i.test(req.path);
+      const usesChannelKey = !!rt.config.imessage.apiKey && /^\/channels\/imessage\/(inbound|team|artifacts\/[^/]+|outbox\/claim|outbox\/\d+\/result)\/?$/i.test(req.path);
       const supplied = usesChannelKey ? req.header("x-along-business-token")
         : /^Bearer ([^\s]+)$/i.exec(req.header("authorization") ?? "")?.[1];
       if (!matchesSecret(supplied, key)) {
@@ -379,6 +380,13 @@ export function createApp(rt: Runtime) {
     res.status(401).json({ error: "Missing or wrong channel API key." });
     return false;
   };
+  app.post("/api/channels/imessage/team", (req, res) => {
+    if (!channelOnly(req, res)) return;
+    if (!rt.telegramTeam || dedicated !== "telegram") return void res.sendStatus(404);
+    const command = teamCommand.safeParse(req.body);
+    if (!command.success) return void res.sendStatus(400);
+    res.json(rt.telegramTeam.handle(command.data));
+  });
   app.post("/api/channels/imessage/outbox/claim", async (req, res) => {
     if (!channelOnly(req, res)) return;
     const claim = z.strictObject({ channel: channelSchema.optional() }).safeParse(req.body ?? {});

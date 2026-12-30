@@ -39,6 +39,7 @@ import { OutboxStore } from "./channels/outbox";
 import { Reminders } from "./reminders/service";
 import { PeopleMessenger } from "./channels/messenger";
 import { RequestStore } from "./channels/requests";
+import { TelegramTeam } from "./channels/telegramTeam";
 import { parseAccessLevels } from "./access/levels";
 import { ModelInterpreter } from "./understanding/interpret";
 import type { Interpreter } from "./understanding/types";
@@ -75,6 +76,7 @@ export interface Runtime {
   harness: AgentHarness;
   clock: () => Date;
   /** Inbound iMessage texts → identity → staff-text capture / agent turn → reply. */
+  telegramTeam?: TelegramTeam;
   imessage: ImessageGateway;
   /** Staff availability texts collected from the text channel (company-scoped). */
   staffTexts: StaffTextStore;
@@ -146,6 +148,9 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
   const local = createLocalServices(config, db, clock, profileSource, overrides.companySeeds,
     !overrides.managerOnly && config.imessage.contactsOnly);
   if (!overrides.managerOnly) applyContactOverrides(local.directory, config.imessage.contacts, config.staffChannel);
+  const manager = /(?:^|,)tg:(\d+)=crunch-manager(?:,|$)/.exec(config.imessage.contacts)?.[1];
+  const telegramTeam = config.staffChannel === "telegram" && config.telegramRoster === "crunch-tutor" &&
+    config.imessage.contactsOnly && manager ? new TelegramTeam(db, local.directory, manager, clock) : undefined;
   const services: Services = {
     ...local.services,
     ...(config.adapters.action === "http" ? { scheduling: http.scheduling, tickets: http.tickets, employees: http.employees } : {}),
@@ -314,6 +319,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     intake,
     harness,
     imessage,
+    telegramTeam,
     business,
     staffTexts,
     memory,

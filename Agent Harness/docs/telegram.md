@@ -66,3 +66,7 @@ For ordinary ambient mode, try `lol see you there` (silence) then `what time do 
 
 
 The owner’s pilot uses `TELEGRAM_GROUP_MEMORY=company`. Tell staff before adding the bot that teammates can recall group discussions in a private chat. Removing the bot or removing a room from its allowlist invalidates old delivery targets once the listener sees the change. After rejoining, speak to the bot in each topic and recreate group reminders. Treat `/stop` as a pause. Cancel obsolete reminders before resuming because a queued item may still arrive after `/start`.
+
+### Telegram names for Crunch Tutor
+
+Set `TELEGRAM_ROSTER=crunch-tutor` in telegram.env. Map the verified owner to `crunch-manager` and each linked employee to a unique stable ID such as `staff-001` in TELEGRAM_CONTACTS. Never recycle IDs. On launch the listener looks up private Telegram display names for these IDs and prepares a private roster outside Git. Exact duplicate names stop startup. Refresh after profile changes by relaunching. Public guests stay separate. The business profile remains Crunch Tutor. New staff have no shift availability or hours assigned.

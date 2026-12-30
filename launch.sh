@@ -225,6 +225,11 @@ if [ "$MODE" = telegram ]; then
   ') || die "Check $TG."
   TG_BOT_ID=${BINDINGS%% *}
   CONTACTS=${BINDINGS#* }
+  TG_ROSTER=""
+  if [ "$(env_value "$TG" TELEGRAM_ROSTER)" = crunch-tutor ]; then
+    TG_ROSTER="$ENVS/telegram-$TG_BOT_ID-roster"
+    (cd "$II" && node24 node "--env-file=$TG" scripts/telegram-roster.ts "$TG_ROSTER") || die "Check Telegram contacts. Each linked account must start the bot first."
+  fi
   ok "Telegram configuration"
 fi
 
@@ -313,6 +318,7 @@ case "$MODE" in
     ;;
   telegram)
     STAFF_ENV=("TELEGRAM_OPEN_DEMO=$TG_OPEN" STAFF_CHANNEL=telegram "IMESSAGE_CONTACTS=$CONTACTS" IMESSAGE_RELAY=instant "DB_PATH=server/data/telegram-$TG_BOT_ID.db")
+    if [ -n "$TG_ROSTER" ]; then STAFF_ENV+=("COMPANIES_DIR=$TG_ROSTER" ACCESS_LEVELS=); fi
     LISTENER_ENV+=(MESSAGING_PROVIDER=telegram "TELEGRAM_OPEN_DEMO=$TG_OPEN")
     ;;
   playground)

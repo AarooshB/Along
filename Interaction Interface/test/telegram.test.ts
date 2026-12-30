@@ -329,3 +329,12 @@ test("open demo accepts unknown DMs and arbitrary groups without staff access", 
     assert.equal(staff, 0);
   } finally { store.close(); }
 });
+
+test("linked names come from the verified private Telegram ID", async () => {
+  const resolve = (id: number, type: string) => new TelegramApi(token, async () =>
+    Response.json({ ok: true, result: { id, type, first_name: "June", last_name: "Park" } }))
+    .displayName("411", AbortSignal.timeout(500));
+  assert.equal(await resolve(411, "private"), "June Park");
+  await assert.rejects(resolve(412, "private"));
+  await assert.rejects(resolve(411, "group"));
+});

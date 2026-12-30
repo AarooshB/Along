@@ -65,6 +65,15 @@ export class TelegramApi implements TelegramTransport {
     }
   }
 
+  async displayName(id: string, signal: AbortSignal): Promise<string> {
+    const chat = asRecord((await this.post("getChat", { chat_id: id }, signal)).result);
+    if (chat.type !== "private" || String(chat.id) !== id) throw new TelegramError(0);
+    const name = [chat.first_name, chat.last_name].filter(v => typeof v === "string").join(" ")
+      .normalize("NFKC").replace(/[\p{Cc}\p{Cf}]/gu, " ").replace(/\s+/g, " ").trim();
+    if (!name || name.length > 100 || /[<>{}]/.test(name)) throw new TelegramError(0);
+    return name;
+  }
+
   async connect(signal: AbortSignal): Promise<TelegramAccount> {
     const me = asRecord((await this.post("getMe", {}, signal)).result);
     if (me.is_bot !== true || !Number.isSafeInteger(me.id) || String(me.id) !== this.#token.split(":")[0] || !username(me.username)) {

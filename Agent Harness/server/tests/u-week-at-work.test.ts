@@ -257,12 +257,12 @@ describe("U the second week", () => {
     return text;
   }
 
-  it("'ask priya if she can' carries what it is about", async () => {
+  it("'ask priya if she can' carries the shift and keeps the private reason with the manager", async () => {
     const text = await coverAsked();
     await text(ALEX, "ask priya if she can", [act({ intent: "ask_person", person: "Priya Shah", text: "if she can" })]);
     const seen = (await text("+13105550405", "hey")).reply!;
-    expect(seen).toContain("can someone cover my friday shift, i have a dentist appt");
-    expect(seen).toMatch(/Jordan asked/);
+    expect(seen).toMatch(/Jordan asked.*cover their shift on Friday, Nov 20/i);
+    expect(seen).not.toMatch(/dentist|appt/i);
   });
 
   it("an answer in other words closes the question", async () => {

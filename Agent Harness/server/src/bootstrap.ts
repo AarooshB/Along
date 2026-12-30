@@ -16,6 +16,7 @@ import type { AgentTurnResult, LLMClient, SessionKey, TraceEvent } from "./harne
 import { createLLM } from "./llm/createLLM";
 import { openDatabase, type DB } from "./local/db";
 import { LocalDirectory } from "./local/localDirectory";
+import { normalizeStaffHandle, telegramUserId } from "./channels/phone";
 import { LocalSchedulingService } from "./local/scheduler/localSchedulingService";
 import { loadCompanySeeds, type CompanySeed } from "./local/seeds";
 import { SqliteCompanyProfileService } from "./local/sqliteCompanyProfileService";
@@ -30,6 +31,8 @@ import { checkSchedulingReply } from "./tools/scheduleTool";
 import { focusScheduleTools } from "./tools/scheduleFromMessagesTool";
 import { focusTicketTools } from "./tools/ticketTools";
 import { ImessageGateway } from "./channels/imessageGateway";
+import { GroupStore } from "./channels/groups";
+import { StaffBookings } from "./bookings";
 import { SqliteStaffTextStore, type StaffTextStore } from "./channels/staffTexts";
 import { SqlitePendingRelayStore } from "./channels/pendingRelays";
 import { OutboxStore } from "./channels/outbox";
@@ -41,10 +44,12 @@ import { ModelInterpreter } from "./understanding/interpret";
 import type { Interpreter } from "./understanding/types";
 import { dateInTimezone } from "./util/dates";
 import { LongTermMemory } from "./memory";
+import { routeMemory } from "./memory/route";
 import { suggestAliases } from "./memory/enrich";
 import { registerExternalTools, type ExternalOverrides } from "./tools/externalTools";
-import { missingBusinessOperand, routeExternal } from "./tools/externalRouting";
+import { missingBusinessOperand, requiredWebLookup, routeExternal } from "./tools/externalRouting";
 import { createBusinessIntegrations, type BusinessIntegrations, type BusinessOverrides } from "./business";
+import { recentEmailReply } from "./business/email";
 
 export interface ChatRequest {
   /** Authenticated user id (Photon: resolved from the sender's phone number; playground: a testing identity). */
@@ -114,10 +119,11 @@ export interface RuntimeOverrides {
 export function createLocalServices(
   config: AppConfig, db: DB, clock: () => Date, schedulingProfiles?: CompanyProfileService,
   seeds = loadCompanySeeds(config.companiesDir),
+  contactsOnly = config.imessage.contactsOnly,
 ) {
   const profiles = new SqliteCompanyProfileService(db, clock);
   profiles.seed(seeds.map((s) => s.profile));
-  const directory = new LocalDirectory(db);
+  const directory = new LocalDirectory(db, contactsOnly);
   directory.seed(seeds);
   const services: Services = {
     scheduling: new LocalSchedulingService({
@@ -137,7 +143,9 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
   const http = createHttpServices(config);
   const profileSource = overrides.services?.companyProfile ??
     (config.adapters.memory === "http" ? http.companyProfile : undefined);
-  const local = createLocalServices(config, db, clock, profileSource, overrides.companySeeds);
+  const local = createLocalServices(config, db, clock, profileSource, overrides.companySeeds,
+    !overrides.managerOnly && config.imessage.contactsOnly);
+  if (!overrides.managerOnly) applyContactOverrides(local.directory, config.imessage.contacts, config.staffChannel);
   const services: Services = {
     ...local.services,
     ...(config.adapters.action === "http" ? { scheduling: http.scheduling, tickets: http.tickets, employees: http.employees } : {}),
@@ -157,9 +165,8 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     clock,
     useModel: config.scheduleIntake.useModel,
   });
-  if (!overrides.managerOnly && config.imessage.contactsOnly) local.directory.clearContacts();
-  if (!overrides.managerOnly) applyContactOverrides(local.directory, config.imessage.contacts);
   const staffTexts = new SqliteStaffTextStore(db, clock);
+  const groups = new GroupStore(db);
   for (const { companyId, employeeId, level } of parseAccessLevels(config.accessLevels)) local.directory.setLevel(companyId, employeeId, level);
   const timezoneOf = async (companyId: string) =>
     (await services.companyProfile.getCompanyProfile({ companyId, actor: { userId: "system", role: "manager" } }).catch(() => null))?.timezone ?? config.defaultTimezone;
@@ -177,16 +184,17 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     revokeTimeOff: services.employees === local.directory
       ? (companyId, employeeId, date) => local.directory.revokeTimeOff(companyId, employeeId, date) : undefined,
   });
-  // Reminders need a channel that can text first; elsewhere "remind me" stays a task.
-  const reminders = config.imessage.relay === "instant" && !overrides.managerOnly
+  // A reply-only line can show due reminders the next time the recipient texts.
+  const reminders = !overrides.managerOnly
     ? new Reminders({
-        outbox: new OutboxStore(db, clock), messenger, clock, timezoneOf,
+        outbox: new OutboxStore(db, clock), messenger, clock, timezoneOf, replyOnly: config.imessage.relay !== "instant",
         phoneFor: (companyId, employeeId) => services.identities.phoneFor?.(companyId, { employeeId }),
       })
     : undefined;
   const memory = config.memory.enabled
     ? new LongTermMemory({
         db,
+        telegramGroupMemory: config.memory.telegramGroupMemory,
         employees: services.employees,
         companyProfile: services.companyProfile,
         defaultTimezone: config.defaultTimezone,
@@ -205,10 +213,11 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     intake,
     staffTexts: overrides.managerOnly ? undefined : staffTexts,
     memory: memory?.recall,
+    groups,
     messenger,
   });
   // Optional tools: calculator, dates, and (when configured) web search / fetch / research.
-  registerExternalTools(registry, services, config, overrides.external);
+  registerExternalTools(registry, services, config, overrides.external, timezoneOf);
   const business = config.business?.enabled ? createBusinessIntegrations(config.business, db, registry, clock, overrides.business) : undefined;
   for (const name of config.external.disabledTools) registry.unregister(name);
 
@@ -216,10 +225,14 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     llm,
     registry,
     clock,
+    groupForSession: (actor, id) => id.startsWith("imessage:") ? memory?.groupOf(actor.companyId, id.slice("imessage:".length)) : undefined,
     maxIterations: config.maxIterations,
     maxToolCallsPerRound: overrides.managerOnly ? 4 : undefined,
     llmRetries: config.llmRetries,
+    requiredWebLookup,
     checkToolReply: (reply, results, text) => {
+      const mail = recentEmailReply(text, results);
+      if (mail) return mail;
       const missing = missingBusinessOperand(text);
       if (missing && !results.some((r) => r.tool === "sheet_query" && r.ok)) {
         return { reply: `What was your ${missing}?`, reason: "requested the missing calculation operand" };
@@ -229,7 +242,9 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     // Scheduling routing first (pasted threads, staff texts), then task texts (report / resolve).
     focusTools: (input) => focusScheduleTools(input) ?? focusTicketTools(input),
     // Unambiguous outside lookups (a URL, explicit research, pure arithmetic) run before the model.
-    preRoute: async (input) => (config.external.routing ? routeExternal(input) : undefined) ?? await business?.routeNamedSource(input),
+    preRoute: async (input) => (config.external.routing ? routeExternal(input) : undefined)
+      ?? await business?.routeNamedSource(input)
+      ?? routeMemory(input, memory?.transcript, () => local.directory.roster(input.actor.companyId)?.employees),
     projectUserMessage: projectScheduleThread,
     // Budget serialized bytes conservatively and leave room for completion tokens.
     promptBudgetBytes: config.ollama.numCtx * 1.5,
@@ -241,6 +256,8 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     sessions: new SqliteSessionStore(db, 240, clock),
     buildContext: createContextBuilder({
       companyProfile: services.companyProfile,
+      timezoneOf,
+      canRead: (name, actor, sessionId) => registry.allowsWithoutApproval(name, actor, sessionId),
       defaultTimezone: config.defaultTimezone,
       profileMode: config.profileContextMode,
       employees: services.employees,
@@ -256,12 +273,21 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     // Phone lookup comes from the identity service when it supports it, else the local contact table.
     identities: services.identities.resolvePhone ? services.identities : local.directory,
     employees: services.employees,
+    scheduling: services.scheduling,
     companyProfile: services.companyProfile,
     harness,
     staffTexts,
+    groups,
     memory,
     messenger,
     reminders,
+    bookings: overrides.managerOnly ? undefined : new StaffBookings({
+      db, clock,
+      // A missing company zone must not silently reserve a customer slot in the server default zone.
+      timezoneOf: async (companyId) => (await services.companyProfile.getCompanyProfile({
+        companyId, actor: { userId: "system", role: "manager" },
+      }))?.timezone ?? "",
+    }),
     registry,
     db,
     interpreter: overrides.interpreter !== undefined ? overrides.interpreter ?? undefined
@@ -382,22 +408,31 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
  * IMESSAGE_CONTACTS="+14155550123=cafe-manager, +14155550124=harbor-lane-cafe/cafe-3".
  * Lets a tester text from their real phone as a seeded person without editing seed files.
  */
-export function applyContactOverrides(directory: LocalDirectory, spec: string): void {
-  for (const entry of spec.split(/[,;\n]/).map((s) => s.trim()).filter(Boolean)) {
-    const [phone, target] = entry.split("=").map((s) => s.trim());
-    if (!phone || !target) throw new Error(`IMESSAGE_CONTACTS entry "${entry}" must look like +14155550123=userId`);
-    const user = directory.userCompany(target);
-    if (user) {
-      directory.addContact({ phone, companyId: user, userId: target });
-      continue;
+export function applyContactOverrides(directory: LocalDirectory, spec: string, channel?: string): void {
+  const handles = new Set<string>();
+  const targets = new Set<string>();
+  const contacts = spec.split(/[,;\n]/).map((s) => s.trim()).filter(Boolean).map((entry, i) => {
+    const error = (message: string) => new StaffContactError(`Staff contact ${i + 1} ${message}`);
+    const [raw, target, extra] = entry.split("=").map((s) => s.trim());
+    const phone = normalizeStaffHandle(raw);
+    if (!phone || !target || extra !== undefined) throw error("must look like handle=userId or handle=companyId/employeeId.");
+    if (channel && (channel === "telegram") !== !!telegramUserId(phone)) throw error("uses a handle from a different channel.");
+    const user = directory.contactAccount(target);
+    const [companyId, employeeId, part] = target.split("/");
+    if (!user && (!employeeId || part !== undefined || !directory.roster(companyId)?.employees.some((e) => e.id === employeeId))) {
+      throw error("refers to neither a user id nor companyId/employeeId on a roster.");
     }
-    const [companyId, employeeId] = target.split("/");
-    if (!companyId || !employeeId || !directory.roster(companyId)?.employees.some((e) => e.id === employeeId)) {
-      throw new Error(`IMESSAGE_CONTACTS: "${target}" is neither a user id nor companyId/employeeId on a roster.`);
-    }
-    directory.addContact({ phone, companyId, employeeId });
-  }
+    if (channel && user && !user.employeeId) throw error("needs a roster employee to receive proactive messages.");
+    const key = JSON.stringify([user?.companyId ?? companyId, user?.employeeId ?? employeeId, user && !user.employeeId ? target : null]);
+    if (handles.has(phone) || targets.has(key)) throw error("duplicates an earlier handle or staff member.");
+    handles.add(phone);
+    targets.add(key);
+    return user ? { phone, companyId: user.companyId, userId: target } : { phone, companyId, employeeId };
+  });
+  for (const contact of contacts) directory.addContact(contact);
 }
+
+export class StaffContactError extends Error {}
 
 /** Compact one-line-per-event console trace. */
 export function logTrace(sessionId: string, e: TraceEvent): void {

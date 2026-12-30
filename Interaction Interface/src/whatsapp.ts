@@ -1,12 +1,15 @@
 import { setTimeout as wait } from "node:timers/promises";
 import { type GreenAccount, type GreenApiClient, GreenApiError, phoneFromWhatsAppId } from "./greenApi.ts";
-import type { HarnessOutbox, OutboxMessage } from "./harness.ts";
-import type { IncomingMessage, Log, MessagingProvider, NormalizedMessage, SendResult } from "./messaging.ts";
+import type { HarnessOutbox, OutboxMessage, OutboxResult } from "./harness.ts";
+import { runOutbox } from "./outbox.ts";
+import { addressedText, type IncomingMessage, type Log, type MessagingProvider, type NormalizedMessage, type SendResult } from "./messaging.ts";
 import type { StoredInbound, WhatsAppStore } from "./whatsappStore.ts";
 
 const POLL_SECONDS = 20;
 const MAX_RETRY_MS = 30_000;
 const SEND_RETRIES = 3;
+const GROUP = /^\d+(?:-\d+)?@g\.us$/;
+const PERSON = /^(?:[1-9]\d{6,14}@c\.us|\d+@lid)$/;
 
 export class WhatsAppConnectionError extends Error {}
 
@@ -33,21 +36,25 @@ export const groupConversation = (chatId: string) => `whatsapp:${chatId}`;
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" ? value as Record<string, unknown> : {});
 
-interface RawText { chatId: string; sender: string; messageId: string; text: string; timestamp: string; group: boolean }
+interface RawText { chatId: string; sender: string; messageId: string; text: string; timestamp: string; group: boolean; replyTo?: string }
 
 /** The text messages people send. Everything else (own messages, statuses, media, calls) is undefined. */
 export function readTextNotification(body: Record<string, unknown>): RawText | undefined {
   if (body.typeWebhook !== "incomingMessageReceived") return;
   const { chatId, sender } = record(body.senderData);
   const data = record(body.messageData);
+  const extended = record(data.extendedTextMessageData);
   const text = data.typeMessage === "textMessage" ? record(data.textMessageData).textMessage
-    : data.typeMessage === "extendedTextMessage" || data.typeMessage === "quotedMessage" ? record(data.extendedTextMessageData).text : undefined;
+    : data.typeMessage === "extendedTextMessage" || data.typeMessage === "quotedMessage" ? extended.text : undefined;
   if (typeof chatId !== "string" || typeof sender !== "string" || typeof text !== "string" || !text.trim()) return;
-  if (typeof body.idMessage !== "string" || !body.idMessage || typeof body.timestamp !== "number" || !Number.isFinite(body.timestamp)) return;
-  const group = chatId.endsWith("@g.us");
-  if (!group && !/@(?:c\.us|lid)$/.test(chatId)) return;
+  if (typeof body.idMessage !== "string" || !body.idMessage.trim() || typeof body.timestamp !== "number") return;
+  const timestamp = new Date(body.timestamp * 1000);
+  if (!Number.isFinite(timestamp.getTime())) return;
+  const group = GROUP.test(chatId);
+  if (!PERSON.test(sender) || (!group && !PERSON.test(chatId))) return;
   if (sender === record(body.instanceData).wid) return;
-  return { chatId, sender, messageId: body.idMessage, text, timestamp: new Date(body.timestamp * 1000).toISOString(), group };
+  const replyTo = data.typeMessage === "quotedMessage" && extended.stanzaId && typeof extended.participant === "string" ? extended.participant : undefined;
+  return { chatId, sender, messageId: body.idMessage, text, timestamp: timestamp.toISOString(), group, replyTo };
 }
 
 export class WhatsAppMessagingProvider implements MessagingProvider {
@@ -58,6 +65,7 @@ export class WhatsAppMessagingProvider implements MessagingProvider {
   private handler?: (incoming: IncomingMessage) => void;
   private account: GreenAccount = { state: "" };
   private askedForNotifications = false;
+  private readonly groupChecked = new Map<string, number>();
 
   constructor(api: GreenApiClient, store: WhatsAppStore, options: WhatsAppOptions, log: Log) {
     this.api = api;
@@ -87,12 +95,18 @@ export class WhatsAppMessagingProvider implements MessagingProvider {
             // Texts taken in before a crash or restart are answered now.
             if (!resumed) for (const stored of this.store.unfinished()) this.deliver(stored);
             resumed = true;
-            stopOutbox ??= this.runOutbox(signal);
+            if (this.options.outbox) {
+              stopOutbox ??= runOutbox({
+                outbox: this.options.outbox, receipts: this.store.receipts, everyMs: this.options.outboxEveryMs,
+                ready: () => this.account.state === "authorized",
+                send: (message, signal) => this.sendOutbox(message, signal),
+              }, signal, this.log);
+            }
           }
           const started = Date.now();
           const notification = await this.api.receive(POLL_SECONDS, signal);
-          retryMs = first;
           if (!notification) {
+            retryMs = first;
             // An empty answer that came straight back must not turn into a tight loop.
             if (Date.now() - started < 1_000) await pause(first, signal);
             continue;
@@ -100,6 +114,7 @@ export class WhatsAppMessagingProvider implements MessagingProvider {
           await this.take(notification.body, signal);
           // Only now: until the text is stored here, GREEN-API keeps it and offers it again.
           await this.api.remove(notification.receiptId, signal);
+          retryMs = first;
         } catch (error) {
           if (signal.aborted) return;
           if (error instanceof WhatsAppConnectionError) throw error;
@@ -138,8 +153,8 @@ export class WhatsAppMessagingProvider implements MessagingProvider {
     }
     // Asked for once: every change restarts the instance, and it takes minutes to show up.
     if ((!settings.incoming || !settings.state) && !this.askedForNotifications) {
-      this.askedForNotifications = true;
       await this.api.enableNotifications(signal);
+      this.askedForNotifications = true;
       this.log("Turned on incoming messages for this GREEN-API instance. It can take up to 5 minutes to apply.");
     }
     this.account = account;
@@ -150,14 +165,16 @@ export class WhatsAppMessagingProvider implements MessagingProvider {
 
   /** Finds each known person's @lid up front, once, so their first text is recognised. Nobody is messaged. */
   private async learnContacts(signal: AbortSignal): Promise<void> {
+    const manual = new Set(this.options.lids?.values());
     for (const phone of this.options.allowedPhoneNumbers) {
-      if (this.store.hasLidFor(phone)) continue;
+      if (manual.has(phone) || this.store.hasLidFor(phone)) continue;
       try {
         const { lid } = await this.api.lookUp(`${phone.slice(1)}@c.us`, signal);
         if (lid) this.store.learn(lid, phone);
       } catch (error) {
         if (signal.aborted) return;
         this.log(`Couldn't look up …${phone.slice(-4)} on WhatsApp yet. ${error instanceof GreenApiError ? error.message : ""}`.trim());
+        if (error instanceof GreenApiError && error.kind === "quota") return;
       }
     }
   }
@@ -172,9 +189,13 @@ export class WhatsAppMessagingProvider implements MessagingProvider {
       return;
     }
     const raw = readTextNotification(body);
-    if (!raw || raw.sender === this.account.lid || phoneFromWhatsAppId(raw.sender) === this.account.phone && this.account.phone) return;
+    const ownNumber = phoneFromWhatsAppId(record(body.instanceData).wid);
+    if (ownNumber && this.account.phone && ownNumber !== this.account.phone) return;
+    if (!raw || raw.sender === this.account.lid || (this.account.phone && phoneFromWhatsAppId(raw.sender) === this.account.phone)) return;
     const phone = await this.phoneOf(raw, signal);
     if (!phone || !this.options.allowedPhoneNumbers.has(phone)) return;
+    // A sender is an identity, a chatId is a destination. A DM must agree on both before we act.
+    if (!raw.group && raw.chatId !== raw.sender && this.knownPhone(raw.chatId) !== phone) return;
     const stored: StoredInbound = {
       chatId: raw.chatId,
       message: {
@@ -182,7 +203,7 @@ export class WhatsAppMessagingProvider implements MessagingProvider {
         conversationId: raw.group ? groupConversation(raw.chatId) : directConversation(phone),
         messageId: raw.messageId,
         senderId: phone,
-        text: this.readOwnTag(raw.text),
+        text: raw.group ? this.readOwnTag(raw) : raw.text,
         timestamp: raw.timestamp,
         direction: "inbound",
         chatType: raw.group ? "group" : "dm",
@@ -191,20 +212,26 @@ export class WhatsAppMessagingProvider implements MessagingProvider {
     if (this.store.accept(stored)) this.deliver(stored);
   }
 
+  private knownPhone(id: string): string | null | undefined {
+    return phoneFromWhatsAppId(id) ?? this.options.lids?.get(id) ?? this.store.phoneOf(id);
+  }
+
   private async phoneOf(raw: RawText, signal: AbortSignal): Promise<string | undefined> {
-    const direct = phoneFromWhatsAppId(raw.sender);
-    if (direct) return direct;
-    if (!/^\d+@lid$/.test(raw.sender)) return undefined;
-    const known = this.options.lids?.get(raw.sender) ?? this.store.phoneOf(raw.sender);
-    if (known !== undefined) return known ?? undefined;
-    if (raw.group) {
+    const known = this.knownPhone(raw.sender);
+    if (known) return known;
+    // A number hidden in DMs can still be visible to other members of this group.
+    if (raw.group && (this.groupChecked.get(raw.chatId) ?? 0) < Date.now() - 10 * 60_000) {
       const members = await this.lookup(() => this.api.groupMembers(raw.chatId, signal));
-      for (const { lid, phone } of members ?? []) this.store.learn(lid, phone);
+      this.groupChecked.set(raw.chatId, Date.now());
+      for (const { lid, phone } of members ?? []) {
+        if (this.options.allowedPhoneNumbers.has(phone)) this.store.learn(lid, phone);
+      }
       const found = this.store.phoneOf(raw.sender);
       if (found) return found;
     }
+    if (known === null) return;
     const phone = (await this.lookup(() => this.api.lookUp(raw.sender, signal)))?.phone;
-    this.store.learn(raw.sender, phone ?? null);
+    this.store.learn(raw.sender, phone && this.options.allowedPhoneNumbers.has(phone) ? phone : null);
     if (!phone) this.log(`Ignored a text from WhatsApp id ${raw.sender}, which has no visible number. If it's a tester, add it to WHATSAPP_LIDS.`);
     return phone;
   }
@@ -219,14 +246,26 @@ export class WhatsAppMessagingProvider implements MessagingProvider {
     }
   }
 
-  private readOwnTag(text: string): string {
+  private readOwnTag({ text, replyTo }: RawText): string {
     const own = [this.account.phone?.slice(1), this.account.lid?.replace(/@.*/, "")].filter(Boolean);
-    return own.length ? text.replace(new RegExp(`@(?:${own.join("|")})(?!\\d)`, "g"), `@${this.options.wakeWord ?? "along"}`) : text;
+    const stripped = own.length ? text.replace(new RegExp(`(?<![\\w@])@(?:${own.join("|")})(?!\\w)`, "g"), "") : text;
+    const replying = !!replyTo && (replyTo === this.account.lid || (!!this.account.phone && phoneFromWhatsAppId(replyTo) === this.account.phone));
+    return stripped !== text || replying ? addressedText(stripped, this.options.wakeWord) : text;
   }
 
   private deliver({ chatId, message }: StoredInbound): void {
+    // Re-check after restart as well. A contact may have left the team or an alias been corrected.
+    const validChat = message.chatType === "group"
+      ? GROUP.test(chatId) && message.conversationId === groupConversation(chatId)
+      : this.knownPhone(chatId) === message.senderId && message.conversationId === directConversation(message.senderId);
+    if (!validChat || !this.options.allowedPhoneNumbers.has(message.senderId)) {
+      this.store.finished(chatId, message.messageId);
+      return;
+    }
+    if (message.chatType === "group") this.store.receipts.rememberGroup(message.conversationId, this.account.phone ?? this.account.lid ?? "");
     this.handler?.({
       message,
+      unreadable: /^\{\{SWE\d{3}\}\}$/.test(message.text),
       done: () => this.store.finished(chatId, message.messageId),
       send: (text) => this.reply(chatId, message, text),
       sendFile: async (file) => (await this.attempt(() => this.api.sendFile(chatId, file))).status,
@@ -254,15 +293,16 @@ export class WhatsAppMessagingProvider implements MessagingProvider {
   }
 
   /** Repeats only what certainly wasn't sent. */
-  private async attempt(send: () => Promise<string>): Promise<{ status: "accepted"; id: string } | { status: "failed" | "uncertain"; later?: boolean }> {
+  private async attempt(send: () => Promise<string>, signal?: AbortSignal): Promise<{ status: "accepted"; id: string } | { status: "failed" | "uncertain"; later?: boolean }> {
     for (let tries = 1; ; tries++) {
+      if (signal && (signal.aborted || this.account.state !== "authorized")) return { status: "failed", later: true };
       try {
         return { status: "accepted", id: await send() };
       } catch (error) {
         const kind = error instanceof GreenApiError ? error.kind : "unclear";
         const later = kind === "limited" || kind === "unreachable";
         if (later && tries < SEND_RETRIES) {
-          await wait((this.options.retryMs ?? 1_000) * 2 ** (tries - 1));
+          await wait((this.options.retryMs ?? 1_000) * 2 ** (tries - 1), undefined, { signal }).catch(() => {});
           continue;
         }
         this.log(kind === "quota" ? "GREEN-API's plan limit is used up (the free plan allows 3 chats a month). The message was not sent."
@@ -272,46 +312,20 @@ export class WhatsAppMessagingProvider implements MessagingProvider {
     }
   }
 
-  private runOutbox(listening: AbortSignal): () => Promise<void> {
-    const { outbox } = this.options;
-    const stopped = new AbortController();
-    const signal = AbortSignal.any([listening, stopped.signal]);
-    if (!outbox) return async () => {};
-    let quiet = false;
-    const run = (async () => {
-      while (!signal.aborted) {
-        // While WhatsApp is unlinked nothing is claimed, so nothing is lost or late without saying so.
-        if (this.account.state === "authorized") {
-          try {
-            for (const message of await outbox.claimOutbox(signal)) await this.sendOutbox(outbox, message, signal);
-            quiet = false;
-          } catch {
-            if (!quiet && !signal.aborted) this.log("Couldn't check for reminders. Is the Agent Harness running?");
-            quiet = true;
-          }
-        }
-        await pause(this.options.outboxEveryMs ?? 5_000, signal);
-      }
-    })();
-    return () => {
-      stopped.abort();
-      return run;
-    };
-  }
-
-  private async sendOutbox(outbox: HarnessOutbox, message: OutboxMessage, signal: AbortSignal): Promise<void> {
-    if (!this.store.beginOutbox(message.id)) {
-      await outbox.reportOutbox(message.id, this.store.outboxResult(message.id), signal);
-      return;
+  private async sendOutbox(message: OutboxMessage, signal: AbortSignal): Promise<OutboxResult> {
+    let chatId: string;
+    if (message.toConversation) {
+      const line = this.store.receipts.groupLine(message.toConversation);
+      chatId = message.toConversation.replace(/^whatsapp:/, "");
+      if (line === undefined || (line && line !== (this.account.phone ?? this.account.lid)) ||
+          !GROUP.test(chatId) || groupConversation(chatId) !== message.toConversation) return "failed";
+      if (!line) this.store.receipts.rememberGroup(message.toConversation, this.account.phone ?? this.account.lid ?? "");
+    } else {
+      if (!message.toPhone || !this.options.allowedPhoneNumbers.has(message.toPhone)) return "failed";
+      chatId = `${message.toPhone.slice(1)}@c.us`;
     }
-    const group = message.toConversation && /^whatsapp:([\d-]+@g\.us)$/.exec(message.toConversation)?.[1];
-    const phone = message.toPhone && this.options.allowedPhoneNumbers.has(message.toPhone) ? message.toPhone : undefined;
-    const chatId = group || (phone && `${phone.slice(1)}@c.us`);
-    const sent = chatId ? await this.attempt(() => this.api.sendText(chatId, message.text)) : { status: "failed" as const };
-    const again = sent.status === "failed" && "later" in sent && sent.later;
-    this.store.finishOutbox(message.id, again ? undefined : sent.status);
-    this.log(`Reminder ${message.id} ${again ? "will be tried again" : sent.status}.`);
-    await outbox.reportOutbox(message.id, again ? "retry" : sent.status, signal);
+    const sent = await this.attempt(() => this.api.sendText(chatId, message.text, signal), signal);
+    return sent.status === "failed" && sent.later ? "retry" : sent.status;
   }
 }
 

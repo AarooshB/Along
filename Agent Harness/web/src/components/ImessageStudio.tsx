@@ -32,6 +32,7 @@ const ASSISTANT = "assistant";
 const ROUTE_LABEL: Record<ImessageOutcome["route"], string> = {
   unknown_sender: "Unknown number",
   understood: "Understood, handled in code",
+  booking: "Internal booking book",
   staff_text_ack: "Saved for scheduling",
   agent: "Agent turn",
   group_observed: "Group text · not addressed",

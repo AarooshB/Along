@@ -35,6 +35,7 @@ function start(replies: string[] = [], relay: "instant" | "pending" = "instant")
     } as never,
   });
   return (sender: string, text: string, acts?: Act[], extra: Partial<ImessageInbound> = {}) => {
+    queue.length = 0;
     if (acts) queue.push(acts);
     return rt.imessage.handle({ conversationId: `whatsapp:${sender}`, messageId: `v${++n}`, sender, text, chatType: "dm", channel: "whatsapp", ...extra });
   };
@@ -79,8 +80,8 @@ describe("V reading a reminder", () => {
     "whats on my list",
   ])("leaves %s alone", (text) => expect(read(text)).toBeUndefined());
 
-  it("does not pretend to repeat, and does not set a time that has passed", () => {
-    expect(parseReminder("remind me every monday at 9 to order milk", FIXED_NOW, LA)).toMatchObject({ kind: "problem", reply: expect.stringMatching(/one-time/) });
+  it("clarifies unsupported repetitions and does not set a time that has passed", () => {
+    expect(parseReminder("remind me every other monday at 9 to order milk", FIXED_NOW, LA)).toMatchObject({ kind: "problem", reply: expect.stringMatching(/repeat/i) });
     expect(parseReminder("remind me today at 8am to open", FIXED_NOW, LA)).toMatchObject({ kind: "problem", reply: expect.stringMatching(/passed/) });
   });
 

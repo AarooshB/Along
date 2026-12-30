@@ -24,50 +24,60 @@
  * ("make next week's schedule from the staff texts", "Sam can't work Saturday"), not availability.
  */
 import { z } from "zod";
-import type { Actor, CompanyProfileService, EmployeeDirectory, IdentityService, ServiceContext } from "../contracts";
+import type { Actor, CompanyProfileService, EmployeeDirectory, IdentityService, SchedulingService, ServiceContext, Ticket } from "../contracts";
+import { handleShiftSwap } from "../scheduling/swaps";
 import type { AgentHarness } from "../harness/agent";
 import type { AgentTurnResult } from "../harness/types";
 import { type Attachment, turnAttachments } from "../business/attachments";
 import { type Outbound, turnRelays } from "./relays";
 import { type DueMessage, type Reminders } from "../reminders/service";
-import type { SendReport } from "./outbox";
+import type { Channel, ClaimReceipt, OutboxItem, SendReport } from "./outbox";
 import { contextOf, firstName, renderRelay, type PeopleMessenger } from "./messenger";
-import type { PendingRelay } from "./pendingRelays";
+import { RELAY_PAGE, type PendingRelay, type QueuedRelay } from "./pendingRelays";
+import { ChannelReceipts, receiptKey } from "./receipts";
+import { asksForPrivateRelay, asksForSchedule, groupCoverage, GroupRouting, type GroupStore, groupShiftQuestion, knownProfileAnswer, profileQuestion, taskInstruction } from "./groups";
+import { renderToolOutcome, summarizeToolResult } from "../harness/outcomes";
 import { isSimpleAcknowledgement } from "../harness/toolSelection";
 import { parseToolApprovalCommand, resolveToolApproval } from "../harness/approvalCommands";
 import type { ToolRegistry } from "../harness/toolRegistry";
 import type { DB } from "../local/db";
-import { Actions, type ActionContext } from "../understanding/actions";
+import { Actions, taskLabel, type ActionContext } from "../understanding/actions";
 import { asksThroughAssistant, saidIn } from "../understanding/grounding";
+import { FINISHED_AND_NOTIFY, isShiftSwap, needsCover } from "../understanding/staffIntent";
+import { recapPeriod, staffRecap } from "./recap";
 import { toolsForTopic } from "../understanding/topics";
 import type { Act, Interpreter, Topic } from "../understanding/types";
 import { dateInTimezone } from "../util/dates";
-import { levelOf } from "../access/levels";
-import { classifyStaffText, describeForSender, type StaffTextReading } from "./classifyStaffText";
-import { maskPhone, normalizePhone } from "./phone";
+import { can, levelOf } from "../access/levels";
+import { classifyStaffText, describeForSender, staffAvailabilityPart, type StaffTextReading } from "./classifyStaffText";
+import { maskPhone, normalizePhone, telegramUserId } from "./phone";
 import type { StaffTextStore } from "./staffTexts";
 import type { LongTermMemory } from "../memory";
-import { isCorrection } from "../memory/extract";
-import { STAFF_TEXT_LOOKBACK_DAYS } from "../tools/scheduleFromStaffTextsTool";
+import { isAvailabilityCorrection, isMonthPattern } from "../scheduling/intake/standing";
+import { monthAvailabilityLines } from "../scheduling/intake/staffHistory";
+import type { QueueBookingNotice, StaffBookings } from "../bookings";
 
 export const imessageInboundSchema = z.strictObject({
   /** Provider conversation (Photon space) id. One agent session per conversation and sender. */
   conversationId: z.string().trim().min(1).max(200),
   /** Provider message id: redelivery of the same id is answered from the stored result. */
   messageId: z.string().trim().min(1).max(200),
-  /** Sender handle (E.164 phone). The ONLY input that decides identity and company. */
+  /** Trusted E.164 or tg:<numeric Telegram user ID>. Never inferred from message text. */
   sender: z.string().trim().min(3).max(64),
-  text: z.string().trim().min(1).max(4000),
+  text: z.string().trim().min(1).max(4096),
   sentAt: z.string().refine((s) => !Number.isNaN(Date.parse(s)), "sentAt must be an ISO timestamp").optional(),
   chatType: z.enum(["dm", "group"]).default("dm"),
   /** Which app the text came through. Same people, rules and tools on each. */
-  channel: z.enum(["imessage", "whatsapp"]).default("imessage"),
+  channel: z.enum(["imessage", "whatsapp", "telegram"]).default("imessage"),
+  /** Authenticated listener snapshot. Never persist it or include it in prompts or receipt keys. */
+  telegramReady: z.array(z.string().regex(/^[1-9]\d{0,15}$/)).max(1000).optional(),
 });
 
 export type ImessageInbound = z.input<typeof imessageInboundSchema>;
 
 export type ImessageRoute =
   | "unknown_sender"
+  | "booking"
   | "staff_text_ack"
   | "understood"
   | "agent"
@@ -95,15 +105,18 @@ export interface ImessageOutcome {
 export interface ImessageGatewayOptions {
   identities: IdentityService;
   employees: EmployeeDirectory;
+  scheduling: SchedulingService;
   companyProfile: CompanyProfileService;
   harness: AgentHarness;
   staffTexts: StaffTextStore;
+  groups: GroupStore;
   /** Long-term memory: transcript of every conversation + consolidated facts. Optional. */
   memory?: LongTermMemory;
   /** Messages and questions between people. */
   messenger: PeopleMessenger;
-  /** Timed reminders. Absent on a channel that can only reply. */
+  /** Timed reminders and queued relays. Absent in manager-only mode. */
   reminders?: Reminders;
+  bookings?: StaffBookings;
   registry: ToolRegistry;
   db: DB;
   /** Reads each direct text before anything acts on it. Without it (or when it fails) keyword routing decides. */
@@ -122,6 +135,7 @@ export const UNKNOWN_SENDER_REPLY =
 const TROUBLE_REPLY = "Sorry, I couldn't get that done just now. Give me a minute and send it again.";
 const QUESTION = /^\W*(?:what|when|who|which|where|how|am|is|are|do|does|did)\b/i;
 const GREETING = /^\s*(?:h(?:i|ey)|hello|hiya|yo|sup|good (?:morning|evening))/i;
+const DIRECT_ANSWER = /^(?:(?:yes+|yeah|yep|yup|sure|absolutely|no|nope|nah)(?:[,\s]+(?:i can(?: do it| cover)?|i can['’]?t(?: do it| cover)?|sorry|that['’]?s fine))?|i can(?: do it| cover)|i can['’]?t(?: do it| cover)|👍|👎)[.! ]*$/iu;
 const first = (actor: Pick<Actor, "displayName">) => firstName(actor.displayName);
 
 /** Problem reports or task requests mixed into an availability text still go to the agent. */
@@ -131,27 +145,33 @@ const TASK_HINT =
 /** "ask the manager …", "tell Maya …": a request to pass a message on goes to the agent, not just capture. */
 const RELAY_HINT = /\b(?:tell|ask|let|remind|text|message|forward)\s+(?:the\s+)?[a-z]{2,}/i;
 
-/** In a group chat, these go to the assistant even when it isn't addressed: a problem report or a finished task. */
-const GROUP_TASK_HINT =
-  /\b(broken|broke|leak(?:s|ing|y)?|jammed|not working|stopped working|ran out of|run out of|we(?:'re| are) out of|spill(?:ed)?|fixed|repaired|restocked|took care of|(?:is|are) done|all done|finished (?:the|cleaning|restocking|fixing)|task|ticket|remind (?:me|us|everyone))\b/i;
+type Message = z.infer<typeof imessageInboundSchema>;
+const sessionFor = (msg: Message) => msg.chatType === "group"
+  ? `imessage:group:${msg.channel}:${msg.conversationId}`
+  : directSession(msg.conversationId);
+// Escape the two reserved namespaces. Preserve existing sessions, including legitimate "group:" provider IDs.
+const directSession = (id: string) => /^(:|group:)/.test(id) ? `imessage::${id}` : `imessage:${id}`;
+const groupFor = (msg: Message) => ({ channel: msg.channel, conversationId: msg.conversationId });
 
 export class ImessageGateway {
-  private readonly wake: RegExp;
+  private readonly groupRouting: GroupRouting;
   private readonly actions: Actions;
+  private readonly receipts: ChannelReceipts;
 
   constructor(private readonly opts: ImessageGatewayOptions) {
-    const word = (opts.wakeWord ?? "along").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    this.wake = new RegExp(`^\\s*(?:hey\\s+|hi\\s+|ok\\s+)?@?${word}\\b[\\s,:;!.-]*`, "i");
+    this.groupRouting = new GroupRouting(opts.wakeWord ?? "along");
+    this.receipts = new ChannelReceipts(opts.db, opts.clock);
     this.actions = new Actions({
       messenger: opts.messenger, registry: opts.registry, staffTexts: opts.staffTexts, employees: (actor) => opts.employees.listEmployees(contextOf(actor)),
     });
   }
 
-  async handle(raw: ImessageInbound): Promise<ImessageOutcome> {
-    const msg = imessageInboundSchema.parse(raw);
-    const handle = normalizePhone(msg.sender) ?? msg.sender;
-    const actor = this.opts.identities.resolvePhone ? await this.opts.identities.resolvePhone(handle) : null;
-    if (!actor) {
+  async handle(raw: ImessageInbound, options: { queueRelays?: boolean } = {}): Promise<ImessageOutcome> {
+    const { telegramReady, ...msg } = imessageInboundSchema.parse(raw);
+    const contact = msg.channel === "telegram" ? (telegramUserId(msg.sender) && msg.sender) : normalizePhone(msg.sender);
+    const handle = contact || msg.sender;
+    const actor = contact && this.opts.identities.resolvePhone ? await this.opts.identities.resolvePhone(contact) : null;
+    if (!actor || (msg.chatType === "group" && !this.opts.groups.admit(actor.companyId, groupFor(msg)))) {
       this.log(`imessage ${msg.chatType} from unknown ${maskPhone(handle)}: ${msg.chatType === "dm" ? "refused" : "ignored"}`);
       return {
         reply: msg.chatType === "dm" ? UNKNOWN_SENDER_REPLY : null,
@@ -159,43 +179,66 @@ export class ImessageGateway {
         sender: { known: false, handle },
       };
     }
-    const replayKey = JSON.stringify([actor.userId, msg.conversationId, msg.messageId, msg.text]);
-    const earlier = this.replay(actor.companyId, replayKey);
-    if (earlier) return earlier;
+    const reminders = options.queueRelays ? this.opts.reminders : undefined;
+    return this.receipts.run(actor, handle, msg, (key) =>
+      this.opts.messenger.inTurn(() => this.processTurn(msg, handle, actor, key),
+        reminders && ((relay) => reminders.enqueueRelay(actor, msg.channel, key, relay)),
+        msg.channel === "telegram" && telegramReady ? new Set(telegramReady) : undefined));
+  }
 
-    const held = msg.chatType === "dm" && actor.employeeId ? this.opts.messenger.collect(actor) : [];
+  private async processTurn(msg: Message, handle: string, actor: Actor, key: string): Promise<ImessageOutcome> {
+    const waiting = msg.chatType === "dm" && actor.employeeId ? this.opts.messenger.collect(actor) : [];
+    const held: QueuedRelay[] = [];
+    let chars = 0;
+    for (const row of waiting) {
+      chars += renderRelay(row).length + 1;
+      // Keep the first item whole even for a long note. Only shown items are acknowledged.
+      if (held.length >= RELAY_PAGE || (held.length && chars > 2200)) break;
+      held.push(row);
+    }
     // What is delivered with this reply is part of the conversation: without it the assistant would say
     // "yes, we're open" right above "we're closed Monday".
     if (held.length) {
       const bosses = (await this.opts.messenger.managers(actor.companyId)).map((m) => first(m));
       const from = [...new Set(held.filter((r) => r.kind === "said" && bosses.includes(r.fromName)).map((r) => r.fromName))];
       const newer = from.map((name) => `\n(${name} is a manager, so this is newer than the stored company details.)`).join("") + "\n(They have seen this, so I don't need to repeat it.)";
-      this.opts.harness.sessions.append({ companyId: actor.companyId, userId: actor.userId, sessionId: `imessage:${msg.conversationId}` },
+      this.opts.harness.sessions.append({ companyId: actor.companyId, userId: actor.userId, sessionId: sessionFor(msg) },
         [{ role: "user", content: "(My waiting messages were shown to me.)" }, { role: "assistant", content: held.map(renderRelay).join("\n") + newer }]);
     }
     let outcome: ImessageOutcome;
+    let routed = false;
     try {
-      outcome = await this.route(msg, handle, actor, held);
+      const previous = msg.chatType === "dm" ? this.opts.reminders?.consumeFocus({ actor, channel: msg.channel, conversationId: msg.conversationId }) : undefined;
+      outcome = await this.route(msg, handle, actor, held, previous);
+      routed = true;
     } catch (err) {
-      // Messages from other people were already taken out of the queue: they must still arrive.
+      // Still include messages from other people when the assistant is unavailable.
       if (!held.length) throw err;
       this.log(`imessage turn failed: ${err instanceof Error ? err.name : "error"}`);
       outcome = { reply: TROUBLE_REPLY, route: "agent", sender: { known: true, handle, actor } };
     }
-    if (outcome.turn?.failed) outcome.reply = TROUBLE_REPLY;
+    if (outcome.turn?.failed) outcome.reply = this.failureReply(outcome.turn);
+    if (msg.chatType === "group" && outcome.turn) this.notifyAssignments(actor, msg, outcome);
     if (held.length) {
-      this.opts.messenger.shown(actor, held);
       // Their own text is answered first, then what others sent. Whatever is being delivered is said only once.
-      const delivered = held.map(renderRelay);
-      const own = (outcome.reply ?? "").split("\n").filter((line) => !delivered.includes(line.trim())).join("\n").trim();
-      outcome.reply = [own, delivered.join("\n")].filter(Boolean).join("\n\n");
+      outcome.reply = withWaitingMessages(outcome.reply, held);
+      if (waiting.length > held.length) outcome.reply += "\n\nMore messages are waiting. Text “next messages” to read them.";
     }
-    if (msg.channel === "whatsapp" && !outcome.turn?.failed) {
+    if (msg.channel === "whatsapp") {
       for (const [i, o] of (outcome.outbound ?? []).entries()) await this.noteSent(o.toPhone, o.text, `${msg.messageId}:${i}`);
     }
-    // A failed turn is not kept, so sending the text again can still work.
-    if (!outcome.turn?.failed) this.remember(actor.companyId, replayKey, outcome);
-    if (this.opts.memory) {
+    // A provider retry replays even a failed answer. A person trying again sends a new message ID.
+    this.opts.db.transaction(() => {
+      if (held.length) this.opts.messenger.shown(actor, held);
+      const due = this.opts.reminders?.dueOnReply(actor.companyId, msg.channel,
+        msg.chatType === "group" ? { conversationId: msg.conversationId } : { employeeId: actor.employeeId });
+      if (due?.length) outcome.reply = [outcome.reply, ...due.map((r) => r.text)].filter(Boolean).join("\n\n");
+      this.receipts.finish(actor.companyId, key, outcome);
+    }).immediate();
+    // Customer names and confirmation codes belong only in the booking book and the
+    // short-lived replay receipt. Never add them to searchable chat or model history.
+    // On an exception before routing finishes we don't know whether this text was private booking input.
+    if (this.opts.memory && routed && outcome.route !== "booking") {
       try {
         this.opts.memory.recordExchange({
           actor,
@@ -214,80 +257,182 @@ export class ImessageGateway {
     return outcome;
   }
 
-  /** Messages the channel should send now without being texted first. */
-  async outbox(): Promise<DueMessage[]> {
-    return this.opts.reminders ? this.opts.reminders.due() : [];
+  /** A verified assignment can notify its assignee. Never forward group text, model prose
+   * or a private task, even if the model included them in the surrounding explanation. */
+  private notifyAssignments(actor: Actor, msg: Message, outcome: ImessageOutcome) {
+    if (!can(actor, "tasks.assign_others") || !this.opts.registry.allowsWithoutApproval("message_person", actor)) return;
+    const room = groupFor(msg);
+    const notices = new Map<number, Ticket>();
+    for (const result of outcome.turn?.toolResults ?? []) {
+      if (!result.ok || result.replayed || result.verification?.status !== "verified" || result.resultKind !== "ticket") continue;
+      const { ticket, previous, deduplicated } = result.output as { ticket: Ticket; previous?: { assignee: string }; deduplicated?: boolean };
+      if (!ticket || deduplicated || !this.opts.groups.contains({ ...actor, group: room }, ticket)) continue;
+      if (result.tool === "create_ticket" || (result.tool === "update_ticket" && previous && previous.assignee !== ticket.assignee) ||
+          notices.has(ticket.id)) notices.set(ticket.id, ticket);
+    }
+    for (const t of notices.values()) {
+      if (t.status === "done" || !t.assigneeEmployeeId || t.assigneeEmployeeId === actor.employeeId) continue;
+      const sent = this.opts.messenger.deliver(actor.companyId, {
+        toEmployeeId: t.assigneeEmployeeId, toName: t.assignee, fromName: first(actor), kind: "answered",
+        // Always include an explicit date. A reply-only recipient could see this on a later day.
+        text: `${first(actor)} gave you a task: ${taskLabel(t)}.`,
+      });
+      if (sent.outbound) (outcome.outbound ??= []).push(sent.outbound);
+      if (!sent.reached) outcome.reply = [outcome.reply, `I saved #${t.id} but couldn't send a private notification.`].filter(Boolean).join("\n");
+    }
   }
 
-  async outboxResult(id: number, result: SendReport): Promise<void> {
-    const item = this.opts.reminders?.settle(id, result);
+  /** Messages the channel should send now without being texted first. */
+  async outbox(channel: Channel = "whatsapp", limit?: number, legacyWhatsapp = false): Promise<DueMessage[]> {
+    return this.opts.reminders ? this.opts.reminders.due(channel, limit, legacyWhatsapp) : [];
+  }
+
+  async outboxResult(id: number, result: SendReport, receipt?: ClaimReceipt): Promise<void> {
+    const item = this.opts.db.transaction(() => this.opts.reminders?.settle(id, result, receipt)).immediate();
     if (!item || item.status !== "sent") return;
+    if (item.conversationId) {
+      this.opts.memory?.transcript.record(item.companyId, {
+        channel: item.channel, conversationId: item.conversationId, messageId: `sent:outbox:${item.id}`,
+        chatType: "group", audience: "company", senderKind: "assistant", senderName: "Along",
+        text: item.text, sentAt: this.opts.clock().toISOString(),
+      });
+      return;
+    }
     const phone = item.employeeId ? this.opts.identities.phoneFor?.(item.companyId, { employeeId: item.employeeId }) : undefined;
-    if (phone) await this.noteSent(phone, item.text, `outbox:${item.id}`);
+    if (phone) await this.noteSent(phone, item.text, `outbox:${item.id}`, item);
   }
 
   /**
    * A message sent into someone's own chat is part of that conversation, so "what was that about?" or "done"
    * makes sense afterwards. WhatsApp chats are named by the person's number, so the chat is known in advance.
    */
-  private async noteSent(phone: string, text: string, id: string): Promise<void> {
+  private async noteSent(phone: string, text: string, id: string, item?: OutboxItem): Promise<void> {
     const to = await this.opts.identities.resolvePhone?.(phone);
-    if (!to) return;
-    const conversationId = `whatsapp:${phone}`;
-    this.opts.harness.sessions.append({ companyId: to.companyId, userId: to.userId, sessionId: `imessage:${conversationId}` },
+    if (!to || (item && (item.companyId !== to.companyId || item.employeeId !== to.employeeId))) return;
+    const channel = item?.channel ?? "whatsapp";
+    const conversationId = channel === "whatsapp" ? `whatsapp:${phone}` :
+      (this.opts.db.prepare(`SELECT conversation_id FROM channel_messages WHERE company_id = ? AND sender_user_id = ?
+        AND channel = ? AND chat_type = 'dm' AND sender_kind = 'person' ORDER BY seq DESC LIMIT 1`)
+        .get(to.companyId, to.userId, channel) as { conversation_id: string } | undefined)?.conversation_id;
+    if (!conversationId) return;
+    this.opts.harness.sessions.append({ companyId: to.companyId, userId: to.userId, sessionId: directSession(conversationId) },
       [{ role: "user", content: "(A message was sent to me.)" }, { role: "assistant", content: text }]);
     try {
-      this.opts.memory?.recordSent({ actor: to, channel: "whatsapp", conversationId, messageId: `sent:${id}:${phone}`, text });
+      this.opts.memory?.recordSent({ actor: to, channel, conversationId, messageId: `sent:${id}`, text });
     } catch (err) {
       this.log(`memory: could not save a sent message: ${String(err)}`);
     }
   }
 
-  private replay(companyId: string, key: string): ImessageOutcome | undefined {
-    const row = this.opts.db.prepare(`SELECT outcome_json FROM channel_outcomes WHERE company_id = ? AND message_key = ?`)
-      .get(companyId, key) as { outcome_json: string } | undefined;
-    if (!row) return undefined;
-    const outcome = JSON.parse(row.outcome_json) as ImessageOutcome;
-    return outcome.staffText ? { ...outcome, staffText: { ...outcome.staffText, duplicate: true } } : outcome;
-  }
-
-  private remember(companyId: string, key: string, outcome: ImessageOutcome): void {
-    const now = this.opts.clock();
-    this.opts.db.prepare(`DELETE FROM channel_outcomes WHERE created_at < ?`).run(new Date(now.getTime() - 7 * 86_400_000).toISOString());
-    // The trace is for the live playground view only; a redelivery needs the reply, files and relays.
-    const { turn: _turn, ...kept } = outcome;
-    this.opts.db.prepare(`INSERT OR IGNORE INTO channel_outcomes (company_id, message_key, outcome_json, created_at) VALUES (?, ?, ?, ?)`)
-      .run(companyId, key, JSON.stringify(kept), now.toISOString());
-  }
-
-  private async route(msg: z.infer<typeof imessageInboundSchema>, handle: string, actor: Actor, held: PendingRelay[]): Promise<ImessageOutcome> {
+  private async route(msg: Message, handle: string, actor: Actor, held: PendingRelay[], previous?: number): Promise<ImessageOutcome> {
     const sentAt = msg.sentAt ? new Date(msg.sentAt).toISOString() : this.opts.clock().toISOString();
     const sender = { known: true as const, handle, actor };
 
-    const wakeWord = this.wake.test(msg.text);
-    const addressed = msg.chatType === "dm" || wakeWord || GROUP_TASK_HINT.test(msg.text);
-    const text = msg.chatType === "group" ? msg.text.replace(this.wake, "").trim() || msg.text : msg.text;
+    const room = msg.chatType === "group" ? this.groupRouting.read(msg.text) : undefined;
+    const addressed = !room || room.addressed;
+    const text = room?.text ?? msg.text;
+    if (!room && /^(?:next|more) messages[!.?]*$/i.test(text)) {
+      return { reply: held.length ? null : "No more messages are waiting.", route: "understood", sender };
+    }
+    if (msg.channel === "telegram" && addressed && ["/start", "/help", "/stop"].includes(text)) {
+      const greeting = text === "/start" ? `Hi ${first(actor)}! I can send you reminders and team messages here. ` : "";
+      const reply = text === "/stop" ? "Proactive DMs are off. You can still ask me questions. Send /start to turn them back on."
+        : greeting + (room
+          ? 'Tag me, reply to me or try “remind us in 15 minutes to check the front desk”. DM me for private requests.'
+          : 'Try “remind me tomorrow at 9am to open up”, “when do I work?”, “what are our hours?” or “bookings tomorrow”. Send /stop to pause proactive DMs.');
+      return { reply, route: "understood", sender };
+    }
+    const notices: Outbound[] = [];
+    const booking = await this.opts.bookings?.handle({
+      actor, text, chatType: msg.chatType, messageKey: receiptKey(msg),
+      conversationId: JSON.stringify([msg.channel, msg.conversationId]),
+    }, () => this.prepareBookingNotice(actor, notices));
+    if (booking) return { reply: booking.reply, route: "booking", sender, ...(notices.length ? { outbound: notices } : {}) };
+    const period = recapPeriod(text);
+    if (period && addressed) {
+      if (room) return { route: "understood", sender, reply: "DM me for a private work recap." };
+      const profile = await this.opts.companyProfile.getCompanyProfile(contextOf(actor)).catch(() => null);
+      if (!profile?.timezone) return { route: "understood", sender, reply: "I couldn’t check the company time zone for this recap." };
+      const reply = await staffRecap({
+        actor, period, sessionId: sessionFor(msg), now: this.opts.clock(), timezone: profile.timezone,
+        registry: this.opts.registry, messenger: this.opts.messenger, bookings: this.opts.bookings,
+      });
+      return { route: "understood", sender, reply };
+    }
+    if (room) {
+      if (room.withdrawn) {
+        return { route: addressed ? "understood" : "group_observed", sender,
+          reply: addressed ? "I left the tasks unchanged and didn’t notify anyone." : null };
+      }
+      if (room.tagged && asksForPrivateRelay(text)) {
+        const contact = await this.coverageFromGroup(actor, text);
+        return { route: "understood", sender, ...contact };
+      }
+      // Never guess on an unaddressed question. These answers are built from stored records alone.
+      const topic = profileQuestion(text);
+      const shift = groupShiftQuestion(text, room.tagged);
+      if ((topic || shift) && this.opts.registry.allowsWithoutApproval(
+        topic ? "get_company_profile" : "get_schedule", { ...actor, group: groupFor(msg) }, sessionFor(msg))) {
+        const profile = await this.opts.companyProfile.getCompanyProfile(contextOf(actor)).catch(() => null);
+        const now = this.opts.clock();
+        const answer = topic
+          ? profile && knownProfileAnswer(profile, topic, now)
+          : shift && profile && await this.actions.groupSchedule({
+              actor, now, text, today: dateInTimezone(now, profile?.timezone ?? this.opts.defaultTimezone ?? "UTC"),
+              earlier: [], replies: [], only: true, sessionId: sessionFor(msg), messageKey: receiptKey(msg), topic: "schedule",
+            }, shift);
+        if (answer) return { reply: answer, route: "understood", sender };
+      }
+      if (room.tagged && (shift || asksForSchedule(text)) && !isShiftSwap(text)) {
+        return { reply: "I can’t verify that here. Try “who’s working Friday?” or DM me about the draft.", route: "understood", sender };
+      }
+      if (addressed && (parseToolApprovalCommand(text) ||
+          /^(?:(?:please|can you)\s+)*(?:(?:send|draft|write|read|show|make|create|update|change|check)\b.{0,45}\b(?:payroll|emails?|inbox|spreadsheet|documents?|pdf|files?|company profile)\b|(?:approve|deny)\b|(?:what|who|show|read)\b.{0,30}\b(?:private|waiting|pending|direct) messages?\b)/i.test(text))) {
+        return { reply: "Please text me privately for that. Everyone here can see my replies.", route: "understood", sender };
+      }
+    }
     const managerDm = actor.role === "manager" && msg.chatType === "dm";
+    if (isShiftSwap(text)) {
+      if (!addressed) return { reply: null, route: "group_observed", sender };
+      if (!managerDm) return { reply: "Please ask a manager in a direct message to review the shift swap.", route: "understood", sender };
+      const trusted = { ...actor, directMessage: true as const };
+      if (!["get_schedule", "generate_schedule", "validate_schedule"].every((tool) =>
+          this.opts.registry.allowsWithoutApproval(tool, trusted, sessionFor(msg)))) {
+        return { reply: "Your scheduling permissions require a separate review. I left the draft unchanged.", route: "understood", sender };
+      }
+      const swapped = await handleShiftSwap({
+        scheduling: this.opts.scheduling, ctx: { ...contextOf(actor), idempotencyKey: receiptKey(msg) }, text,
+      });
+      const reply = swapped?.reply ?? "Which two people and days should I swap? For example, “swap Maya Monday and Lucas Tuesday”.";
+      this.opts.harness.sessions.append({ companyId: actor.companyId, userId: actor.userId, sessionId: sessionFor(msg) },
+        [{ role: "user", content: msg.text }, { role: "assistant", content: reply }]);
+      return { reply, route: "understood", sender };
+    }
 
     let topic: Topic | undefined;
-    const command = parseToolApprovalCommand(msg.text);
+    const command = parseToolApprovalCommand(text);
     if (command && managerDm) {
       const decided = await this.approve(command, msg, actor);
-      if (decided) return { reply: decided, route: "understood", sender };
+      if (decided) return { ...decided, route: "understood", sender };
     }
     if (this.opts.reminders && addressed) {
-      const set = await this.opts.reminders.handle({ actor, text, messageId: msg.messageId, conversationId: msg.conversationId, chatType: msg.chatType });
+      const set = await this.opts.reminders.handle({
+        actor, text, messageId: msg.messageId, conversationId: msg.conversationId, chatType: msg.chatType, channel: msg.channel,
+        // A timed reminder has its own audience checks. Check the operator's policy here
+        // independently from the model tool list (which never includes relays in groups).
+        previous, allowMessages: this.opts.registry.allowsWithoutApproval("message_person", actor),
+      });
       if (set) {
-        this.opts.harness.sessions.append({ companyId: actor.companyId, userId: actor.userId, sessionId: `imessage:${msg.conversationId}` },
+        this.opts.harness.sessions.append({ companyId: actor.companyId, userId: actor.userId, sessionId: sessionFor(msg) },
           [{ role: "user", content: msg.text }, { role: "assistant", content: set.reply }]);
         if (!set.rest) return { reply: set.reply, route: "understood", sender };
         const other = await this.route({ ...msg, text: set.rest }, handle, actor, held);
         // The reminder is set either way, so a failure in the rest must not read as "nothing happened".
-        const reply = [set.reply, other.turn?.failed ? TROUBLE_REPLY : other.reply].filter(Boolean).join("\n\n");
+        const reply = [set.reply, other.turn?.failed ? this.failureReply(other.turn) : other.reply].filter(Boolean).join("\n\n");
         return { ...other, reply, ...(other.turn ? { turn: { ...other.turn, failed: false } } : {}) };
       }
     }
-    if (msg.chatType === "dm" && this.opts.interpreter && (!command || managerDm)) {
+    if (msg.chatType === "dm" && (this.opts.interpreter || DIRECT_ANSWER.test(text)) && (!command || managerDm)) {
       const understood = await this.understand(msg, actor, sender, sentAt, held);
       if ("outcome" in understood) return understood.outcome;
       topic = understood.topic;
@@ -310,7 +455,7 @@ export class ImessageGateway {
       const ack = acknowledgement(actor, reading);
       if (!TASK_HINT.test(text) && !RELAY_HINT.test(text)) {
         // In a group, an availability text that isn't addressed to the assistant is saved quietly.
-        if (msg.chatType === "group" && !wakeWord) return { reply: null, route: "group_observed", sender, staffText };
+        if (room && !room.tagged) return { reply: null, route: "group_observed", sender, staffText };
         return { reply: ack, route: "staff_text_ack", sender, staffText };
       }
       // "I can't do Saturday, and the dishwasher is leaking" / "ask the manager if I can take Friday off":
@@ -323,19 +468,68 @@ export class ImessageGateway {
     return { reply: turn.reply, route: "agent", sender, staffText, turn, attachments: turnAttachments(turn), outbound: turnRelays(turn) };
   }
 
+  private async prepareBookingNotice(actor: Actor, outbound: Outbound[]): Promise<QueueBookingNotice> {
+    const { messenger, registry } = this.opts;
+    const unavailable = actor.role === "manager"
+      ? " I couldn't notify the requester here."
+      : " Please ask a manager to check pending bookings. I couldn't notify one here.";
+    if (!registry.allowsWithoutApproval("message_person", actor)) return () => unavailable;
+    const accounts = actor.role === "manager" ? [] : await messenger.managers(actor.companyId);
+    return ({ id, action, status, created_employee_id }) => {
+      const request = action === "requested";
+      const employee = request
+        ? accounts.find((a) => a.employeeId && messenger.readyHandle(actor.companyId, a.employeeId))?.employeeId
+        : created_employee_id;
+      if (!employee || employee === actor.employeeId) return unavailable;
+      const text = request
+        ? `Booking request #${id} needs review. Text “booking #${id}” for details.`
+        : `Your booking #${id} was ${action}${action === "moved" ? ` (${status})` : ""}. Text “booking #${id}” for details.`;
+      const sent = messenger.deliver(actor.companyId, {
+        toEmployeeId: employee, kind: request ? "manager_review" : "answered", fromName: "Along", text,
+      });
+      if (!sent.reached) return unavailable;
+      if (sent.outbound) outbound.push(sent.outbound);
+      return request ? " I queued a private notice for a manager." : " I queued a private notice for the requester.";
+    };
+  }
+
+  /** A tagged, fully specified shift query is a separate command. Never run a private
+   * conversation or expose outstanding private requests to answer a group message. */
+  private async coverageFromGroup(actor: Actor, text: string): Promise<{ reply: string; outbound?: Outbound[] }> {
+    const privately = { reply: "Please DM me to contact a teammate. For coverage here, tag me and say “ask Maya if she can cover Friday”." };
+    if (!this.opts.registry.allowsWithoutApproval("message_person", actor)) {
+      return { reply: "Your current messaging permissions don't allow me to contact a teammate here." };
+    }
+    const profile = await this.opts.companyProfile.getCompanyProfile(contextOf(actor)).catch(() => null);
+    if (!profile?.timezone) return privately;
+    const request = groupCoverage(text, dateInTimezone(this.opts.clock(), profile.timezone));
+    if (!request) return privately;
+    const who = await this.opts.messenger.find(actor, request.name);
+    if (who.status !== "found") return { reply: "Which teammate should I ask? Please include their full name and the day." };
+    const asked = await this.opts.messenger.ask(actor, who.person, request.question);
+    if (!asked.reached) return { reply: asked.reply.includes("/start") ? asked.reply : "I couldn't reach that teammate here. Please check with them directly." };
+    return {
+      reply: `I'll check with ${who.person.name} and pass their answer to you privately. The schedule is unchanged.`,
+      ...(asked.outbound ? { outbound: [asked.outbound] } : {}),
+    };
+  }
+
   /**
    * "APPROVE" from a manager in their own chat. The store only releases actions proposed to this person in
    * this conversation. A bare "approve" that could also mean a coworker's question is asked about, not guessed.
    */
-  private async approve(command: NonNullable<ReturnType<typeof parseToolApprovalCommand>>, msg: z.infer<typeof imessageInboundSchema>, actor: Actor): Promise<string | undefined> {
-    const ctx = { actor, now: this.opts.clock(), sessionId: `imessage:${msg.conversationId}`, source: "direct" as const };
+  private async approve(command: NonNullable<ReturnType<typeof parseToolApprovalCommand>>, msg: Message, actor: Actor) {
+    const ctx = { actor, now: this.opts.clock(), sessionId: sessionFor(msg), source: "direct" as const };
     const questions = this.opts.messenger.waitingFor(actor);
     if (!command.token && questions.length) {
       if (!this.opts.registry.pendingApprovals(ctx)) return undefined;
-      return `Which one: the action I'm holding for you, or ${questions.map((r) => `${r.fromName}'s question`).join(" or ")}? ` +
-        `For the action, reply ${command.action === "approve" ? "APPROVE" : "CANCEL"} with its code. For a question, say who, like "yes to ${questions[0].fromName}".`;
+      return { reply: `Which one: the action I'm holding for you, or ${questions.slice(0, 4).map((r) => `${r.fromName}'s question`).join(" or ")}? ` +
+        `For the action, reply ${command.action === "approve" ? "APPROVE" : "CANCEL"} with its code. For a question, say who, like "yes to ${questions[0].fromName}".` };
     }
-    return (await resolveToolApproval(this.opts.registry, command, ctx)).reply;
+    const { reply, toolResult } = await resolveToolApproval(this.opts.registry, command, ctx);
+    if (!toolResult) return { reply };
+    const result = { toolResults: [summarizeToolResult("approval", toolResult)] };
+    return { reply, attachments: turnAttachments(result), outbound: turnRelays(result) };
   }
 
   /**
@@ -343,19 +537,22 @@ export class ImessageGateway {
    * acts. Anything it doesn't cover goes to the agent with the tools that fit its topic.
    */
   private async understand(
-    msg: z.infer<typeof imessageInboundSchema>, actor: Actor, sender: ImessageOutcome["sender"], sentAt: string, held: PendingRelay[],
+    msg: Message, actor: Actor, sender: ImessageOutcome["sender"], sentAt: string, held: PendingRelay[],
   ): Promise<{ outcome: ImessageOutcome } | { topic?: Topic }> {
-    const sessionId = `imessage:${msg.conversationId}`;
+    const sessionId = sessionFor(msg);
     const finish = (reply: string, extra: Partial<ImessageOutcome> = {}) => {
       // The agent's own history needs these turns too, or its next answer ignores what was just said.
       this.opts.harness.sessions.append({ companyId: actor.companyId, userId: actor.userId, sessionId },
         [{ role: "user", content: msg.text }, { role: "assistant", content: reply }]);
       return { outcome: { reply, route: "understood" as const, sender, ...extra } };
     };
+    if (held.length && /^(?:(?:hi|hey|good (?:morning|evening)|morning)[,!.\s]+)*(?:what['’]?s new|any(?:thing)? (?:new|updates?|news|messages?|i should know))[\s!?.,]*$/i.test(msg.text)) {
+      return finish("");
+    }
     if (isSimpleAcknowledgement(msg.text)) {
       // "hi" or "thanks" needs no model. With something waiting, what is waiting is the reply.
       if (held.length) return finish(GREETING.test(msg.text) ? `Hey ${first(actor)}!` : "");
-      return finish(/thank/i.test(msg.text) ? "Anytime!" : /bye/i.test(msg.text) ? "Talk soon!" : GREETING.test(msg.text) ? `Hey ${first(actor)}! What do you need?` : "👍");
+      return finish(/thank|thx|^ty\b/i.test(msg.text) ? "Anytime!" : /bye/i.test(msg.text) ? "Talk soon!" : GREETING.test(msg.text) ? `Hey ${first(actor)}! What do you need?` : "👍");
     }
 
     const profile = await this.opts.companyProfile.getCompanyProfile(contextOf(actor)).catch(() => null);
@@ -363,16 +560,26 @@ export class ImessageGateway {
     const now = this.opts.clock();
     const recent = this.opts.memory?.transcript.list(actor.companyId, msg.conversationId, { limit: 8, viewer: actor }) ?? [];
     const fromSender = recent.filter((m) => m.senderKind === "person").map((m) => m.text);
-    const base = { actor, now, sessionId, messageKey: `imessage:${msg.messageId}` };
+    const base = { actor, now, sessionId, messageKey: `channel:${receiptKey(msg)}` };
     const roster = await this.opts.employees.listEmployees(contextOf(actor));
     const { messenger } = this.opts;
-    const reading = await this.opts.interpreter!.interpret({
+    const waiting = messenger.waitingFor(actor);
+    const finished = FINISHED_AND_NOTIFY.test(msg.text);
+    const cover = actor.role !== "manager" && needsCover(msg.text);
+    const answer = waiting.length > 0 && DIRECT_ANSWER.test(msg.text);
+    // Only handle explicit decisions when the recipient has already seen a question.
+    const forced: Act | undefined = finished || cover || answer ? {
+      intent: finished ? "change_task" : answer ? "answer_request" : "ask_person",
+      text: msg.text, person: finished ? "me" : answer ? "" : "the manager",
+      task: "", due: "", answer: "none", change: finished ? "done" : "none",
+    } : undefined;
+    const reading = forced ? { topic: "chat" as const, acts: [forced] } : await this.opts.interpreter?.interpret({
       text: msg.text,
       sender: { name: first(actor), level: levelOf(actor) },
       managers: (await messenger.managers(actor.companyId)).map((m) => first(m)),
       team: roster.map((e) => e.name),
       recent: recent.slice(-6).map((m) => ({ from: m.senderKind === "assistant" ? "Along" : m.senderName.split(" ")[0], text: m.text })),
-      waitingForSender: messenger.waitingFor(actor).map((r) => ({ from: r.fromName, text: r.text })),
+      waitingForSender: waiting.slice(-6).map((r) => ({ from: r.fromName, text: r.text.slice(0, 400) })),
       askedBySender: messenger.askedBy(actor).slice(-3).map((r) => ({ to: r.toName, text: r.text, status: r.decision ?? "no answer yet" })),
       tasks: (await this.actions.openTasks(base)).slice(0, 12).map((t) => ({ id: t.id, title: t.title, assignee: t.assignee })),
     });
@@ -388,10 +595,14 @@ export class ImessageGateway {
     // "have jamie call the repair guy" is one task, not a task and a message with the same words.
     const alsoTask = (a: Act) => a.intent === "pass_message" && reading.acts.some((t) => t.intent === "create_task" && t.person === a.person && !!t.task && saidIn(t.task, a.text));
     const fresh = reading.acts.filter((a) => !repeated(a) && !alsoTask(a));
-    const acts = (fresh.length ? fresh : reading.acts).map((a): Act => (a.intent === "availability" && (actor.role === "manager" || QUESTION.test(msg.text)) ? { ...a, intent: "other" } : a));
+    // Repeated identical acts must not create a second task, send or acknowledgement.
+    const unique = new Map((fresh.length ? fresh : reading.acts).map((a) => [
+      JSON.stringify([a.intent, a.person, a.text, a.answer, a.task, a.change, a.due]), a,
+    ]));
+    const acts = [...unique.values()].map((a): Act => (a.intent === "availability" && (actor.role === "manager" || QUESTION.test(msg.text)) ? { ...a, intent: "other" } : a));
 
     const ctx: ActionContext = {
-      ...base, text: msg.text, earlier: fromSender, today: dateInTimezone(now, timezone), only: reading.acts.length === 1, delivered: held.flatMap((r) => (r.requestId ? [r.requestId] : [])), topic: reading.topic,
+      ...base, text: msg.text, earlier: fromSender, timezone, today: dateInTimezone(now, timezone), only: acts.length === 1, delivered: held.flatMap((r) => (r.requestId ? [r.requestId] : [])), topic: reading.topic,
       replies: recent.filter((m) => m.senderKind === "assistant").map((m) => m.text),
     };
     const replies: string[] = [];
@@ -400,12 +611,22 @@ export class ImessageGateway {
     let agentTopic = reading.topic;
     let staffText: ImessageOutcome["staffText"];
     let absorbed = false;
+    let capturedAvailability = false;
     for (const [index, act] of acts.entries()) {
       // "can maya take it" was already turned into a question for the manager.
       if (absorbed && ["pass_message", "ask_person"].includes(act.intent)) continue;
       const part = act.text && saidIn(act.text, msg.text) ? act.text : "";
       if (act.intent === "availability") {
-        const captured = await this.captureStaffText(actor, msg, acts.length > 1 && part ? part : msg.text, sentAt, false, true);
+        // One provider message has one inbox row. Read its complete availability once,
+        // even if the interpreter split the same statement into multiple actions.
+        if (capturedAvailability) continue;
+        capturedAvailability = true;
+        const statement = acts.some((a) => a.intent !== "availability") ? staffAvailabilityPart(msg.text, part, taskInstruction) : msg.text;
+        if (!statement) {
+          replies.push("Please send your availability in a separate text so I can keep the dates and hours together.");
+          continue;
+        }
+        const captured = await this.captureStaffText(actor, msg, statement, sentAt, false, true);
         if (captured) {
           staffText = captured.staffText;
           replies.push(acknowledgement(actor, captured.reading));
@@ -425,23 +646,34 @@ export class ImessageGateway {
     const rest = [...new Set(forAgent.filter(Boolean))].join("\n");
     if (!rest) return finish(replies.join("\n\n"), { staffText, outbound });
     // The agent gets only the part that is still open, so it can't redo what is already done.
-    const turn = await this.agentTurn(actor, msg, rest, agentTopic);
-    const reply = [...replies, turn.failed ? TROUBLE_REPLY : turn.reply].join("\n\n");
+    const turn = await this.agentTurn(actor, msg, rest, agentTopic, true);
+    const reply = [...replies, turn.failed ? this.failureReply(turn) : turn.reply].join("\n\n");
     return { outcome: { reply, route: "agent", sender, staffText, turn: { ...turn, failed: false }, attachments: turnAttachments(turn), outbound: [...outbound, ...turnRelays(turn)] } };
   }
 
-  private async agentTurn(actor: Actor, msg: z.infer<typeof imessageInboundSchema>, text: string, topic?: Topic) {
+  private failureReply(turn: AgentTurnResult): string {
+    const receipts = turn.toolResults.filter((r) => this.opts.registry.get(r.tool)?.mutating &&
+      (r.ok || r.status === "uncertain" || r.status === "partial" || r.status === "awaiting_approval")).map(renderToolOutcome);
+    return receipts.length ? [...new Set(receipts)].join("\n") + "\nI couldn't finish the rest." : TROUBLE_REPLY;
+  }
+
+  private async agentTurn(actor: Actor, msg: Message, text: string, topic?: Topic, partial = false) {
+    // A model-selected fragment can drop "do not", a name or a condition. Never let that
+    // fragment authorize a write, even if the words it kept all occur in the original.
+    const allowed = msg.chatType === "group" ? this.groupRouting.read(msg.text).allowedTools : undefined;
+    const allowedTools = partial ? (allowed ?? this.opts.registry.names()).filter((n) => this.opts.registry.get(n)?.mutating === false) : allowed;
     return this.opts.harness.handleMessage({
       ...(topic ? { coreTools: toolsForTopic(topic) } : {}),
-      sessionId: `imessage:${msg.conversationId}`,
-      actor,
+      sessionId: sessionFor(msg),
+      actor: msg.chatType === "group" ? { ...actor, group: groupFor(msg) } : { ...actor, directMessage: true },
+      ...(allowedTools ? { allowedTools } : {}),
       text,
-      messageId: `imessage:${msg.messageId}`,
+      messageId: `channel:${receiptKey(msg)}`,
     });
   }
 
-  private async captureStaffText(actor: Actor, msg: z.infer<typeof imessageInboundSchema>, text: string, sentAt: string, understoodOtherwise = false, saidAvailability = false) {
-    if (!actor.employeeId) return undefined;
+  private async captureStaffText(actor: Actor, msg: Message, text: string, sentAt: string, understoodOtherwise = false, saidAvailability = false) {
+    if (!actor.employeeId || taskInstruction(text)) return undefined;
     const ctx: ServiceContext = {
       companyId: actor.companyId,
       actor: { userId: actor.userId, role: actor.role, employeeId: actor.employeeId },
@@ -454,12 +686,12 @@ export class ImessageGateway {
     const reading = await classifyStaffText({ text, sentAt, actor, speaker, roster, timezone, now: this.opts.clock() });
     // "Actually I can work Saturday after all" states nothing new, but it cancels an earlier text:
     // save it with the others so the schedule intake sees the late correction.
-    const correction = !reading.schedulingRelated && isCorrection(text) && this.hasRecentStaffText(actor.companyId, speaker.id, sentAt);
+    const correction = !reading.schedulingRelated && isAvailabilityCorrection(text);
     // Read as availability but not a pattern the rules know: kept word for word for the manager's next schedule.
     const unsure = saidAvailability && /\b(?:work|free|available|availability|mornings?|afternoons?|evenings?|nights?|weekends?|(?:mon|tues|wednes|thurs|fri|satur|sun)days?)\b/i.test(text);
     if (!reading.schedulingRelated && !correction && !unsure) return undefined;
     // The model read this as something else ("and what are our hours"): only a plain, complete statement overrides it.
-    if (understoodOtherwise && !reading.constraints.some((c) => c.status === "apply")) return undefined;
+    if (understoodOtherwise && !correction && !reading.constraints.some((c) => c.status === "apply")) return undefined;
 
     const { duplicate } = this.opts.staffTexts.record(actor.companyId, {
       channel: msg.channel,
@@ -472,7 +704,8 @@ export class ImessageGateway {
       chatType: msg.chatType,
     });
     return {
-      reading: correction ? { ...reading, correction: true } : reading,
+      reading: correction && /\b(?:actually|after all|never ?mind|no longer|instead|correction)\b/i.test(text)
+        ? { ...reading, correction: true } : reading,
       staffText: {
         recorded: true,
         duplicate,
@@ -484,11 +717,6 @@ export class ImessageGateway {
         questions: reading.questions,
       },
     };
-  }
-
-  private hasRecentStaffText(companyId: string, employeeId: string, sentAt: string): boolean {
-    const from = new Date(Date.parse(sentAt) - STAFF_TEXT_LOOKBACK_DAYS * 86_400_000).toISOString();
-    return this.opts.staffTexts.list(companyId, { from, to: sentAt }).some((t) => t.employeeId === employeeId);
   }
 
   private log(line: string) {
@@ -503,10 +731,19 @@ export class ImessageGateway {
 export function acknowledgement(actor: Actor, reading: StaffTextReading & { correction?: boolean }): string {
   const first = actor.displayName.replace(/\s*\(.*\)\s*$/, "").split(/\s+/)[0] || "there";
   if (reading.correction && !reading.constraints.length) {
-    return `Got it, ${first}. I've noted the change to what you said earlier; your manager will see it when the next schedule is made.`;
+    return `Got it, ${first}. I've noted the change for your manager to review with the next schedule.`;
   }
-  const describe = (status: string) =>
-    reading.constraints.filter((c) => c.status === status).map((c) => describeForSender(c, actor.employeeId));
+  const describe = (status: string) => {
+    const lines: string[] = [];
+    const monthly = [];
+    for (const c of reading.constraints) {
+      if (c.status !== status) continue;
+      if (c.kind !== "available" && c.employeeId === actor.employeeId && c.date && isMonthPattern(c.evidence)) {
+        monthly.push(c);
+      } else lines.push(describeForSender(c, actor.employeeId));
+    }
+    return [...lines, ...monthAvailabilityLines(monthly).map((line) => `you're ${line}`)];
+  };
   const applied = describe("apply");
   const confirm = describe("needs_confirmation");
   const parts: string[] = [];
@@ -517,9 +754,23 @@ export function acknowledgement(actor: Actor, reading: StaffTextReading & { corr
     parts.push(`${applied.length ? "I'll also" : `Thanks, ${first}. I'll`} ask your manager to confirm: ${joinList(confirm)}.`);
   }
   if (!parts.length) {
-    parts.push(`Thanks, ${first}. I passed this to your manager; it will be reviewed when the next schedule is made.`);
+    parts.push(`Noted, ${first}. Your manager can review this when making the next schedule.`);
   }
   return parts.join(" ");
+}
+
+/** Keep genuine notes intact. Fold a generated assignment notice into the matching list entry. */
+function withWaitingMessages(reply: string | null, held: PendingRelay[]) {
+  const delivered = held.map(renderRelay);
+  const own = (reply ?? "").split("\n").filter((line) => !delivered.includes(line.trim()));
+  const separate: string[] = [];
+  for (const [index, row] of held.entries()) {
+    const assignment = row.kind === "answered" && !row.requestId && /^.+ gave you a task: (#\d+ .+)\.$/.exec(row.text);
+    const match = assignment ? own.findIndex((line) => line.trim() === assignment[1]) : -1;
+    if (match >= 0) own[match] = delivered[index];
+    else separate.push(delivered[index]);
+  }
+  return [own.join("\n").trim(), separate.join("\n")].filter(Boolean).join("\n\n");
 }
 
 function joinList(items: string[]): string {

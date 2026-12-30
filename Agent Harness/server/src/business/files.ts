@@ -65,7 +65,7 @@ export interface FileProvider {
   commitIndex(actor: HarnessActor, fileId: string, prepared: PreparedFile): FileMetadata;
   index(actor: HarnessActor, fileId: string, signal?: AbortSignal): Promise<FileMetadata>;
   list(actor: HarnessActor, limit?: number): FileList | Promise<FileList>;
-  search(actor: HarnessActor, query: string, limit?: number): FileMatches | Promise<FileMatches>;
+  search(actor: HarnessActor, query: string, limit?: number, fileId?: string): FileMatches | Promise<FileMatches>;
   read(actor: HarnessActor, fileId: string, query?: string, signal?: AbortSignal): Promise<FileMatches>;
 }
 
@@ -259,9 +259,9 @@ export class LocalFileProvider implements FileProvider {
     };
   }
 
-  search(actor: HarnessActor, query: string, limit = 4): FileMatches {
+  search(actor: HarnessActor, query: string, limit = 4, fileId?: string): FileMatches {
     const { refs, entries } = this.currentFiles(actor);
-    return this.retrieve(actor, refs, entries, query, limit);
+    return this.retrieve(actor, fileId ? refs.filter((ref) => ref.id === fileId) : refs, entries, query, limit);
   }
 
   async read(actor: HarnessActor, fileId: string, query?: string, signal?: AbortSignal): Promise<FileMatches> {
@@ -341,9 +341,12 @@ export function registerFileTools(registry: ToolRegistry, provider: FileProvider
   });
   registry.register(defineTool({
     ...common, name: "file_search", description: "Find relevant excerpts in indexed company files. Use short keywords.",
-    inputSchema: z.strictObject({ query, limit: limit(MAX_MATCHES) }), outputSchema: searchOutput,
+    inputSchema: z.strictObject({ query, limit: limit(MAX_MATCHES), fileId: z.uuid().optional() }), outputSchema: searchOutput,
     intent: (text) => /\b(?:search|find|look up|retrieve|read|check|what|which)\b[\s\S]*\b(?:files?|documents?|handbook|manual|upload\w*|attachment|employee policy)\b/i.test(text),
-    execute: ({ query, limit }, ctx) => provider.search(ctx.actor, query, limit),
+    execute: async ({ query, limit, fileId }, ctx) => {
+      const result = await provider.search(ctx.actor, query, limit, fileId);
+      return fileId ? { ...result, matches: result.matches.filter((m) => m.fileId === fileId) } : result;
+    },
     formatForModel: modelMatches,
     examples: [{ label: "Refund rules", input: { query: "refund cancellation policy" } }],
   }));

@@ -9,7 +9,7 @@ import type {
 } from "../contracts";
 import { levelOf, type AccessLevel } from "../access/levels";
 import { hasRole } from "./scheduler/solver";
-import { normalizePhone } from "../channels/phone";
+import { normalizeStaffHandle } from "../channels/phone";
 import type { DB } from "./db";
 import type { CompanySeed } from "./seeds";
 
@@ -24,7 +24,19 @@ export class LocalDirectory implements IdentityService, EmployeeDirectory {
 
   private readonly levels = new Map<string, AccessLevel>();
 
-  constructor(private readonly db: DB) {}
+  constructor(private readonly db: DB, private readonly contactsOnly = false) {
+    if (contactsOnly) {
+      // A dedicated listener sees only its provisioned identities. Never clear saved
+      // dashboard links or inherit accounts removed/demoted since the last launch.
+      db.exec(`
+        CREATE TEMP TABLE phone_contacts AS SELECT * FROM main.phone_contacts WHERE 0;
+        CREATE UNIQUE INDEX temp.channel_handle ON phone_contacts (phone);
+        CREATE TEMP TABLE users AS SELECT * FROM main.users WHERE 0;
+        CREATE UNIQUE INDEX temp.channel_user ON users (user_id);
+        CREATE UNIQUE INDEX temp.channel_employee ON users (company_id, employee_id);
+      `);
+    }
+  }
 
   /** Place a roster employee in the hierarchy (seed `accessLevels`, then ACCESS_LEVELS). */
   setLevel(companyId: string, employeeId: string, level: AccessLevel): void {
@@ -62,8 +74,10 @@ export class LocalDirectory implements IdentityService, EmployeeDirectory {
       });
       for (const [employeeId, level] of Object.entries(s.accessLevels ?? {})) this.setLevel(s.profile.companyId, employeeId, level);
       for (const u of s.testUsers) {
-        insert.run(u.userId, s.profile.companyId, u.role, u.displayName, u.employeeId ?? null);
+        const added = insert.run(u.userId, s.profile.companyId, u.role, u.displayName, u.employeeId ?? null);
+        if (this.contactsOnly && !added.changes) throw new Error("Duplicate staff account or employee in company rosters.");
       }
+      if (this.contactsOnly) continue;
       for (const c of s.contacts ?? []) {
         this.addContact({ phone: c.phone, companyId: s.profile.companyId, employeeId: c.employeeId, userId: c.userId });
       }
@@ -75,7 +89,7 @@ export class LocalDirectory implements IdentityService, EmployeeDirectory {
    * replaces the earlier link, so local overrides (IMESSAGE_CONTACTS) win over seed data.
    */
   addContact(contact: { phone: string; companyId: string; employeeId?: string; userId?: string }): void {
-    const phone = normalizePhone(contact.phone);
+    const phone = normalizeStaffHandle(contact.phone);
     if (!phone) throw new Error(`"${contact.phone}" is not a phone number (use E.164, e.g. +13105550101).`);
     if (!contact.employeeId && !contact.userId) throw new Error(`Contact ${phone} needs an employeeId or a userId.`);
     this.db
@@ -87,15 +101,10 @@ export class LocalDirectory implements IdentityService, EmployeeDirectory {
       .run(phone, contact.companyId, contact.employeeId ?? null, contact.userId ?? null);
   }
 
-  /** Drops every phone link, so only the numbers added next can be texted or recognised. */
-  clearContacts(): void {
-    this.db.prepare(`DELETE FROM phone_contacts`).run();
-  }
-
-  /** Company of a known user id (sync; used when applying contact overrides at startup). */
-  userCompany(userId: string): string | undefined {
-    const row = this.db.prepare(`SELECT company_id FROM users WHERE user_id = ?`).get(userId) as { company_id: string } | undefined;
-    return row?.company_id;
+  /** Resolve aliases before validating the operator's contact list. */
+  contactAccount(userId: string): Pick<Actor, "companyId" | "employeeId"> | undefined {
+    const row = this.db.prepare(`SELECT * FROM users WHERE user_id = ?`).get(userId) as UserRow | undefined;
+    return row ? toActor(row) : undefined;
   }
 
   /** Playground: the phone contacts of one company (for the iMessage simulator). */
@@ -132,7 +141,7 @@ export class LocalDirectory implements IdentityService, EmployeeDirectory {
    * the user account that already carries that employee id). Unknown numbers → null.
    */
   async resolvePhone(raw: string): Promise<Actor | null> {
-    const phone = normalizePhone(raw);
+    const phone = normalizeStaffHandle(raw);
     if (!phone) return null;
     const row = this.db.prepare(`SELECT * FROM phone_contacts WHERE phone = ?`).get(phone) as ContactRow | undefined;
     if (!row) return null;
@@ -180,8 +189,8 @@ export class LocalDirectory implements IdentityService, EmployeeDirectory {
         .get(companyId, target.employeeId) as { user_id: string; employee_id: string | null } | undefined);
     }
     if (target.userId) {
-      addUser(this.db.prepare(`SELECT user_id, employee_id FROM users WHERE user_id = ?`)
-        .get(target.userId) as { user_id: string; employee_id: string | null } | undefined);
+      addUser(this.db.prepare(`SELECT user_id, employee_id FROM users WHERE company_id = ? AND user_id = ?`)
+        .get(companyId, target.userId) as { user_id: string; employee_id: string | null } | undefined);
     }
     const rows = this.db.prepare(`SELECT phone, employee_id, user_id FROM phone_contacts WHERE company_id = ?`)
       .all(companyId) as { phone: string; employee_id: string | null; user_id: string | null }[];

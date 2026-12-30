@@ -26,6 +26,7 @@ function start(replies: string[] = [], relay: "pending" | "instant" = "pending")
     interpreter: { interpret: async (input) => { seen.push(input); return queue.shift() ?? null; } },
   });
   return async (sender: string, text: string, acts?: Act[], extra: { topic?: Understanding["topic"]; messageId?: string } = {}): Promise<ImessageOutcome> => {
+    queue.length = 0;
     if (acts) queue.push({ acts, topic: extra.topic ?? "chat" });
     return rt.imessage.handle({ conversationId: `dm-${sender}`, messageId: extra.messageId ?? `r${++n}`, sender, text, chatType: "dm" });
   };

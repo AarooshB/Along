@@ -54,7 +54,8 @@ export class RequestStore {
     return this.db.transaction(() => {
       const same = this.db.prepare(
         `SELECT * FROM person_requests WHERE company_id = ? AND from_employee_id = ? AND to_employee_id = ? AND answered_at IS NULL
-           AND ((kind = 'time_off' AND ? = 'time_off' AND dates = ?) OR LOWER(text) = LOWER(?)) ORDER BY id DESC LIMIT 1`,
+           AND kind = ? AND ((kind = 'time_off' AND dates = ?) OR (kind = 'question' AND LOWER(text) = LOWER(?)))
+           ORDER BY id DESC LIMIT 1`,
       ).get(companyId, r.fromEmployeeId, r.toEmployeeId, r.kind, JSON.stringify(r.dates), r.text) as Row | undefined;
       if (same) return { request: toRequest(same), duplicate: true };
       const row = this.db.prepare(
@@ -71,11 +72,23 @@ export class RequestStore {
     for (const id of ids) stmt.run(this.clock().toISOString(), companyId, id);
   }
 
+  /** A confirmed non-delivery must not block the sender from asking again. The outbox keeps the failed receipt. */
+  withdrawUnsent(companyId: string, id: number): void {
+    this.db.prepare("DELETE FROM person_requests WHERE company_id = ? AND id = ? AND seen_at IS NULL AND answered_at IS NULL")
+      .run(companyId, id);
+  }
+
+  cancelQueuedAnswer(companyId: string, id: number): number {
+    return this.db.prepare(`UPDATE outbox SET status = 'cancelled', settled_at = ? WHERE company_id = ?
+      AND kind = 'answer' AND request_id = ? AND status = 'scheduled'`)
+      .run(this.clock().toISOString(), companyId, id).changes;
+  }
+
   /** Records the answer once. Only the person who was asked can answer; false when it was already answered. */
   answer(companyId: string, id: number, by: string, decision: Decision, answer: string): boolean {
     return this.db.prepare(
       `UPDATE person_requests SET answered_at = ?, decision = ?, answer = ?
-       WHERE company_id = ? AND id = ? AND to_employee_id = ? AND answered_at IS NULL`,
+       WHERE company_id = ? AND id = ? AND to_employee_id = ? AND seen_at IS NOT NULL AND answered_at IS NULL`,
     ).run(this.clock().toISOString(), decision, answer, companyId, id, by).changes === 1;
   }
 
@@ -87,12 +100,14 @@ export class RequestStore {
     ).run(this.clock().toISOString(), decision, answer, companyId, id, by, decision).changes === 1;
   }
 
-  /** Requests this person sent or received in the last `days`, oldest first. */
+  /** Open requests remain actionable until settled. Bound only the history of past decisions. */
   forPerson(companyId: string, employeeId: string, days = 21): PersonRequest[] {
     const since = new Date(this.clock().getTime() - days * 86_400_000).toISOString();
     return (this.db.prepare(
-      `SELECT * FROM (SELECT * FROM person_requests WHERE company_id = ? AND (from_employee_id = ? OR to_employee_id = ?)
-         AND created_at >= ? ORDER BY id DESC LIMIT 40) ORDER BY id`,
+      `WITH mine AS (SELECT * FROM person_requests WHERE company_id = ? AND (from_employee_id = ? OR to_employee_id = ?))
+        SELECT * FROM mine WHERE answered_at IS NULL UNION ALL
+        SELECT * FROM (SELECT * FROM mine WHERE answered_at >= ? ORDER BY answered_at DESC, id DESC LIMIT 40)
+        ORDER BY id`,
     ).all(companyId, employeeId, employeeId, since) as Row[]).map(toRequest);
   }
 }

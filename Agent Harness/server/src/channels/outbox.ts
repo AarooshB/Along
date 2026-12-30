@@ -3,7 +3,21 @@
  * listener claims what is due, sends it, and reports back. Kept in SQLite, so a restart loses nothing.
  * The listener keeps its own record of sends by id, so a message claimed twice still goes out once.
  */
+import { randomUUID } from "node:crypto";
+import { ServiceError } from "../contracts/errors";
 import type { DB } from "../local/db";
+import { nextOccurrence, type ReminderRepeat } from "../reminders/repeat";
+
+export type Channel = "imessage" | "whatsapp" | "telegram";
+export type OutboxKind = "reminder" | "relay" | "question" | "answer" | "notice" | "manager_review";
+export interface ClaimReceipt {
+  attempt?: number;
+  deliveryId?: string;
+  channel?: Channel;
+  /** HTTP reports must identify their claim. Trusted in-process callers can still settle by ID. */
+  fromListener?: true;
+}
+type FocusKey = { actor: { companyId: string; userId: string }; channel: Channel; conversationId: string };
 
 export type OutboxStatus = "scheduled" | "sending" | "sent" | "failed" | "uncertain" | "cancelled";
 /** retry = certainly not sent (offline, rate limited). uncertain = may have been sent, so never repeated. */
@@ -18,6 +32,13 @@ export interface OutboxTarget {
 
 export interface OutboxItem extends OutboxTarget {
   id: number;
+  deliveryId?: string;
+  channel: Channel;
+  kind: OutboxKind;
+  requestId?: number;
+  /** Stable public number of a repeating reminder. Each occurrence has a separate delivery ID. */
+  seriesId?: number;
+  repeat?: ReminderRepeat;
   companyId: string;
   toName: string;
   text: string;
@@ -30,6 +51,11 @@ export interface OutboxItem extends OutboxTarget {
 }
 
 export type NewOutboxItem = OutboxTarget & Pick<OutboxItem, "companyId" | "toName" | "text" | "createdByUserId" | "createdByEmployeeId" | "createdByName"> & {
+  channel: Channel;
+  kind?: OutboxKind;
+  requestId?: number;
+  seriesId?: number;
+  repeat?: ReminderRepeat;
   sendAt: Date;
   /** The same request delivered twice is stored once. */
   sourceKey: string;
@@ -40,11 +66,16 @@ const MAX_ATTEMPTS = 12;
 const LEASE_MS = 3 * 60_000;
 
 interface Row {
+  recurrence: string | null; series_id: number | null;
+  kind: OutboxKind; channel: Channel; request_id: number | null; delivery_id: string | null;
   id: number; company_id: string; to_employee_id: string | null; to_conversation_id: string | null; to_name: string; text: string;
   send_at: string; status: OutboxStatus; attempts: number; created_by_user_id: string; created_by_employee_id: string | null; created_by_name: string;
 }
 
 const toItem = (r: Row): OutboxItem => ({
+  ...(r.recurrence ? { repeat: JSON.parse(r.recurrence) as ReminderRepeat, seriesId: r.series_id ?? r.id } : {}),
+  channel: r.channel, kind: r.kind, ...(r.delivery_id ? { deliveryId: r.delivery_id } : {}),
+  ...(r.request_id ? { requestId: r.request_id } : {}),
   id: r.id, companyId: r.company_id, toName: r.to_name, text: r.text, sendAt: r.send_at, status: r.status, attempts: r.attempts,
   createdByUserId: r.created_by_user_id, createdByName: r.created_by_name,
   ...(r.to_employee_id ? { employeeId: r.to_employee_id } : {}), ...(r.to_conversation_id ? { conversationId: r.to_conversation_id } : {}),
@@ -55,45 +86,115 @@ export class OutboxStore {
   constructor(private readonly db: DB, private readonly clock: () => Date) {}
 
   add(item: NewOutboxItem): OutboxItem {
-    this.db.prepare(`INSERT INTO outbox (company_id, to_employee_id, to_conversation_id, to_name, text, send_at, created_by_user_id, created_by_employee_id, created_by_name, source_key, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (company_id, source_key) DO NOTHING`)
+    if (!!item.employeeId === !!item.conversationId) throw new Error("A send needs exactly one recipient or group.");
+    this.db.prepare(`INSERT INTO outbox (company_id, to_employee_id, to_conversation_id, to_name, text, send_at,
+      created_by_user_id, created_by_employee_id, created_by_name, source_key, created_at, delivery_id, channel, kind, request_id,
+      recurrence, series_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (company_id, source_key) DO NOTHING`)
       .run(item.companyId, item.employeeId ?? null, item.conversationId ?? null, item.toName, item.text, item.sendAt.toISOString(),
-        item.createdByUserId, item.createdByEmployeeId ?? null, item.createdByName, item.sourceKey, this.clock().toISOString());
+        item.createdByUserId, item.createdByEmployeeId ?? null, item.createdByName, item.sourceKey, this.clock().toISOString(),
+        randomUUID(), item.channel, item.kind ?? "reminder", item.requestId ?? null,
+        item.repeat ? JSON.stringify(item.repeat) : null, item.seriesId ?? null);
     return toItem(this.db.prepare(`SELECT * FROM outbox WHERE company_id = ? AND source_key = ?`).get(item.companyId, item.sourceKey) as Row);
   }
 
   /** What is due now, oldest first, marked as being sent. */
-  claim(limit = 10): OutboxItem[] {
+  claim(channel: Channel, limit = 10, legacyWhatsapp = false): OutboxItem[] {
+    if (legacyWhatsapp && channel !== "whatsapp") return [];
     const now = this.clock();
-    const rows = this.db.prepare(`UPDATE outbox SET status = 'sending', claimed_at = ?, attempts = attempts + 1 WHERE id IN (
-        SELECT id FROM outbox WHERE (status = 'scheduled' AND send_at <= ? AND (retry_at IS NULL OR retry_at <= ?)) OR (status = 'sending' AND claimed_at <= ?)
+    // Older WhatsApp listeners persist only the numeric ID. Choose that identity
+    // atomically on their first claim, never switching keys after a possible send.
+    // Reclaims require an upgraded listener that reports its attempt number.
+    const rows = this.db.prepare(`UPDATE outbox SET status = 'sending', claimed_at = ?, attempts = attempts + 1
+      ${legacyWhatsapp ? ", delivery_id = NULL" : ""} WHERE id IN (
+        SELECT id FROM outbox WHERE channel = ? ${legacyWhatsapp ? "AND attempts = 0" : ""}
+        AND ((status = 'scheduled' AND send_at <= ? AND (retry_at IS NULL OR retry_at <= ?)) OR (status = 'sending' AND claimed_at <= ?))
         ORDER BY send_at, id LIMIT ?) RETURNING *`)
-      .all(now.toISOString(), now.toISOString(), now.toISOString(), new Date(now.getTime() - LEASE_MS).toISOString(), limit) as Row[];
+      .all(now.toISOString(), channel, now.toISOString(), now.toISOString(), new Date(now.getTime() - LEASE_MS).toISOString(), limit) as Row[];
     return rows.sort((a, b) => a.send_at.localeCompare(b.send_at) || a.id - b.id).map(toItem);
   }
 
   /** Returns the item when this report settled it (not for a repeat of the report, or a retry). */
-  report(id: number, result: SendReport): OutboxItem | undefined {
-    const row = this.db.prepare(`SELECT * FROM outbox WHERE id = ? AND status = 'sending'`).get(id) as Row | undefined;
-    if (!row) return undefined;
-    const now = this.clock();
-    if (result === "retry" && row.attempts < MAX_ATTEMPTS) {
-      const wait = Math.min(2 ** (row.attempts - 1), 30) * 60_000;
-      this.db.prepare(`UPDATE outbox SET status = 'scheduled', retry_at = ? WHERE id = ?`).run(new Date(now.getTime() + wait).toISOString(), id);
-      return undefined;
-    }
-    const status: OutboxStatus = result === "accepted" ? "sent" : result === "uncertain" ? "uncertain" : "failed";
-    this.db.prepare(`UPDATE outbox SET status = ?, settled_at = ? WHERE id = ?`).run(status, now.toISOString(), id);
-    return { ...toItem(row), status };
+  report(id: number, result: SendReport, receipt: ClaimReceipt = {}): OutboxItem | undefined {
+    return this.db.transaction(() => {
+      const row = this.db.prepare("SELECT * FROM outbox WHERE id = ?").get(id) as Row | undefined;
+      const stale = () => {
+        if (receipt.fromListener) throw new ServiceError("conflict", "This outbox claim is no longer current.");
+        return undefined;
+      };
+      if (!row || !row.attempts || (receipt.channel !== undefined && receipt.channel !== row.channel) ||
+          (receipt.attempt !== undefined && receipt.attempt !== row.attempts) ||
+          (receipt.deliveryId !== undefined && receipt.deliveryId !== row.delivery_id)) return stale();
+      if (receipt.fromListener) {
+        // A legacy WhatsApp row predates UUIDs. Its numeric ID alone only identifies
+        // the first claim. A late worker cannot settle the next worker's lease.
+        const legacy = row.channel === "whatsapp" && !row.delivery_id;
+        if ((!legacy && !receipt.deliveryId) || (!receipt.attempt && !(legacy && row.attempts === 1))) return stale();
+      }
+      const retry = result === "retry" && row.attempts < MAX_ATTEMPTS;
+      const status = result === "accepted" ? "sent" : result === "uncertain" ? "uncertain" : "failed";
+      if (row.status !== "sending") return row.status === (retry ? "scheduled" : status) ? undefined : stale();
+      const now = this.clock();
+      if (retry) {
+        const wait = Math.min(2 ** (row.attempts - 1), 30) * 60_000;
+        this.db.prepare("UPDATE outbox SET status = 'scheduled', retry_at = ? WHERE id = ?").run(new Date(now.getTime() + wait).toISOString(), id);
+        return undefined;
+      }
+      this.db.prepare("UPDATE outbox SET status = ?, settled_at = ? WHERE id = ?").run(status, now.toISOString(), id);
+      const item: OutboxItem = { ...toItem(row), status };
+      if (status === "sent" || status === "uncertain") this.advance(item, now);
+      return item;
+    }).immediate();
   }
 
-  /** Still to come, for one company. */
-  upcoming(companyId: string): OutboxItem[] {
-    return (this.db.prepare(`SELECT * FROM outbox WHERE company_id = ? AND status = 'scheduled' ORDER BY send_at, id`).all(companyId) as Row[]).map(toItem);
+  /** Called inside the settlement transaction. Replayed receipts cannot create another occurrence. */
+  private advance(item: OutboxItem, now: Date): void {
+    if (item.kind !== "reminder" || !item.repeat || !item.seriesId) return;
+    const sendAt = nextOccurrence(item.repeat, new Date(Math.max(Date.parse(item.sendAt), +now)));
+    if (!sendAt) return;
+    this.add({ ...item, sendAt, sourceKey: "series:" + item.seriesId + ":" + sendAt.toISOString() });
+  }
+
+  /** Lists and cancellations must never expose or drop someone else's relay. */
+  upcoming(companyId: string, channel: Channel): OutboxItem[] {
+    return (this.db.prepare(`SELECT * FROM outbox WHERE company_id = ? AND channel = ? AND kind = 'reminder' AND status = 'scheduled'
+      ORDER BY send_at, id`).all(companyId, channel) as Row[]).map(toItem);
+  }
+
+  /** Reply-only lines consume due reminders atomically with saving a reply to the actual recipient. */
+  takeDue(companyId: string, channel: Channel, target: OutboxTarget): OutboxItem[] {
+    if (!target.employeeId && !target.conversationId) return [];
+    const now = this.clock().toISOString();
+    const rows = this.db.prepare(`UPDATE outbox SET status = 'sent', settled_at = ? WHERE id IN (
+      SELECT id FROM outbox WHERE company_id = ? AND channel = ? AND kind = 'reminder' AND status = 'scheduled'
+        AND send_at <= ? AND to_employee_id IS ? AND to_conversation_id IS ? ORDER BY send_at, id LIMIT 5
+      ) RETURNING *`).all(now, companyId, channel, now, target.employeeId ?? null, target.conversationId ?? null) as Row[];
+    const due = rows.sort((a, b) => a.send_at.localeCompare(b.send_at) || a.id - b.id).map(toItem);
+    for (const r of due) this.advance(r, new Date(now));
+    return due;
+  }
+
+  focus({ actor, channel, conversationId }: FocusKey, id: number): void {
+    this.db.prepare("INSERT OR REPLACE INTO reminder_focus VALUES (?, ?, ?, ?, ?, ?)")
+      .run(actor.companyId, channel, conversationId, actor.userId, id, new Date(this.clock().getTime() + 15 * 60_000).toISOString());
+  }
+
+  consumeFocus({ actor, channel, conversationId }: FocusKey): number | undefined {
+    const row = this.db.prepare(`DELETE FROM reminder_focus WHERE company_id = ? AND channel = ? AND conversation_id = ? AND user_id = ?
+      RETURNING reminder_id, expires_at`).get(actor.companyId, channel, conversationId, actor.userId) as { reminder_id: number; expires_at: string } | undefined;
+    return row && row.expires_at > this.clock().toISOString() ? row.reminder_id : undefined;
+  }
+
+  /** A concurrent claim, cancellation or edit invalidates the proposed change. Never modify a delivery in flight. */
+  editReminder(old: OutboxItem, text: string, sendAt: string): boolean {
+    return !!this.db.prepare(`UPDATE outbox SET text = ?, send_at = ?
+      WHERE company_id = ? AND channel = ? AND id = ? AND kind = 'reminder' AND status = 'scheduled'
+        AND attempts = 0 AND created_by_user_id = ? AND text = ? AND send_at = ?`)
+      .run(text, sendAt, old.companyId, old.channel, old.id, old.createdByUserId, old.text, old.sendAt).changes;
   }
 
   cancel(companyId: string, id: number): boolean {
-    return this.db.prepare(`UPDATE outbox SET status = 'cancelled', settled_at = ? WHERE company_id = ? AND id = ? AND status = 'scheduled'`)
+    return this.db.prepare(`UPDATE outbox SET status = 'cancelled', settled_at = ? WHERE company_id = ? AND id = ? AND kind = 'reminder' AND status = 'scheduled'`)
       .run(this.clock().toISOString(), companyId, id).changes > 0;
   }
 }

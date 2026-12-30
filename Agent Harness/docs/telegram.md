@@ -1,0 +1,66 @@
+# Telegram for staff
+
+A single bot can answer staff DMs, join approved groups, and post later even when nobody is texting. Along can remind a team to close up, ask a coworker about coverage, carry the answer back privately and notify a manager about a booking request. This connector is for **verified staff only**.
+
+The [Telegram bot platform](https://core.telegram.org/bots) is free for ordinary use. A bot needs each person to open a private conversation first. Adding the bot to a group alone does **not** authorize private messages. Along uses regular [Bot API](https://core.telegram.org/bots/api) calls, with long polling and no paid broadcasts. Hosting, model calls and optional web searches have their own costs.
+
+## First run on this Mac
+
+Use the `whatsapp` branch's launcher. In the examples below the terminal is in the folder **above** the checkout, alongside `.along-env/` and `Along-whatsapp/`. The older `./launch.sh` shortcut may point to a branch without Telegram support.
+
+1. [Create a dedicated bot](https://core.telegram.org/bots/tutorial#obtain-your-bot-token) with `/newbot` in [@BotFather](https://t.me/BotFather). Put its token in `TELEGRAM_BOT_TOKEN` in the private file `.along-env/telegram.env`. If the file is missing, running `./Along-whatsapp/launch.sh telegram-ids` creates a blank template. Keep the token out of chat, git, screenshots and command history.
+2. Add the bot to a private staff-only group where it can post. Have each tester DM it `/id`. In the group, send `/id@YourBotName`, using the actual bot username. Run `./Along-whatsapp/launch.sh telegram-ids` **before** starting the listener. The terminal displays pending IDs. It sends no replies, changes no webhook and grants no access. It reads one batch, so use a new bot without a backlog. Verify each numeric ID with its owner, for example by having one person at a time send the command.
+3. Map each Telegram user once and list the approved negative group IDs. Leave `TELEGRAM_GROUP_IDS` empty for DMs only. Display names, @usernames and phone numbers cannot claim accounts. Keep only members who should see **everything posted in the group**, including replies and reminders. The sender list cannot prevent other group members from reading them.
+4. Choose **one** roster for this bot. With the standard Crunch Tutor demo, the remaining lines in `.along-env/telegram.env` might look like this. Replace every example number.
+
+   ```dotenv
+   TELEGRAM_CONTACTS=123456789=crunch-manager,234567890=crunch-employee,345678901=crunch-tutor/ct-t2
+   TELEGRAM_GROUP_IDS=-1001234567890
+   ```
+
+   For the [Willow Bike Service example](../examples/service-business/README.md) use `123456789=willow-manager,234567890=willow-nia` instead. Set `COMPANIES_DIR=examples/service-business/companies` in the branch's `Agent Harness/.env` or prefix the launch command with that setting every time. The launcher copies `.along-env/agent-harness.env` only if the branch has no harness file yet. Use a separate test bot and database when switching businesses. Keep account and employee IDs stable.
+5. Start the staff service when ready to **replace the previously running mode**. The first `whatsapp` is the Git branch name. `telegram` selects the provider.
+
+   ```sh
+   ./Along-whatsapp/launch.sh whatsapp telegram
+   ./Along-whatsapp/launch.sh status
+   ```
+
+   Startup checks the roster and bot before stopping the old stack. The bot must have no webhook and no other poller. The launcher uses a loopback staff API with an automatically provisioned channel key. See [dependencies and paths](../../LAUNCH.md). For a local model, start Ollama with `qwen3.5:4b` installed and set `LLM_PROVIDER=ollama`, `MEMORY_ENRICH=off` and `WEB=off` in the branch's harness file. A hosted model may receive staff text. Review that choice with staff before use.
+6. Wait for **Telegram connected**, then have everyone send `/start` **privately**. A direct text can open an initial conversation too. `/stop` pauses proactive DMs across the person's private topics. Direct questions still work. After opting out, send `/start` to resume. If Along says someone is unavailable, open the DM first and then repeat the request.
+
+## Group visibility
+
+With [Telegram privacy mode](https://core.telegram.org/bots/features#privacy-mode) on, use `/along@YourBotName what time do we open on Saturday?` or reply to one of the bot's messages. Those are the most reliable ways to address the bot in a busy group. The bot can only act on messages Telegram actually delivers to it.
+
+For **ordinary group questions without a tag**, tell the group what Along will receive and retain, disable privacy for this bot in BotFather (`/setprivacy`), then remove and re-add the bot to the approved group. It doesn't need administrator privileges. This setting affects all groups using the bot. Along also checks its own group and sender lists. Use a dedicated bot only in staff groups.
+
+- A tag, its real @username, a reply to the bot or a directed command gets its attention. It can answer a clear question about a known company fact or a dated shift without a tag. Uncertain or unrelated chatter stays quiet. Clear task requests, issue reports, resolutions and reminders can also trigger it. Availability updates can be recorded quietly for scheduling.
+- Replies to a group stay in that group and forum topic. The assistant can recall the same room's messages and show tasks created there. A manager speaking in a group has the same public audience as a coworker. Use a DM for approvals, private questions, customer details and schedule changes.
+- The default `TELEGRAM_GROUP_MEMORY=room` keeps group transcripts, learned facts and digests inside the original room. `managers` also permits manager and owner recall by DM. `company` lets any employee in the company recall them by DM. Set this in **Agent Harness/.env**. It governs recall of stored history too. [Memory rules](memory.md) still permit supervisors to review relevant staff DMs. Shared records such as tasks, explicit availability, time off and shift drafts have separate permissions.
+
+## Two-minute test
+
+Use imaginary data. Send one instruction at a time. For these examples Kit is the manager and Nia is an employee at Willow. With Crunch Tutor substitute Alex and Maya. Replace `YourBotName` and use the actual numbers returned by the bot.
+
+| Where | Text | Expected result |
+| --- | --- | --- |
+| Each person's DM | `/start` | A greeting matching the correct account. |
+| Group topic | `/remind@YourBotName us in 2 minutes to check the front desk` | One acknowledgement now and **one new post in this topic** when due. Nobody needs to reply. |
+| Manager DM | `remind Nia in 2 minutes to bring the keys` | Nia gets a new private message from Along. |
+| Group | `/along@YourBotName ask Nia if she can cover my Friday shift` | Nia gets a private question. Her DM reply goes back to the requester privately. The schedule stays unchanged. |
+| Employee DM | `can I take Friday off?` | The manager receives a private question. A matching yes returns the decision to the employee and records the absence. |
+| Manager DM | `remind me every weekday at 9am to check the workbench` | A repeating reminder in company time. Use `my reminders` then `cancel reminder 3` with the actual ID. |
+| Employee DM | `book Guest One for a tune-up tomorrow at 3pm for 45 minutes` | A pending [staff booking](staff-bookings.md) and a private review alert with its number. No customer message. |
+
+For ordinary ambient mode, try `lol see you there` (silence) then `what time do we open on Saturday?` (regular hours if known). Also try `/help`, `/tasks`, [availability corrections](staff-availability.md) and [draft shift swaps](shift-swaps.md). Regular group members may set one-time reminders for the group. Recurring reminders for other people require lead or manager access.
+
+## Keeping it running
+
+- Keep the Mac awake and the listener online for prompt delivery. `./Along-whatsapp/launch.sh logs listener` shows connection status. `./Along-whatsapp/launch.sh stop` stops the current stack. Use the same launch command and roster to resume. A repeated reminder catches up once after downtime, then returns to its local clock time. Telegram [retains incoming updates for up to 24 hours](https://core.telegram.org/bots/api#getting-updates).
+- Preserve both `Agent Harness/server/data/telegram-<botID>.db` and `Interaction Interface/.data/telegram-<botID>.sqlite`, including SQLite journals during backups. They hold business data, opt-outs and replay protection. Restrict access and protect backups. Revoke lost tokens in BotFather. Remove departing staff from the mapping **and** from the Telegram group. Restart after an edit to the private file. Recheck IDs if Telegram upgrades a group to a supergroup.
+- A queued message or an API acceptance can't prove a person read it. Along retries explicit rate limits, reuses delivery receipts and avoids blindly repeating a send after an ambiguous timeout. Verify uncertain handoffs directly with the recipient. [Delivery and evaluation notes](agent-reliability.md) explain the trade-offs.
+- For an offline end-to-end check, install both projects' dependencies and run `npm run test:channels` inside `Agent Harness`. It uses a real local staff HTTP server, temporary databases and simulated provider traffic. It needs no provider token.
+
+
+The owner’s pilot uses `TELEGRAM_GROUP_MEMORY=company`. Tell staff before adding the bot that teammates can recall group discussions in a private chat. Removing the bot or removing a room from its allowlist invalidates old delivery targets once the listener sees the change. After rejoining, speak to the bot in each topic and recreate group reminders. Treat `/stop` as a pause. Cancel obsolete reminders before resuming because a queued item may still arrive after `/start`.

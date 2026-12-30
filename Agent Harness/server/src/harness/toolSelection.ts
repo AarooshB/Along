@@ -43,7 +43,7 @@ const EXPLICIT_SOURCE: Record<string, RegExp> = {
 };
 
 const FOLLOW_UP = /\b(another|that|those|same|it|there|their|more|again|instead|second|latest|also|what about|go ahead)\b/i;
-const ACKNOWLEDGEMENT = /^(?:h(?:i|ey)|hello|good (?:morning|evening)|thanks?(?: you)?(?: so much)?|ok(?:ay)?|great|cool|got it|goodbye)[\s.!🙂👍]*$/iu;
+const ACKNOWLEDGEMENT = /^(?:h(?:i|ey|iya)|hello|yo|sup|good (?:morning|evening)|thanks?(?: you)?(?: so much)?|thx|ty|ok(?:ay)?|great|cool|got it|goodbye)[\s.!🙂👍]*$/iu;
 
 export function isSimpleAcknowledgement(text: string): boolean {
   return ACKNOWLEDGEMENT.test(text.trim());

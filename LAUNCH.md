@@ -1,11 +1,14 @@
-# Launching Along (any branch, texting through Photon)
+# Launching Along
 
-`launch.sh` is at the top of the repo on every branch. Run it from `~/Desktop/HarnessPlaygroundAlong`
-(the shortcut there points to `Along/launch.sh`) or from any branch folder. Same result.
+For Telegram and the updated staff checks use the launcher **from this checkout**. On the owner's Mac
+run `cd ~/Desktop/HarnessPlaygroundAlong/Along-whatsapp` first. The shortcut one folder up points to
+`Along/launch.sh` on another branch. Starting a mode replaces the currently running mode.
 
 ```bash
 ./launch.sh <branch>               # manager mode: text the Photon number as the manager
 ./launch.sh <branch> staff         # staff iMessage channel (DMs + group chats)
+./launch.sh telegram-ids           # print IDs from pending /id commands, without sending texts
+./launch.sh whatsapp telegram      # staff Telegram bot, group topics, reminders and proactive DMs
 ./launch.sh whatsapp whatsapp      # the same over WhatsApp (GREEN-API); see Agent Harness/docs/whatsapp.md
 ./launch.sh <branch> playground    # browser playground at http://localhost:5173, no Photon
 
@@ -15,13 +18,24 @@
 ./launch.sh branches               # every branch and the folder it lives in
 ```
 
-Example: `./launch.sh reliability-autonomy` (business integrations + reliability work).
+## Telegram pilot
+
+Follow [Telegram for staff](Agent%20Harness/docs/telegram.md). Use a dedicated bot and the private
+`.along-env/telegram.env` next to the main git checkout. This file is reread on each launch. No Photon
+credentials, public webhook or hosted model are needed for a Telegram pilot with Ollama. Only verified
+account links and approved groups can participate. Tell staff to DM `/start` after the listener connects.
+Try `/remind@YourBotName us in 2 minutes to check the front desk` in an approved group.
+
+Staff mode uses the real channel API on loopback and disables the playground and testing identities on
+that server. The launcher checks the roster, solver and provider configuration first. If a later step fails
+after switching services it stops the partial stack. Restart the earlier mode explicitly, for example
+`./launch.sh haiku staff`. Keep the database files when switching.
 
 ## Several people texting one number (staff mode)
 
 One Photon number serves everyone. Each person texts it from their own phone; the assistant knows who they
-are from their number, applies that person's permissions, and keeps a separate memory per person (managers
-see everyone's, staff see their own). Files a manager asks for come back as attachments.
+are from their number and applies their [memory permissions](Agent%20Harness/docs/memory.md).
+Files a manager asks for in private come back as attachments.
 
 **Set once in `.along-env/agent-harness.env`** (private; the launcher copies it into the branch on launch):
 
@@ -38,9 +52,8 @@ to the listener so files work when business tools are on.
 ./launch.sh reliability-autonomy staff
 ```
 
-If this branch was already launched in another mode, its `.env` files exist and won't be refreshed from
-`.along-env`; delete `Along-Business-Integrations/Agent Harness/.env` and
-`Along-Business-Integrations/Interaction Interface/.env` first so the new `IMESSAGE_CONTACTS` is picked up.
+If this branch was already launched in another mode, its `.env` files won't be refreshed from
+`.along-env`. Update `IMESSAGE_CONTACTS` in the selected branch's `Agent Harness/.env` as well.
 (Staff mode stops manager mode — only one Photon connection runs at a time.)
 
 ### What to text (to see it working)
@@ -60,9 +73,9 @@ staff memory; the other way around is blocked). Read `./launch.sh logs agent` as
 
 ### Passing messages between the two (relay)
 
-Anyone can ask the assistant to carry a message to anyone else in the company — it delivers it to that
-person's own thread and names the sender. Changing company data stays manager-only; passing a message is open
-to everyone.
+With messaging permission, staff can ask Along to pass a message to a teammate. The recipient sees
+the sender's name. On reply-only Photon lines, messages wait until each recipient's next private text.
+Use `next messages` to read a backlog. Proactive provider modes deliver from a queue.
 
 - From the **employee** phone: `ask the manager if I can take Friday off` → the **manager** phone receives
   "Maya asks: can I take Friday off?".
@@ -84,27 +97,28 @@ assistant once first.
      (Spectrum project ID/secret, allowed phone, manager key)
 
    They're copied only when the folder has no `.env` yet, so a branch's own edits stay.
-   To change a key everywhere, edit `.along-env/` and delete the branch's `.env` files.
+   To rotate a shared key, update the private source file and the corresponding branch files.
+   WhatsApp and Telegram credentials stay in the private provider file, outside the checkout.
 3. **Installs** Node packages and the Python solver environment if they're missing.
 4. **Starts**, with logs in `.along-run/logs/`:
    - solver: `uvicorn` on :8001 (CP-SAT scheduler)
-   - agent: `npm run start:crunch` (manager), `dev:server` (staff) or `dev` (playground), on :3003
-   - listener: the Photon Interaction Interface, run with Node 24 (`npx node@24` because this Mac has Node 20)
+   - agent runs `npm run start:crunch` for manager, `npm start` for staff or `npm run dev` for playground, on the configured `PORT`
+   - listener uses the selected provider on Node 24 (the launcher can use `npx` for another installed Node version)
 5. The listener's `MODE` and `HARNESS_URL` are set by the script, so ports can't drift apart.
 
 ## Things to know
 
-- **Ollama** must be running (`ollama serve`) with `qwen3.5:4b`.
+- **Model** — start Ollama with `qwen3.5:4b` for local use. `LLM_PROVIDER=anthropic` uses the configured hosted model and may incur fees.
 - **Manager thread binding.** The manager API locks onto the *first* conversation it receives
   (stored in `Agent Harness/.data/crunch-tutor.db`). Never send fake test messages to
-  `/api/manager/messages`, or your real iPhone thread gets rejected. To reset it, stop and delete that `.db`.
+  `/api/manager/messages`, or your real iPhone thread gets rejected. Use `scripts/live-manager.ts` to test in isolation.
 - **Files over iMessage.** Documents and spreadsheets the agent creates are sent to your phone as
   attachments. "send it here" or "send me the PDF" re-sends the latest file.
 - **Tests** never read `.env` (the harness skips it under Vitest). Run them from `Agent Harness/`:
-  `npm test`, `npm run typecheck`. Listener tests: `npx -y -p node@24 npm test` in `Interaction Interface/`.
+  `npm test`, `npm run typecheck`, `npm run test:solver`, `npm run test:channels`. Run `npm test` and `npm run typecheck` in `Interaction Interface/` with Node 24.15 or newer in the 24 series.
 - The top-level `server/`, `web/`, `docs/` in `HarnessPlaygroundAlong/` are an **old copy**. Don't run or edit them.
 
-## First-time setup on a new Mac
+## First-time setup on a new Mac for Photon manager mode
 
 1. Clone into a folder of your choice: `git clone https://github.com/AarooshB/Along.git Along`
 2. Create `.along-env/` next to the clone (`umask 077; mkdir .along-env`) with:

@@ -17,6 +17,10 @@ export interface HarnessActor {
   displayName: string;
   employeeId?: string;
   level?: AccessLevel;
+  /** Trusted channel audience, independent of the sender's own private permissions. */
+  group?: { channel: string; conversationId: string };
+  /** Confirmed by the channel. A different provider's group can share a DM's raw chat id. */
+  directMessage?: true;
 }
 
 /** Conversation history is partitioned by company + user + session. */
@@ -53,6 +57,10 @@ export interface LLMToolSpec {
 
 export interface LLMRequest {
   messages: ChatMessage[];
+  /** Optional stable prefix of the leading system message, measured in JS string characters. */
+  cacheableSystemChars?: number;
+  /** Opaque, short-lived identity for continuing tool calls. Never stored with the session. */
+  continuationKey?: object;
   /** Omit or pass [] to force a plain-text answer. */
   tools?: LLMToolSpec[];
   maxOutputTokens?: number;
@@ -64,6 +72,8 @@ export interface LLMRequest {
 export interface LLMResponse {
   content: string;
   toolCalls: ToolCall[];
+  /** Provider stopped partway through an answer or call batch. Do not act on it. */
+  incomplete?: true;
   /** Optional provider metadata surfaced in the trace (model, token counts, ...). */
   meta?: Record<string, unknown>;
 }
@@ -79,6 +89,8 @@ export class LLMError extends Error {
   constructor(
     message: string,
     readonly retryable: boolean,
+    /** Minimum wait requested by the provider. Infinity means no automatic retry. */
+    readonly retryAfterMs?: number,
   ) {
     super(message);
     this.name = "LLMError";
@@ -89,8 +101,12 @@ export class LLMError extends Error {
 
 export interface ToolContext {
   sessionId: string;
+  /** Explicit turn scope also bounds services consulted by a composite tool. */
+  allowedTools?: readonly string[];
   /** Injected clock so tools (and tests) agree on "today". */
   now: Date;
+  /** YYYY-MM-DD in the company's timezone, as resolved by the trusted context builder. */
+  companyDate?: string;
   /** Trusted identity. Tools MUST take companyId from here, never from arguments. */
   actor: HarnessActor;
   /** "agent" = model-generated call; "direct" = dashboard/integration call with explicit JSON. */
@@ -103,6 +119,8 @@ export interface ToolContext {
   /** Trusted state for turns that have seen external or user-provided data. */
   untrustedData?: boolean;
   trustedCalculationValues?: number[];
+  /** A payment sheet verified both the amount and payment status of each source row this turn. */
+  verifiedOutstandingTotals?: number[];
   /** Set by an application after a human approves the exact parsed arguments. */
   confirmedProposal?: boolean;
   /** Original proposal time for interpreting relative dates in approved source text. */
@@ -304,6 +322,11 @@ export interface TurnUsage {
   /** Provider-reported tokens; 0 when the client does not report them (mock). */
   promptTokens: number;
   outputTokens: number;
+  /** These are subsets of promptTokens, not extra input. Only present when reported. */
+  cachedTokens?: number;
+  cacheWriteTokens?: number;
+  /** Estimated standard model cost, only when every completed call has a known rate. */
+  costUsd?: number;
   /** Largest serialized request this turn (messages + tool schemas), when the budget is measured. */
   maxPromptBytes: number;
   /** Tool schemas offered per model call, averaged. */

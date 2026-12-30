@@ -13,6 +13,7 @@
     "start:manager": "tsx server/src/manager/index.ts",
     "start:crunch": "PHOTON_DATA_MODE=fixture PHOTON_COMPANY_ID=crunch-tutor PHOTON_MANAGER_USER_ID=crunch-manager PHOTON_COMPANY_SEED=server/data/companies/crunch-tutor.json PHOTON_DB_PATH=.data/crunch-tutor.db tsx server/src/manager/index.ts",
     "test": "vitest run",
+    "test:channels": "tsx --test bench/integration/channel.test.mjs",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p web/tsconfig.json",
     "build:web": "vite build --config web/vite.config.ts",

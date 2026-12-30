@@ -35,7 +35,7 @@ const string = (value: unknown): string => (typeof value === "string" ? value : 
 
 /** "79001234567@c.us", 79001234567 or "+7900…" → "+79001234567". Anything else (an @lid, a group) is undefined. */
 export function phoneFromWhatsAppId(id: unknown): string | undefined {
-  const digits = /^\+?(\d{7,15})(?:@c\.us)?$/.exec(string(id).trim())?.[1];
+  const digits = /^\+?([1-9]\d{6,14})(?:@c\.us)?$/.exec(string(id).trim())?.[1];
   return digits ? `+${digits}` : undefined;
 }
 
@@ -51,11 +51,15 @@ export class GreenApiClient {
   /** Waits up to `seconds` for the next notification. Undefined when the queue stayed empty. */
   async receive(seconds: number, signal: AbortSignal): Promise<GreenNotification | undefined> {
     const data = record(await this.call("GET", "receiveNotification", { query: `?receiveTimeout=${seconds}`, signal, timeoutMs: (seconds + 15) * 1000 }));
-    return typeof data.receiptId === "number" ? { receiptId: data.receiptId, body: record(data.body) } : undefined;
+    if (typeof data.receiptId !== "number" || !Number.isSafeInteger(data.receiptId)) return;
+    const body = record(data.body);
+    const instance = string(record(body.instanceData).idInstance);
+    return { receiptId: data.receiptId, body: instance && instance !== this.credentials.instanceId ? {} : body };
   }
 
   async remove(receiptId: number, signal: AbortSignal): Promise<void> {
-    await this.call("DELETE", "deleteNotification", { suffix: `/${receiptId}`, signal });
+    const result = record(await this.call("DELETE", "deleteNotification", { suffix: `/${receiptId}`, signal }));
+    if (result.result === false) throw new GreenApiError("unclear", "deleteNotification");
   }
 
   async account(signal: AbortSignal): Promise<GreenAccount> {
@@ -71,14 +75,18 @@ export class GreenApiClient {
 
   /** Turns on the notifications the listener reads. The instance restarts to apply it. */
   async enableNotifications(signal: AbortSignal): Promise<void> {
-    await this.call("POST", "setSettings", { body: { incomingWebhook: "yes", stateWebhook: "yes" }, signal });
+    const result = record(await this.call("POST", "setSettings", { body: { incomingWebhook: "yes", stateWebhook: "yes" }, signal }));
+    if (result.saveSettings === false) throw new GreenApiError("refused", "setSettings");
   }
 
   /** Looks a person up by phone or @lid. Sends them nothing. */
   async lookUp(chatId: string, signal: AbortSignal): Promise<{ lid?: string; phone?: string }> {
     const data = record(await this.call("POST", "checkWhatsapp", { body: { chatId }, signal }));
+    if (data.existsWhatsapp === false) return {};
     const lid = string(data.chatId);
-    const phone = phoneFromWhatsAppId(data.phoneNumber);
+    // CheckWhatsapp examples also use a single bracketed address. Never pick from a list.
+    const phone = phoneFromWhatsAppId(string(data.phoneNumber).replace(/^\[(\d+@c\.us)\]$/, "$1"));
+    if (LID.test(chatId) ? lid && lid !== chatId : phone && phone !== phoneFromWhatsAppId(chatId)) return {};
     return { ...(LID.test(lid) ? { lid } : {}), ...(phone ? { phone } : {}) };
   }
 
@@ -135,7 +143,8 @@ export class GreenApiClient {
     if (!response.ok) {
       const { status } = response;
       throw new GreenApiError(
-        status === 401 || status === 403 ? "credentials" : status === 466 ? "quota" : status === 429 ? "limited" : status < 500 ? "refused" : "unclear",
+        status === 401 || status === 403 ? "credentials" : status === 466 ? "quota" : status === 429 ? "limited"
+          : status < 500 && status !== 408 && status !== 499 ? "refused" : "unclear",
         method, status,
       );
     }

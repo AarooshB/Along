@@ -6,7 +6,7 @@
  */
 import { readFileSync } from "node:fs";
 import { config } from "../server/src/config";
-import { spent } from "../server/src/llm/anthropicClient";
+import { spendSummary } from "../server/src/llm/anthropicClient";
 import { createLLM } from "../server/src/llm/createLLM";
 import { ModelInterpreter } from "../server/src/understanding/interpret";
 import type { Act, InterpretInput, Understanding } from "../server/src/understanding/types";
@@ -56,4 +56,4 @@ for (let r = 0; r < repeat; r++) for (const c of cases) {
 times.sort((a, b) => a - b);
 for (const [split, s] of score) console.log(`${split}: ${s.ok}/${s.n} fully right, ${s.soft}/${s.n} right action (topic aside)`);
 console.log(`median ${Math.round(times[times.length >> 1])}ms, p95 ${Math.round(times[Math.floor(times.length * 0.95)])}ms`);
-console.log(`spent $${spent.usd.toFixed(5)} over ${spent.calls} calls (${spent.input} in, ${spent.cacheRead} cached, ${spent.output} out)`);
+if (config.llm.provider === "anthropic") console.log(spendSummary());

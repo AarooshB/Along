@@ -16,7 +16,8 @@ export function redactTrace(event: TraceEvent): TraceEvent {
       const meta = event.meta ?? {};
       return { ...event, content: hidden, toolCalls: event.toolCalls.map((c) => ({ ...c, arguments: publicShape(c.arguments) })),
         meta: Object.fromEntries(Object.entries(meta).filter(([k, value]) =>
-          ["promptTokens", "outputTokens", "totalDurationMs", "providerCalls", "httpAttempts"].includes(k) && typeof value === "number")) };
+          ["promptTokens", "outputTokens", "cachedTokens", "cacheWriteTokens", "costUsd", "totalDurationMs", "providerCalls", "httpAttempts"]
+            .includes(k) && typeof value === "number" && Number.isFinite(value))) };
     }
     case "tool_call": return { ...event, arguments: publicShape(event.arguments) };
     case "tool_result": return { ...event, input: publicShape(event.input), output: publicShape(event.output), verification: verification(event.verification) };

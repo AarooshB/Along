@@ -1,10 +1,12 @@
 import { singular } from "../harness/probeTerms";
+import { checkInlineInvoices, outstandingBalance, requestsOutstandingTotal, totalWorkbook, unpaidCustomers, unpaidListWorkbook } from "./billing";
 import { extname } from "node:path";
 import { z } from "zod";
 import { ServiceError } from "../contracts/errors";
 import { neutralizeInstructions } from "../external/injection";
 import { defineTool, ToolInputError, type ToolRegistry } from "../harness/toolRegistry";
 import type { ToolContext, ToolVerification } from "../harness/types";
+import { addDays, isValidDate } from "../util/dates";
 import { artifactRefSchema, type ArtifactRef, type ArtifactWorkspace } from "./workspace";
 import { csvValue, parseSpreadsheet, type SpreadsheetCell, type SpreadsheetTable } from "./spreadsheetRead";
 import { csvText, encodeSpreadsheet, SPREADSHEET_MIME, xmlText } from "./spreadsheetWrite";
@@ -17,13 +19,14 @@ const row = z.array(cell).max(30);
 const format = z.enum(["csv", "xlsx"]);
 const workbook = z.strictObject({ workbook: field.optional(), tab: column.optional() });
 const create = z.strictObject({ name: field, format, columns: z.array(column).min(1).max(30), rows: z.array(row).max(500) });
+const metricOp = z.enum(["sum", "average", "count", "min", "max"]);
 const readOptions = workbook.extend({
   select: z.array(column).min(1).max(12).optional(),
   filters: z.array(z.object({ column, op: z.enum(["eq", "neq", "contains", "gt", "gte", "lt", "lte"]), value: cell })).max(6).optional(),
   search: z.string().trim().min(1).max(160).optional(),
   sortBy: column.optional(),
   descending: z.boolean().optional(),
-  metrics: z.array(z.object({ column, op: z.enum(["sum", "average", "count"]) })).max(5).optional(),
+  metrics: z.array(z.object({ column, op: metricOp })).max(5).optional(),
   groupBy: column.optional(),
   limit: z.number().int().min(1).max(25).optional(),
   offset: z.number().int().min(0).max(10_000).optional(),
@@ -40,11 +43,14 @@ const update = z.strictObject({
 const exportInput = workbook.extend({ name: field, format, columns: z.array(column).min(1).max(12).optional() });
 const chart = workbook.extend({ title: field, label: column, value: column });
 const readCell = z.union([z.string(), z.number(), z.boolean(), z.null()]);
-const metricResult = z.object({ column: z.string(), op: z.enum(["sum", "average", "count"]), value: z.number().nullable(), samples: z.number() });
+const metricResult = z.object({ column: z.string(), op: metricOp, value: z.number().nullable(), samples: z.number() });
 const queryResult = z.object({
   workbook: artifactRefSchema, tab: z.string(), headers: z.array(z.string()), columns: z.array(z.string()),
   matches: z.number(), rows: z.array(z.object({ row: z.number(), values: z.array(readCell) })),
   aggregates: z.array(metricResult),
+  verifiedOutstanding: z.number().optional(),
+  /** A list of individual accounts has a different audience from a total-only draft. */
+  unpaidListTotal: z.number().optional(),
   groups: z.array(z.object({ label: readCell, metrics: z.array(metricResult) })),
   /** Model-written column names mapped to the real headers they resolved to. */
   resolvedColumns: z.record(z.string(), z.string()).optional(),
@@ -57,7 +63,12 @@ type WriteResult = z.infer<typeof writeResult>;
 type AppendInput = z.infer<typeof append>;
 type UpdateInput = z.infer<typeof update>;
 type SheetFormat = z.infer<typeof format>;
-type SheetContext = Pick<ToolContext, "actor" | "signal" | "operationKey">;
+type SheetContext = Pick<ToolContext, "actor" | "signal" | "operationKey"> & {
+  sourceLimit?: number;
+  verifyOutstanding?: boolean;
+  listUnpaid?: boolean;
+  summary?: SalesSummary;
+};
 
 export interface SpreadsheetProvider {
   capabilities(): string[];
@@ -157,6 +168,10 @@ function stats(request: NonNullable<SheetQuery["metrics"]>, headers: string[], r
     if (values.some((v) => v !== null && !isNumber(v))) {
       throw new ToolInputError("Column " + column + " has nonnumeric values. Filter to numeric records before aggregating.");
     }
+    if (op === "min" || op === "max") {
+      const value = numbers.length ? (op === "min" ? Math.min(...numbers) : Math.max(...numbers)) : null;
+      return { column, op, value, samples: numbers.length };
+    }
     const sum = numbers.reduce((total, value) => total + value, 0);
     return { column, op, value: op === "sum" ? rounded(sum) : numbers.length ? rounded(sum / numbers.length) : null, samples: numbers.length };
   });
@@ -178,6 +193,103 @@ const PAID_COLUMN = /^(?:paid|is paid|payment status|status|paid\?|settled)$/i;
 const YES = ["true", "yes", "y", "paid"];
 const NO = ["false", "no", "n", "unpaid"];
 
+type SalesSummary = { op: "min" | "max" } |
+  { op: "sum"; month: number; year?: string; workbook?: string; fields?: string[] };
+const MONTHS = "january february march april may june july august september october november december".split(" ");
+const PAYMENT_AMOUNT = /^(?:(?:sale|payment|transaction) )?(?:amount|total|revenue|sales|amount paid|paid amount)(?: \((?:usd|\$)\))?$/i;
+const PAID_FLAGS = new Set([...YES, "settled", "1"]);
+const NOT_PAID_FLAGS = new Set([...NO, "0", "pending", "overdue", "outstanding", "not paid", "past due", "void", "cancelled", "canceled"]);
+
+/** Only complete, single-scope questions qualify. Queries about a customer, a
+ * date range or a comparison still use the ordinary filtered spreadsheet API. */
+function salesSummary(text: string, companyDate?: string): SalesSummary | undefined {
+  const q = key(text).replace(/[‘’]/g, "'").replace(/\s+/g, " ").replace(/[?!.]+$/, "");
+  const single = /^(?:what(?:'s| is| was) )?(?:the )?(?:(most|least) (?:anyone|someone|a customer) (?:has )?paid us(?: (?:in one go|at once|in one payment))?|(largest|smallest|highest|lowest|maximum|minimum) (?:single )?payment(?: received| we received)?)$/.exec(q);
+  if (single) return { op: /^(?:least|smallest|lowest|minimum)$/.test(single[1] ?? single[2]) ? "min" : "max" };
+  const period = /^(?:how much(?: money)? did we (?:take in|bring in|earn|receive|collect)|(?:(?:calculate|compute|sum|what(?:'s| was| is| were)) )?(?:our |the )?(?:total )?(?:revenue|sales|receipts)) (?:(?:across|in|for|during) )?(?:(this|current|last|previous) month|([a-z]+)\.?(?: (\d{4}))?)(?=$| )/.exec(q);
+  if (!period) return;
+  // When the sender names a workbook or the two columns, keep those choices
+  // independent of the model's suggestions. Other qualifiers must not be lost.
+  const suffix = q.slice(period[0].length);
+  const named = /^ (?:from|using|in) (?:(?:the )?([\p{L}\d _()-]{1,70}?) (?:and|&) ([\p{L}\d _()-]{1,70}) columns? (?:in|of|from) )?["“]?([^"“”/\\]{1,180}\.(?:csv|xlsx))["”]?$/u.exec(suffix);
+  if (suffix && !named) return;
+  const source = named ? { workbook: named[3], fields: named[1] ? [named[1], named[2]] : undefined } : {};
+  if (period[1]) {
+    if (!companyDate || !isValidDate(companyDate)) throw new ToolInputError("Which month and year should I use?");
+    const day = /^(last|previous)$/.test(period[1]) ? addDays(companyDate.slice(0, 8) + "01", -1) : companyDate;
+    return { op: "sum", month: Number(day.slice(5, 7)), year: day.slice(0, 4), ...source };
+  }
+  const month = MONTHS.findIndex((name) => period[2] === name || period[2] === name.slice(0, 3)) + 1;
+  if (month) return { op: "sum", month, year: period[3], ...source };
+}
+
+/** A sample page is poor evidence for arithmetic. Compute over the full source
+ * and return the metric alone, without giving the model unrelated names or rows. */
+function summarizeSales(summary: SalesSummary, input: SheetQuery, ref: ArtifactRef, table: SpreadsheetTable,
+  headers: string[], data: SpreadsheetCell[][]): QueryResult {
+  const clarify = () => new ToolInputError("Please specify one transaction sheet, the amount column and the period or payment status to use.");
+  const fields = summary.op === "sum" ? summary.fields : undefined;
+  const columns = (pattern: RegExp, names?: string[]) =>
+    headers.flatMap((h, i) => pattern.test(h.trim()) && (!names || names.includes(key(h))) ? [i] : []);
+  const amounts = columns(PAYMENT_AMOUNT, fields), statuses = columns(PAID_COLUMN), dates = columns(/\bdate$/i, fields);
+  if (amounts.length !== 1 || statuses.length > 1 || input.groupBy || table.hasFormulas) throw clarify();
+  const [amount] = amounts, [status] = statuses, [date] = dates;
+  if (summary.op === "sum") {
+    if (dates.length !== 1 || !/^(?:(?:sale|transaction|payment) )?date$/i.test(headers[date])) throw clarify();
+  } else if (status === undefined && !/^(?:amount paid|paid amount)\b/i.test(headers[amount])) throw clarify();
+  if ((input.metrics?.length ?? 0) > 1 || input.metrics?.some((m) => m.op !== summary.op ||
+    (key(m.column) !== key(headers[amount]) && !PAYMENT_AMOUNT.test(m.column.replace(/_/g, " "))))) throw clarify();
+
+  const periods = new Set<string>();
+  const records = data.filter((row) => {
+    if (row.every((v) => !display(v).trim())) return false;
+    if (summary.op === "sum") {
+      const value = display(row[date]).trim();
+      if (!isValidDate(value)) throw new ToolInputError("Each transaction needs a complete, valid date (YYYY-MM-DD) for a monthly total.");
+      if (Number(value.slice(5, 7)) !== summary.month || (summary.year && value.slice(0, 4) !== summary.year)) return false;
+      periods.add(value.slice(0, 7));
+    }
+    if (status !== undefined) {
+      const state = key(display(row[status]));
+      if (NOT_PAID_FLAGS.has(state)) return false;
+      if (!PAID_FLAGS.has(state)) throw new ToolInputError("I can't tell which transactions were paid. Check the payment status column.");
+    }
+    if (!isNumber(row[amount])) throw new ToolInputError("Each matching transaction needs a numeric amount.");
+    return true;
+  });
+  if (periods.size > 1) throw new ToolInputError("That month occurs in multiple years. Which year should I use?");
+  if (!records.length) throw new ToolInputError("I couldn't verify any matching transactions. Please check the period and payment status.");
+
+  // Allow equivalent model spellings of the same period and paid flag. Never
+  // silently broaden a search or a narrower, conflicting filter.
+  const monthTerm = (term: string) => {
+    if (summary.op !== "sum") return false;
+    const month = MONTHS[summary.month - 1], [period] = periods;
+    const year = period.slice(0, 4), short = month.slice(0, 3);
+    return [month, short, period, month + " " + year, short + " " + year].includes(key(term));
+  };
+  if (input.search && !monthTerm(input.search) && !(status !== undefined && key(input.search) === "paid")) throw clarify();
+  for (const filter of input.filters ?? []) {
+    const i = headerIndex(headers, filter.column);
+    if (i === status && filter.op === "eq" && PAID_FLAGS.has(key(display(filter.value)))) continue;
+    if (summary.op === "sum" && i === date && (filter.op === "eq" || filter.op === "contains") && monthTerm(display(filter.value))) continue;
+    if ((i !== status && !(summary.op === "sum" && i === date)) || !records.every((row) => testFilter(row[i], filter))) throw clarify();
+  }
+  return { workbook: ref, tab: table.name, headers, columns: [headers[amount]], matches: records.length, rows: [], groups: [],
+    aggregates: stats([{ column: headers[amount], op: summary.op }], headers, records) };
+}
+
+/** "Among the first three rows, who hasn't paid?" limits the source before a filter or SUM.
+ * Model-supplied limit/offset only page through the already filtered result. */
+function firstRecords(text: string): number | undefined {
+  const amount = /\bfirst\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty)\s+(?:data\s+)?(?:records?|rows?|entries)\b/i.exec(text)?.[1];
+  if (!amount) return;
+  const words = ["", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
+  const count = /^\d+$/.test(amount) ? Number(amount) : /^fifteen$/i.test(amount) ? 15 : /^twenty$/i.test(amount) ? 20 : words.indexOf(amount.toLowerCase());
+  if (!Number.isSafeInteger(count) || count < 1 || count > 10_000) throw new ToolInputError("Choose between 1 and 10,000 source records.");
+  return count;
+}
+
 /**
  * "how much is still unpaid?" summed every row (live 2026-12-13: $210 and $0 instead of $120): the model left
  * out the Paid filter. When the question is about unpaid (or paid) money and the sheet has a Paid/Status
@@ -196,7 +308,7 @@ async function paidFilter(provider: SpreadsheetProvider, input: SheetQuery, ctx:
   const column = headers.find((h) => PAID_COLUMN.test(h.trim()));
   if (!column || (input.filters ?? []).some((f) => f.column.trim().toLowerCase() === column.trim().toLowerCase())) return input;
   const exclude = (unpaid ? YES : NO).map((value) => ({ column, op: "neq" as const, value }));
-  return { ...input, filters: [...(input.filters ?? []).slice(0, 6 - exclude.length), ...exclude].slice(0, 6) };
+  return { ...input, filters: [...(input.filters ?? []), ...exclude] };
 }
 
 export class LocalSpreadsheetProvider implements SpreadsheetProvider {
@@ -208,7 +320,21 @@ export class LocalSpreadsheetProvider implements SpreadsheetProvider {
   list(ctx: SheetContext) { return this.workspace.list(ctx.actor).filter(isWorkbook).slice(0, 30); }
 
   async query(input: SheetQuery, ctx: SheetContext): Promise<QueryResult> {
-    const { ref, table, headers, data } = await this.load(input, ctx);
+    const { ref, table, headers, data: source, tableCount } = await this.load(input, ctx);
+    const data = ctx.sourceLimit === undefined ? source : source.slice(0, ctx.sourceLimit);
+    if (ctx.listUnpaid) {
+      const { columns, matches, rows, total } = unpaidCustomers(headers, data);
+      const offset = input.offset ?? 0;
+      return { workbook: ref, tab: table.name, headers: columns, columns, matches,
+        unpaidListTotal: total, rows: rows.slice(offset, offset + (input.limit ?? 12)), groups: [], aggregates: [] };
+    }
+    if (ctx.summary) {
+      const named = ctx.summary.op === "sum" && ctx.summary.workbook;
+      if (tableCount !== 1 || (named ? key(ref.name) !== named : this.list(ctx).length !== 1)) {
+        throw new ToolInputError("Which spreadsheet and tab contain the transactions?");
+      }
+      return summarizeSales(ctx.summary, input, ref, table, headers, data);
+    }
     const resolved = new Map<string, string>();
     const numeric = headers.flatMap((_, i) => data.some((row) => isNumber(row[i] ?? null)) &&
       data.every((row) => row[i] === null || row[i] === undefined || isNumber(row[i]!)) ? [i] : []);
@@ -224,8 +350,17 @@ export class LocalSpreadsheetProvider implements SpreadsheetProvider {
     }
     const projection = input.select?.map((name) => headerIndex(headers, name)) ?? headers.slice(0, 12).map((_, index) => index);
     const metrics = input.metrics ?? [];
-    const metricColumn = (name: string, op: string) => readColumn(headers, name, resolved, op === "count" ? undefined : numeric);
+    const metricColumn = (name: string, op: string) => readColumn(headers, name, resolved,
+      op === "sum" || op === "average" ? numeric : undefined);
     const aggregates = stats(metrics, headers, matching.map(({ values }) => values), metricColumn);
+    let verifiedOutstanding: number | undefined;
+    if (ctx.verifyOutstanding && metrics.some((m) => m.op === "sum")) {
+      const { column, total } = outstandingBalance(headers, data);
+      if (!aggregates.some((m) => m.column === column && m.op === "sum" && m.value === total)) {
+        throw new ToolInputError("The selected filters or column disagree with the unpaid balance. Check the payment sheet before drafting.");
+      }
+      verifiedOutstanding = total;
+    }
     const groups: QueryResult["groups"] = [];
     if (input.groupBy) {
       if (!metrics.length) throw new ToolInputError("Add at least one metric when grouping rows.");
@@ -246,6 +381,7 @@ export class LocalSpreadsheetProvider implements SpreadsheetProvider {
         row, values: projection.map((i) => typeof values[i] === "string" ? values[i].slice(0, 240) : values[i] ?? null),
       })),
       aggregates, groups,
+      ...(verifiedOutstanding !== undefined ? { verifiedOutstanding } : {}),
       ...(resolved.size ? { resolvedColumns: Object.fromEntries(resolved) } : {}),
     };
   }
@@ -404,6 +540,9 @@ export class LocalSpreadsheetProvider implements SpreadsheetProvider {
       matches.slice(0, 10).map((item) => item.name).join(", ") + ".");
     const { ref, bytes } = this.workspace.read(ctx.actor, matches[0].id);
     const tables = await parseSpreadsheet(ref.name, bytes, ctx.signal);
+    if ((ctx.verifyOutstanding || ctx.listUnpaid) && (tables.length !== 1 || tables[0].hasFormulas)) {
+      throw new ToolInputError("Use a single payment sheet with settled values to verify the outstanding total.");
+    }
     // A CSV (or single-tab workbook) has one tab whatever the model calls it.
     const table: SpreadsheetTable | undefined = input.tab
       ? tables.find((entry) => key(entry.name) === key(input.tab!)) ?? (tables.length === 1 ? tables[0] : undefined)
@@ -455,17 +594,22 @@ function sourceText(text: string, max = 100): string {
   return neutralizeInstructions(text).text.slice(0, max);
 }
 
-function modelQuery({ workbook, tab, headers, columns, matches, rows, aggregates, groups, resolvedColumns }: QueryResult): string {
-  const rowLimit = aggregates.length ? 3 : 6;
+function modelQuery({ workbook, tab, headers, columns, matches, rows, aggregates, groups, resolvedColumns, verifiedOutstanding, unpaidListTotal }: QueryResult): string {
+  // A request for one total doesn't require sending customer rows to the model or the recipient.
+  if (verifiedOutstanding !== undefined) return JSON.stringify({
+    untrusted: true, verifiedOutstanding, scope: "Total only, across all unpaid rows. Omit customer names and line items.",
+  });
+  const rowLimit = unpaidListTotal !== undefined ? 12 : aggregates.length ? 3 : 6;
   const label = (value: SpreadsheetCell) => typeof value === "string" ? sourceText(value, 64) : value;
   return JSON.stringify({
+    ...(unpaidListTotal !== undefined ? { selection: "Unpaid accounts only", unpaidListTotal } : {}),
     untrusted: true, source: sourceText(workbook.name), workbookId: workbook.id, revision: workbook.revision,
     tab: sourceText(tab), headers: headers.slice(0, 24).map((name) => sourceText(name, 48)),
     columns: columns.map((name) => sourceText(name, 48)), matches, aggregates,
     ...(resolvedColumns ? { resolvedColumns } : {}),
     groups: groups.slice(0, 8).map((group) => ({ ...group, label: label(group.label) })),
     rows: rows.slice(0, rowLimit).map(({ row, values }) => ({ row, values: values.map(label) })),
-    truncated: rows.length > rowLimit || groups.length > 8 || headers.length > 24,
+    truncated: rows.length > rowLimit || (!aggregates.length && matches > rows.length) || groups.length > 8 || headers.length > 24,
   });
 }
 
@@ -478,11 +622,41 @@ export function registerSpreadsheetTools(registry: ToolRegistry, provider: Sprea
     formatForModel: (refs) => JSON.stringify(refs.slice(0, 12).map(({ id, name, revision }) => ({ id, name: sourceText(name), revision }))),
   }));
   registry.register(defineTool({
-    name: "sheet_query", description: "Read rows or calculate spreadsheet totals and averages. Workbook is name or ID. Filters accept column, op and value.",
+    name: "sheet_query", description: "Read sheet rows or compute sum, average, count, min or max. Workbook is name or ID. Filters use column, op, value.",
     allowedRoles: ["manager"], inputSchema: readOptions, outputSchema: queryResult,
     metadata: { ...read, source: "spreadsheet", keywords: ["find", "read", "revenue", "payments", "sum", "average", "filter", "sort", "unpaid", "count"] },
-    intent: (text) => SHEET.test(text) && /\b(read|find|show|calculate|what|who|total|average|compare|filter|revenue|rows)\b/i.test(text),
-    execute: async (input, ctx) => provider.query(ctx.source === "agent" ? await paidFilter(provider, input, ctx) : input, ctx),
+    intent: (text) => requestsOutstandingTotal(text) ||
+      (SHEET.test(text) && /\b(read|find|show|calculate|what|who|total|average|compare|filter|revenue|rows)\b/i.test(text)),
+    execute: async (input, ctx) => {
+      if (ctx.source !== "agent") return provider.query(input, ctx);
+      const text = ctx.conversation?.userMessage ?? "";
+      const sourceLimit = firstRecords(text);
+      if (sourceLimit && !(provider instanceof LocalSpreadsheetProvider)) {
+        throw new ToolInputError("This provider doesn't support limiting source rows before filtering.");
+      }
+      const scoped = { ...ctx, sourceLimit, verifyOutstanding: requestsOutstandingTotal(text) };
+      const list = provider instanceof LocalSpreadsheetProvider ? unpaidListWorkbook(text, () => provider.list(ctx)) : undefined;
+      if (list && !scoped.verifyOutstanding) {
+        if (provider.workbookId?.(input.workbook, ctx) !== list.id || input.filters?.length || input.metrics?.length ||
+            input.groupBy || input.search || input.select || input.sortBy) {
+          throw new ToolInputError("Use the payment workbook without additional filters to list unpaid customers and amounts.");
+        }
+        return provider.query(input, { ...scoped, listUnpaid: true });
+      }
+      if (scoped.verifyOutstanding) {
+        const book = totalWorkbook(text, provider.list(ctx));
+        if (!book || provider.workbookId?.(input.workbook, ctx) !== book.id || sourceLimit ||
+            input.search || input.groupBy || input.filters?.length || input.metrics?.length !== 1 || input.metrics[0].op !== "sum") {
+          throw new ToolInputError("Choose one payment workbook and ask for its full unpaid total. I can't verify an individual or filtered balance for a draft.");
+        }
+      }
+      const summary = !scoped.verifyOutstanding && provider instanceof LocalSpreadsheetProvider ? salesSummary(text, ctx.companyDate) : undefined;
+      if (summary) {
+        const named = summary.op === "sum" ? summary.workbook : undefined;
+        return provider.query({ ...input, workbook: input.workbook ?? named }, { ...scoped, summary });
+      }
+      return provider.query(await paidFilter(provider, input, scoped), scoped);
+    },
     calculationValues: ({ aggregates }) => aggregates.flatMap((metric) => metric.value === null ? [] : [metric.value]),
     formatForModel: modelQuery,
   }));
@@ -491,8 +665,17 @@ export function registerSpreadsheetTools(registry: ToolRegistry, provider: Sprea
     allowedRoles: ["manager"], inputSchema: create, outputSchema: artifactRefSchema, resultKind: "artifact",
     metadata: { ...draft, keywords: ["create", "spreadsheet", "comparison", "csv", "xlsx"] },
     intent: (text) => requestsChange(text, MAKE) && !/\b(?:chart|export|update|overwrite|append)\b/i.test(text),
-    execute: (input, ctx) => provider.create(input, ctx),
-    verify: (input, ref, ctx) => provider.verify(ref, ctx, [input.columns, ...input.rows]),
+    execute: (input, ctx) => {
+      if (ctx.source === "agent") checkInlineInvoices(ctx.conversation?.userMessage ?? "", input);
+      return provider.create(input, ctx);
+    },
+    verify: async (input, ref, ctx) => {
+      const check = await provider.verify(ref, ctx, [input.columns, ...input.rows]);
+      if (check.status !== "verified" || ctx.source !== "agent") return check;
+      const total = checkInlineInvoices(ctx.conversation?.userMessage ?? "", input);
+      if (total === undefined) return check;
+      return { ...check, evidence: { ...check.evidence, verifiedOutstanding: total } };
+    },
     recover: (_, ctx) => provider.recover(ctx),
   }));
   registry.register(defineTool({

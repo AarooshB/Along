@@ -17,6 +17,7 @@ import { join, resolve } from "node:path";
 import { createRuntime } from "../server/src/bootstrap";
 import { config } from "../server/src/config";
 import type { TraceEvent } from "../server/src/harness/types";
+import { spendSummary } from "../server/src/llm/anthropicClient";
 import { loadCompanySeed } from "../server/src/local/seeds";
 import { createManagerApp, type ManagerConnection } from "../server/src/manager/app";
 
@@ -102,5 +103,6 @@ for (const conversation of conversations) {
   writeFileSync(join(out, "transcript.md"), md);
   writeFileSync(join(out, "results.json"), JSON.stringify(results, null, 2));
 }
+if (config.llm.provider === "anthropic") console.log(spendSummary());
 console.log(`Wrote ${join(out, "transcript.md")}`);
 process.exit(0);

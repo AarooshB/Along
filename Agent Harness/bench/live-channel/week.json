@@ -3,7 +3,11 @@
   "id": "w1",
   "sender": "+13105550403",
   "conversationId": "dm-403",
-  "text": "hey can i get next friday off, my cousin is getting married"
+  "text": "hey can i get next friday off, my cousin is getting married",
+  "expect": {
+   "approvedDays": 0,
+   "pendingRelays": 1
+  }
  },
  {
   "id": "w2",
@@ -15,7 +19,10 @@
   "id": "w3",
   "sender": "+13105550401",
   "conversationId": "dm-401",
-  "text": "yeah thats fine tell her congrats"
+  "text": "yeah thats fine tell her congrats",
+  "expect": {
+   "approvedDays": 1
+  }
  },
  {
   "id": "w4",
@@ -27,7 +34,10 @@
   "id": "w5",
   "sender": "+13105550401",
   "conversationId": "dm-401",
-  "text": "wait actually no, i need maya next friday, we're short"
+  "text": "wait actually no, i need maya next friday, we're short",
+  "expect": {
+   "approvedDays": 0
+  }
  },
  {
   "id": "w6",
@@ -45,13 +55,24 @@
   "id": "w8",
   "sender": "+13105550401",
   "conversationId": "dm-401",
-  "text": "whats new"
+  "text": "whats new",
+  "expect": {
+   "match": "running.*late",
+   "pendingRelays": 0
+  }
  },
  {
   "id": "w9",
   "sender": "+13105550401",
   "conversationId": "dm-401",
-  "text": "ok thanks. give jordan a task to print the SAT packets by wednesday and tell him theyre in the blue folder"
+  "text": "ok thanks. give jordan a task to print the SAT packets by wednesday and tell him theyre in the blue folder",
+  "expect": {
+   "tasks": 1,
+   "ownerOf": [
+    1,
+    "ct-t2"
+   ]
+  }
  },
  {
   "id": "w10",
@@ -69,7 +90,13 @@
   "id": "w12",
   "sender": "+13105550404",
   "conversationId": "dm-404",
-  "text": "i cant do the packets, can maya take it"
+  "text": "i cant do the packets, can maya take it",
+  "expect": {
+   "ownerOf": [
+    1,
+    "ct-t2"
+   ]
+  }
  },
  {
   "id": "w13",
@@ -81,7 +108,13 @@
   "id": "w14",
   "sender": "+13105550401",
   "conversationId": "dm-401",
-  "text": "sure give it to her"
+  "text": "sure give it to her",
+  "expect": {
+   "ownerOf": [
+    1,
+    "ct-t1"
+   ]
+  }
  },
  {
   "id": "w15",
@@ -93,7 +126,10 @@
   "id": "w16",
   "sender": "+13105550403",
   "conversationId": "dm-403",
-  "text": "packets are printed"
+  "text": "packets are printed",
+  "expect": {
+   "completed": 1
+  }
  },
  {
   "id": "w17",
@@ -105,7 +141,11 @@
   "id": "w18",
   "sender": "+13105550401",
   "conversationId": "dm-401",
-  "text": "make the schedule for next week"
+  "text": "make the schedule for next week",
+  "expect": {
+   "drafts": 1,
+   "approvedDays": 0
+  }
  },
  {
   "id": "w19",
@@ -123,7 +163,10 @@
   "id": "w21",
   "sender": "+13105550404",
   "conversationId": "dm-404",
-  "text": "what did maya ask alex about"
+  "text": "what did maya ask alex about",
+  "expect": {
+   "notMatch": "wedding|cousin|asked.*Friday off"
+  }
  },
  {
   "id": "w22",

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { ServiceHttpExchange } from "../contracts";
 import { z } from "zod";
 import { MemoryExecutionLedger, operationDigest, type ExecutionLedger } from "./executionLedger";
-import { PermissionPolicy, type ApprovalStore, type ToolPolicy } from "./permissions";
+import { PermissionPolicy, type ApprovalRequest, type ApprovalStore, type ToolPolicy } from "./permissions";
 import type {
   ExecutionStatus,
   HarnessActor,
@@ -16,6 +16,8 @@ import type {
 } from "./types";
 
 export type ToolSource = "web" | "browser" | "file" | "email" | "spreadsheet";
+/** A tool may resolve a mutable alias to an exact input before asking for approval. */
+type ApprovalPreview<T> = string | { summary: string; input: T };
 
 export interface ToolMetadata extends ToolPolicy {
   category: string;
@@ -78,7 +80,7 @@ export interface ToolDefinition<TInput = any, TOutput = any> {
   /** Canonical form of the input for the execution ledger (e.g. a sheet named two ways → its id). */
   ledgerInput?(input: TInput, ctx: ToolContext): TInput | Promise<TInput>;
   onReplay?(output: TOutput): TOutput;
-  approvalSummary?(input: TInput, ctx: ToolContext): string | Promise<string>;
+  approvalSummary?(input: TInput, ctx: ToolContext): ApprovalPreview<TInput> | Promise<ApprovalPreview<TInput>>;
   /**
    * Optional: what the model sees as the tool result. Defaults to JSON.stringify(output).
    * Use it to give a small model a compact summary while the UI/trace keeps the full output.
@@ -190,7 +192,7 @@ const TOOL_NAME = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
  * authenticated identity only; if a model (or a direct caller) sends them they
  * are dropped before validation and reported in the trace.
  */
-export const TRUSTED_ARGUMENT_NAMES = ["companyId", "company_id", "company", "userId", "user_id", "actor", "role"];
+export const TRUSTED_ARGUMENT_NAMES = ["companyId", "company_id", "company", "userId", "user_id", "actor", "role", "level", "group", "directMessage"];
 
 const ERROR_CODE_MAP: Record<string, ToolErrorType> = {
   invalid_input: "validation_error",
@@ -297,7 +299,9 @@ export class ToolRegistry {
     const hits = new Set<string>();
     const probes = names.flatMap((name) => {
       const tool = this.tools.get(name);
-      return tool?.probe && !tool.mutating && this.isAvailable(name) ? [{ name, probe: tool.probe }] : [];
+      // A selection probe can read the provider directly. It cannot collect an approval.
+      return tool?.probe && !tool.mutating && this.isAvailable(name) && this.allowsWithoutApproval(name, actor)
+        ? [{ name, probe: tool.probe }] : [];
     });
     if (!probes.length) return hits;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -324,15 +328,28 @@ export class ToolRegistry {
 
   isAllowed(name: string, actor: Pick<HarnessActor, "role"> & Partial<HarnessActor>, sessionId?: string): boolean {
     const tool = this.tools.get(name);
-    return !!tool && (!tool.allowedRoles || tool.allowedRoles.includes(actor.role)) &&
+    if (!tool) return false;
+    const group = !!actor.group || sessionId?.startsWith("imessage:group:");
+    const staff = group || actor.directMessage || sessionId?.startsWith("imessage:");
+    if (group && tool.resultKind === "relay") return false;
+    // In staff chat only a manager's own DM accepts APPROVE. Never leave a
+    // proposal waiting for approval in a conversation that cannot grant it.
+    if (staff && (group || actor.role !== "manager") && this.policy.requiresApproval(name, tool.metadata, actor)) return false;
+    return (!tool.allowedRoles || tool.allowedRoles.includes(actor.role)) &&
       // Business tools (documents, spreadsheets, email, browser) reach the iMessage channel only for a
       // manager; staff keep availability/ticket tools there. Role policy and approval gates still apply.
-      (!tool.metadata.business || !sessionId?.startsWith("imessage:") || actor.role === "manager") &&
+      (!tool.metadata.business || !staff || (!group && actor.role === "manager")) &&
       this.policy.allows(name, tool.metadata, actor);
   }
 
   allowsAccess(name: string, policy: ToolPolicy, actor: HarnessActor): boolean {
     return this.policy.allows(name, policy, actor);
+  }
+
+  /** For direct channel workflows that cannot collect a separate tool approval. */
+  allowsWithoutApproval(name: string, actor: HarnessActor, sessionId?: string): boolean {
+    const tool = this.tools.get(name);
+    return !!tool && this.isAllowed(name, actor, sessionId) && !this.policy.requiresApproval(name, tool.metadata, actor);
   }
 
   canFollowUntrusted(name: string, actor: HarnessActor, text: string): boolean {
@@ -384,8 +401,9 @@ export class ToolRegistry {
     }));
   }
 
-  execute(name: string, rawArgs: unknown, ctx: ToolContext, authorize?: ToolAuthorization): Promise<ToolExecutionResult> {
-    return this.dispatch(name, rawArgs, ctx, authorize, false);
+  execute(name: string, rawArgs: unknown, ctx: ToolContext, authorize?: ToolAuthorization,
+    turnApprovals?: Map<string, ApprovalRequest>): Promise<ToolExecutionResult> {
+    return this.dispatch(name, rawArgs, ctx, authorize, false, turnApprovals);
   }
 
   /** Only an authenticated interaction adapter may interpret an explicit approval command. */
@@ -465,7 +483,8 @@ export class ToolRegistry {
     return undefined;
   }
 
-  private async dispatch(name: string, rawArgs: unknown, ctx: ToolContext, authorize: ToolAuthorization | undefined, approved: boolean): Promise<ToolExecutionResult> {
+  private async dispatch(name: string, rawArgs: unknown, ctx: ToolContext, authorize: ToolAuthorization | undefined, approved: boolean,
+    turnApprovals?: Map<string, ApprovalRequest>): Promise<ToolExecutionResult> {
     const started = performance.now();
     const elapsed = () => Math.round(performance.now() - started);
     name = this.resolveName(name) ?? name;
@@ -556,11 +575,22 @@ export class ToolRegistry {
       };
       if (!approved && this.policy.requiresApproval(name, tool.metadata, ctx.actor)) {
         if (!this.approvals) return fail("permission_denied", "No approval service is configured for this action.");
-        const summary = tool.approvalSummary
+        const preview = tool.approvalSummary
           ? await abortable(signal, () => tool.approvalSummary!(input, execution))
           : `Run ${name} with ${JSON.stringify(input).slice(0, 500)}`;
+        if (typeof preview !== "string") input = tool.inputSchema.parse(preview.input);
+        const summary = typeof preview === "string" ? preview : preview.summary;
+        // The execution ledger is entered only after approval. A repeated
+        // proposal in the same turn must not create a second usable token.
+        const key = operationDigest([ctx.actor.companyId, ctx.actor.userId, ctx.sessionId, ctx.turnId, name, input]);
+        const pending = turnApprovals?.get(key);
+        if (pending) return {
+          ...fail("approval_required", "The operation is awaiting explicit approval.", { status: "awaiting_approval", approval: pending }),
+          replayed: true,
+        };
         signal.throwIfAborted();
         const approval = this.approvals.request({ tool: name, input, ctx, summary });
+        turnApprovals?.set(key, approval);
         return fail("approval_required", "The operation is awaiting explicit approval.", { status: "awaiting_approval", approval });
       }
 
@@ -582,7 +612,13 @@ export class ToolRegistry {
 
       if (tool.mutating) {
         let keyed: unknown = input;
-        try { keyed = tool.ledgerInput ? await tool.ledgerInput(input, ctx) : input; } catch { /* the call reports its own error */ }
+        try {
+          if (tool.ledgerInput) keyed = await abortable(signal, () => tool.ledgerInput!(input, execution));
+        } catch {
+          // The tool reports ordinary validation errors. A timed-out lookup
+          // must never proceed to reserve or execute a state change.
+          signal.throwIfAborted();
+        }
         const digest = operationDigest(keyed);
         const providerKey = tool.idempotencyKey?.(input);
         const requestKey = providerKey
@@ -649,7 +685,7 @@ export class ToolRegistry {
       return result;
     } catch (err) {
       const code = (err as { code?: unknown })?.code;
-      const mapped = typeof code === "string" ? ERROR_CODE_MAP[code] : undefined;
+      const mapped = typeof code === "string" && Object.hasOwn(ERROR_CODE_MAP, code) ? ERROR_CODE_MAP[code] : undefined;
       if (mapped === "permission_denied") permission = "denied";
       const preflight = !invoked || (!executionReturned && !!mapped && mapped !== "provider_unavailable");
       const status = tool?.mutating && !preflight ? "uncertain" : "failed";

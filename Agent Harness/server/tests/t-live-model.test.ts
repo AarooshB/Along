@@ -22,6 +22,8 @@ function start(replies: string[] = []) {
   llm = new MockLLMClient(replies.map((r) => say(r)));
   rt = testRuntime(llm, { config: { scheduleIntake: { useModel: false } } as never, interpreter: { interpret: async () => queue.shift() ?? null } });
   return async (sender: string, text: string, acts?: Act[], topic: Understanding["topic"] = "chat"): Promise<ImessageOutcome> => {
+    // A deterministic reply may not need the interpreter. Readings belong to this text only.
+    queue.length = 0;
     if (acts) queue.push({ acts, topic });
     return rt.imessage.handle({ conversationId: `dm-${sender}`, messageId: `t${++n}`, sender, text, chatType: "dm" });
   };

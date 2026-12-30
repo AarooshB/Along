@@ -68,6 +68,11 @@ function lookupField(p: CompanyProfile, terms: string[]): TopicMatch[] | undefin
   return field.details ? [{ kind: "field", title: field.title, details: field.details }] : [];
 }
 
+/** Use only a named policy when volunteering an answer. "Phone policy" doesn't ask for our phone number. */
+export function lookupPolicy(p: CompanyProfile, topic: string): TopicMatch[] {
+  return lookupNamedFacts(p, words(topic)).filter((fact) => fact.kind === "policy");
+}
+
 function lookupNamedFacts(p: CompanyProfile, terms: string[]): TopicMatch[] {
   if (!terms.length) return [];
   const query = terms.map(stem);

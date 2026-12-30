@@ -8,6 +8,8 @@
 import type { Weekday } from "../../contracts";
 import { matchEmployee } from "../../local/localDirectory";
 import { WEEKDAYS, addDays, fromMinutes, isValidDate, weekdayOf } from "../../util/dates";
+import { MAX_INTAKE_CONSTRAINTS } from "./limits";
+import { isMonthPattern, isMonthPrefix, localDateOf, MONTH_RE, MONTHS, monthScope, unclearPeriod, weekQualifier } from "./standing";
 import type { ConstraintKind, IntakeContext, IntakeMessage, RawCandidate } from "./types";
 
 // ───────────────────────────── Lexicon ─────────────────────────────
@@ -78,7 +80,7 @@ const PREFER_SOFT_RE = /\b(?:prefer(?:s|red)?|rather|would like|['’]d like|wou
 const PREFER_RE = /\b(?:prefer(?:s|red)?|rather|would like|['’]d like|would love|['’]d love|love|like|wants?|hoping for|hope (?:to|for))\b/i;
 const ONLY_RE = /\bonly\b/i;
 const CANT_RE =
-  /(?:\bcan['’]?t|\bcannot|\bcan not|\bcouldn['’]?t|(?:\bnot|n['’]t)\s+be able to|\bunable to|\bnot able to|\bwon['’]?t|\bwill not|\bdon['’]?t|\bdo not|\bdoesn['’]?t|\bdoes not)\s+(?:\w+\s+){0,2}?(?:work|do|make|come|be in|be there|be here|be around|go in|get there|get here|get in|arrive)\b/i;
+  /(?:\bcan['’]?t|\bcannot|\bcan not|\bcouldn['’]?t|(?:\bnot|n['’]t|\bwont)\s+be able to|\bunable to|\bnot able to|\bwon['’]?t|\bwill not|\bdon['’]?t|\bdo not|\bdoesn['’]?t|\bdoes not)\s+(?:\w+\s+){0,2}?(?:work|do|make|come|be in|be there|be here|be around|go in|get there|get here|get in|arrive)\b/i;
 const ABSENT_RE =
   /(?<!\b(?:drop|kick|log|sign|show|pay|turn|cut|take|took|start|kicks)\s)\boff\b|\b(?:unavailable|busy|sick|ill|away|vacation|pto|time off|out of town)\b|(?<!\b(?:figure|work|check|find|sort|look|hang|reach|print|try|freak|chill|help|ask|point|fill|watch|carry|lay|hand|sell|sold|work it|figured|worked|checked|sorted|going|go|goes|went|sent|send|sending|put|get|gets|come|comes|coming|roll|rolls|rolling|posted|post|print|printed)\s)\bout\b(?!\s+of\b(?!\s+town))/i;
 const APPT_RE = /\b(?:dentist|doctor['’]?s?|doc|medical|appointment|appt)\b/i;
@@ -126,9 +128,6 @@ const VERBISH = new Set(
 
 const SUBJECT_VERBS_BEFORE = /\b(?:mark|put|have|give|keep|schedule|set|make|let|for)\s+$/i;
 
-const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
-const MONTH_RE = String.raw`jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?`;
-
 const WEEKDAY_WORDS: Record<Weekday, string> = {
   monday: "mondays|monday|mon",
   tuesday: "tuesdays|tuesday|tues|tue",
@@ -139,6 +138,7 @@ const WEEKDAY_WORDS: Record<Weekday, string> = {
   sunday: "sundays|sunday|sun",
 };
 const ANY_WEEKDAY = Object.values(WEEKDAY_WORDS).join("|");
+const SHIFT_WORD = new RegExp(String.raw`^(?:(?:on|any|every|each|all|the|my|it|in)\s+)*(?:${ANY_WEEKDAY}|weekends?|weekdays?|shifts?|mornings?|afternoons?|evenings?|nights?|before|after|from|until|between|\d{1,2})\b`, "i");
 
 function weekdayFromWord(word: string): Weekday | null {
   const w = word.toLowerCase();
@@ -229,6 +229,11 @@ function holiday(name: string, period: IntakeContext["period"]): string | null {
 }
 
 const DAY_PATTERNS: { re: RegExp; isDate: boolean; build: HitBuilder }[] = [
+  {
+    re: /\b(\d{4}-\d{2}-\d{2})\s*(?:-|–|—|through|thru|to|until|till)\s*(\d{4}-\d{2}-\d{2})\b/gi,
+    isDate: true,
+    build: (m) => dateRange(isValidDate(m[1]) ? m[1] : null, isValidDate(m[2]) ? m[2] : null),
+  },
   {
     re: /\b(thanksgiving|black friday|christmas eve|christmas(?: day)?|xmas|new year['’]?s eve|new year['’]?s(?: day)?|nye)\b/gi,
     isDate: true,
@@ -333,7 +338,7 @@ const DAY_PATTERNS: { re: RegExp; isDate: boolean; build: HitBuilder }[] = [
 ];
 
 /** All day mentions in a clause, in order, plus the spans of explicit dates (masked before reading times). */
-export function extractDays(clause: string, period: IntakeContext["period"]): { days: DaySpec[]; dateSpans: [number, number][] } {
+export function extractDays(clause: string, period: IntakeContext["period"], monthAnchor = period.weekStart): { days: DaySpec[]; dateSpans: [number, number][] } {
   const hits: Hit[] = [];
   const overlaps = (s: number, e: number) => hits.some((h) => s < h.end && e > h.start);
   for (const p of DAY_PATTERNS) {
@@ -347,6 +352,19 @@ export function extractDays(clause: string, period: IntakeContext["period"]): { 
     }
   }
   hits.sort((a, b) => a.start - b.start);
+  const scope = monthScope(clause);
+  if (scope) {
+    const weekdays = new Set(hits.flatMap((hit) => hit.days.map((day) => day.weekday)));
+    if (scope === "unclear" || !weekdays.size || weekdays.has(undefined)) return { days: [], dateSpans: [] };
+    // The first named month on or after sending, never the draft's month or the next anniversary.
+    const year = scope.year ?? Number(monthAnchor.slice(0, 4)) + Number(scope.month < Number(monthAnchor.slice(5, 7)));
+    const prefix = `${year}-${pad(scope.month)}-`;
+    const days: DaySpec[] = [];
+    for (let date = prefix + "01"; date.startsWith(prefix); date = addDays(date, 1)) {
+      if (date >= monthAnchor && weekdays.has(weekdayOf(date))) days.push({ date });
+    }
+    return { days, dateSpans: [[scope.start, scope.end]] };
+  }
   // "Saturday the 28th" / "Sat, Nov 28": the explicit date wins, the weekday is kept for a mismatch check.
   const merged: Hit[] = [];
   for (const h of hits) {
@@ -502,7 +520,9 @@ function sentenceSpans(text: string): Span[] {
     else if (/[.!?]/.test(ch)) {
       const next = text[i + 1];
       const amPm = /[ap]\.m$/i.test(text.slice(Math.max(0, i - 3), i)) || /\b[ap]$/i.test(text.slice(Math.max(0, i - 2), i));
-      if ((next === undefined || /\s/.test(next)) && !(ch === "." && amPm)) cut = i + 1;
+      const month = /\b(?:jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)$/i.test(text.slice(Math.max(0, i - 5), i)) &&
+        /^\s+\d/.test(text.slice(i + 1));
+      if ((next === undefined || /\s/.test(next)) && !(ch === "." && (amPm || month))) cut = i + 1;
     }
     if (cut >= 0) {
       spans.push({ start: from, end: cut });
@@ -702,7 +722,7 @@ function clauseSpans(text: string, subjects: SubjectReader): ClauseSpan[] {
       const leftSubject = subjects.leading(left);
       const leftHasContent = /\w/.test(left.slice(leftSubject?.consumed ?? 0));
       const coverRequest = COVER_REQUEST_RE.test(right) && SWAP_RE.test(right);
-      if (leftHasContent && (subjects.leading(right) || coverRequest)) {
+      if (leftHasContent && !isMonthPrefix(left) && (subjects.leading(right) || coverRequest)) {
         push({ start: s.start + from, end: s.start + at });
         from = at + m[0].length;
       }
@@ -710,6 +730,13 @@ function clauseSpans(text: string, subjects: SubjectReader): ClauseSpan[] {
     push({ start: s.start + from, end: s.end });
   }
   return out;
+}
+
+/** Widen a single inbound reading only to named dates. Use the extractor's clause
+ * boundaries so a second statement doesn't erase a month or its dated exception. */
+export function noticeDays(text: string, ctx: IntakeContext): DaySpec[] {
+  return clauseSpans(text, new SubjectReader(ctx)).flatMap(({ start, end }) =>
+    extractDays(text.slice(start, end), ctx.period).days);
 }
 
 /** A short clause that only hedges ("I think", "not sure yet", "maybe"). */
@@ -756,6 +783,24 @@ export function clauseWindows(text: string, period: IntakeContext["period"]): Cl
     });
 }
 
+const RELEASE_DAY = new RegExp(String.raw`\b(?:${ANY_WEEKDAY}|weekends?|weekdays?|today|tonight|tomorrow|tomorow|tmrw|tmr)\b`, "gi");
+const RELEASE_QUALIFIER = /\b(?:after all|from now on|going forward|any ?time|all hours|on|the|this|next|that|every|each|all|and|or|of|for|now|again|instead|too|also|days?|weeks?|weekly|daily|my|regular|usual|normal|full|shifts?|thanks|thank you)\b/gi;
+
+/** Partial availability and tentative changes must never remove an entire absence automatically. */
+export function firmRelease(evidence: string, period: IntakeContext["period"]): boolean {
+  if (HEDGE_RE.test(evidence) || isQuestionClause(evidence) || unclearPeriod(evidence) ||
+      /\b(?:could|would|if|unless|except|only|maybe|possibly|part of|some|opening|open|closing|close|later|early)\b/i.test(evidence)) return false;
+  const raw = maskSpans(evidence, extractDays(evidence, period).dateSpans);
+  const window = extractWindow(raw);
+  if (window.start || window.end || /\d/.test(raw)) return false;
+  // "I can do Friday" may lift an absence. "I can do Friday pickup" offers one task.
+  // Preserve the earlier restriction when the object of the offer is unclear.
+  const action = POSITIVE_RE.exec(raw) ?? NEG_ABSENCE_RE.exec(raw);
+  if (!action) return false;
+  const tail = raw.slice(action.index + action[0].length).replace(RELEASE_DAY, " ").replace(RELEASE_QUALIFIER, " ");
+  return !/[\p{L}\p{N}]/u.test(tail);
+}
+
 /** Spans of a message that are questions, clause by clause (used by validate for model candidates too). */
 export function questionSpans(text: string, ctx: IntakeContext): Span[] {
   return clauseSpans(text, new SubjectReader(ctx))
@@ -791,6 +836,8 @@ function classify(c: string): ClauseKind | null {
   if (ONLY_RE.test(c) && !CANT_RE.test(c)) return "available_only";
   // "Sat 7-12 works, can't stay later" → only 7–12 on Saturday.
   if (POSITIVE_WINDOW_RE.test(c) && LIMIT_TAIL_RE.test(c) && RANGE_RE.test(c)) return "available_only";
+  // "I can work Friday if the appointment is cancelled" is a conditional offer.
+  if (POSITIVE_RE.test(c) && /\b(?:if|unless)\b/i.test(c) && !CANT_RE.test(c) && !NEG_AVAIL_RE.test(c)) return "positive";
   if (isAbsence(c)) {
     if (PAST_RE.test(c) && !FUTURE_RE.test(c)) return "ignore";
     if (BUSY_CHATTER_RE.test(c) && weakAbsence(c)) return "ignore";
@@ -866,25 +913,39 @@ function analyzeExcept(evidence: string, sentenceHedge: boolean, refs: string[],
   return { candidates, handled: true, askModel: true, positiveDays: [], refs };
 }
 
-function analyzeClause(evidence: string, sentenceHedge: boolean, refs: string[], ctx: IntakeContext): ClauseResult {
+function analyzeClause(evidence: string, sentenceHedge: boolean, refs: string[], ctx: IntakeContext, monthAnchor?: string): ClauseResult {
   const kind = classify(evidence);
   const none: ClauseResult = { candidates: [], handled: false, positiveDays: [], refs };
   if (!kind) return none;
   if (kind === "ignore") return { ...none, handled: true };
 
+  const monthly = monthScope(evidence);
+  if (monthly === "unclear") return none;
   if (kind === "except") return analyzeExcept(evidence, sentenceHedge, refs, ctx);
-  const { days, dateSpans } = extractDays(evidence, ctx.period);
+  const { days, dateSpans } = extractDays(evidence, ctx.period, monthAnchor);
+  if (monthly && !days.length) return none;
   if (!days.length && ctx.mode === "manager_request" && ctx.period.weekStart === ctx.period.periodEnd &&
       /\b(?:that|the same) day\b/i.test(evidence)) {
     days.push({ date: ctx.period.weekStart });
   }
   if (kind === "positive") return { ...none, handled: true, positiveDays: days };
 
-  const win = extractWindow(maskSpans(evidence, dateSpans));
+  const timeText = maskSpans(evidence, dateSpans);
+  const win = extractWindow(timeText);
   const hasWindow = Boolean(win.start || win.end);
+  if (monthly && kind === "unavailable") {
+    // “I can't work on staff reports” or “I can't work at 6pm” cannot block an entire
+    // month's shifts. Require clear shift wording, and a range when a time is given.
+    const action = CANT_RE.exec(timeText);
+    const tail = action && timeText.slice(action.index + action[0].length).trim();
+    if (action && /\b(?:work|do|make)$/i.test(action[0]) && tail && /^\w/.test(tail) && !SHIFT_WORD.test(tail)) return none;
+    if (!hasWindow && /\b(?:at\s+\d{1,2}|\d{1,2}(?::\d{2}|\s*[ap]\.?m)|noon|midnight)\b/i.test(timeText)) return none;
+  }
   // A hedge anywhere in the sentence ("Sam can't work Saturday, I think") applies to every clause in it.
   const weak = (kind === "unavailable" && weakAbsence(evidence)) || FED_UP_RE.test(evidence);
-  const hedged = sentenceHedged(evidence, 0) || sentenceHedge || weak;
+  const conditional = /\b(?:if|unless)\b/i.test(evidence) && !isQuestionClause(evidence);
+  const hedged = sentenceHedged(evidence, 0) || sentenceHedge || weak || unclearPeriod(evidence) || conditional ||
+    Boolean(monthly && hasAmbiguousWindow(evidence, ctx.period));
   let finalKind: ConstraintKind = kind;
   let finalWin = win;
 
@@ -941,13 +1002,27 @@ function copyFrom(tracked: Tracked[], msg: IntakeMessage, name: string | undefin
   return source.filter((t) => t.cand.messageIndex === last).map((t) => t.cand);
 }
 
+export interface Release {
+  messageIndex: number;
+  evidence: string;
+  days: DaySpec[];
+  refs: string[];
+  firm: boolean;
+}
+
+/** Check expansion before validating every date. A few lines can contain hundreds of days. */
+export function exceedsIntakeLimit(rules: ReturnType<typeof extractWithRules>) {
+  return rules.candidates.length + rules.releases.reduce((sum, r) => sum + r.days.length, 0) > MAX_INTAKE_CONSTRAINTS;
+}
+
 export function extractWithRules(
   messages: IntakeMessage[],
   ctx: IntakeContext,
   modelCandidates: RawCandidate[] = [],
-): { candidates: RawCandidate[]; uncovered: IntakeMessage[]; cancelledMessageIndexes: number[] } {
+): { candidates: RawCandidate[]; uncovered: IntakeMessage[]; cancelledMessageIndexes: number[]; releases: Release[] } {
   const subjects = new SubjectReader(ctx);
   let tracked: Tracked[] = [];
+  const releases: Release[] = [];
   const uncovered: IntakeMessage[] = [];
   const cancelled = new Set<number>();
   const modelByMessage = new Map<number, RawCandidate[]>();
@@ -966,7 +1041,6 @@ export function extractWithRules(
     const hedges = hedgeFlags(msg.text, spans);
     for (const [spanIndex, span] of spans.entries()) {
       const evidence = msg.text.slice(span.start, span.end);
-      const sentence = msg.text.slice(span.sentence.start, span.sentence.end);
       const same = SAME_AS_RE.exec(evidence.replace(FILLER_RE, ""));
       if (same) {
         const copies = copyFrom(tracked, msg, same[1]);
@@ -997,7 +1071,14 @@ export function extractWithRules(
       }
       const refs: string[] = explicit ?? inherited ?? ["self"];
       const sentenceHedge = hedges[spanIndex];
-      const result = analyzeClause(evidence, sentenceHedge, refs, ctx);
+      const monthAnchor = monthScope(evidence) ? localDateOf(msg.sentAt, ctx) : undefined;
+      const result = analyzeClause(evidence, sentenceHedge, refs, ctx, monthAnchor);
+      // "I have exams next week so I can't work Tuesday" splits at "so". Retain the
+      // immediately preceding week qualifier as a verbatim prefix to this day, unless
+      // the speaker names a more specific week in the new clause.
+      const prefix = msg.text.slice(span.sentence.start, span.start)
+        .match(/\b(?:this|next) week\s*[,;:]?\s*(?:(?:so|therefore|which means)\s+)?$/i)?.[0];
+      const dayEvidence = prefix && !weekQualifier(evidence) ? prefix + evidence : evidence;
       inherited = refs;
       // "Theo is off Tuesday, can someone cover?": the cover request is about the days just mentioned.
       if (kind === "swap_or_cover" && prevDays.sentence === span.sentence.start && prevDays.days.length) {
@@ -1009,9 +1090,10 @@ export function extractWithRules(
           ];
         }
       }
-      prevDays = { sentence: span.sentence.start, days: extractDays(evidence, ctx.period).days };
+      prevDays = { sentence: span.sentence.start, days: extractDays(evidence, ctx.period, monthAnchor).days };
 
-      if (CORRECTION_RE.test(evidence) && result.candidates.some((c) => c.kind === "unavailable")) {
+      if (!asked && !sentenceHedge && !isMonthPattern(evidence) && CORRECTION_RE.test(evidence) &&
+          result.candidates.some((c) => c.kind === "unavailable" && !c.hedged)) {
         // "actually I can't work Sunday instead": drop this person's absences from their previous message.
         const keys = new Set(refs.map((r) => personKey(r, msg.speaker, ctx)));
         const earlier = tracked.filter((t) => t.cand.kind === "unavailable" && t.speaker === speaker && keys.has(t.personKey) && t.cand.messageIndex < msg.index);
@@ -1019,24 +1101,28 @@ export function extractWithRules(
         const ruleLast = earlier.reduce((last, t) => t.cand.origin === "rule" ? Math.max(last, t.cand.messageIndex) : last, -1);
         const last = ruleLast >= 0 ? ruleLast : earlier.reduce((index, t) => Math.max(index, t.cand.messageIndex), -1);
         tracked = tracked.filter((t) => {
-          const drop = earlier.includes(t) && t.cand.messageIndex === last;
+          const drop = earlier.includes(t) && t.cand.messageIndex === last && !isMonthPattern(t.cand.evidence);
           if (drop) cancelled.add(t.cand.messageIndex);
           return !drop;
         });
       }
 
       if (result.positiveDays.length) {
+        const firm = !asked && !sentenceHedge && firmRelease(evidence, ctx.period);
+        releases.push({ messageIndex: msg.index, evidence: dayEvidence, days: result.positiveDays, refs, firm });
+        if (!firm) continue;
         // A later "I can work Saturday after all" cancels the same person's earlier Saturday absence.
         const keys = new Set(refs.map((r) => personKey(r, msg.speaker, ctx)));
         const dayKeys = new Set(result.positiveDays.map((d) => dayKey(d, ctx.period)));
         tracked = tracked.filter((t) => {
-          const cancel = t.cand.kind === "unavailable" && t.speaker === speaker && keys.has(t.personKey) && dayKeys.has(t.dayKey);
+          const cancel = t.cand.kind === "unavailable" && t.speaker === speaker && keys.has(t.personKey) && dayKeys.has(t.dayKey) &&
+            (!isMonthPattern(evidence) || isMonthPattern(t.cand.evidence));
           if (cancel) cancelled.add(t.cand.messageIndex);
           return !cancel;
         });
       }
       for (const c of result.candidates) {
-        const cand: RawCandidate = { ...c, messageIndex: msg.index };
+        const cand: RawCandidate = { ...c, evidence: dayEvidence, messageIndex: msg.index };
         tracked.push({ cand, speaker, personKey: personKey(c.employeeRef, msg.speaker, ctx), dayKey: dayKey(c, ctx.period) });
       }
       if (result.askModel) missed = true;
@@ -1050,5 +1136,5 @@ export function extractWithRules(
     if (missed) uncovered.push(msg);
   }
   // Messages whose candidates were later withdrawn ("never mind, I'm free Saturday") are not "ignored".
-  return { candidates: tracked.map((t) => t.cand), uncovered, cancelledMessageIndexes: [...cancelled] };
+  return { candidates: tracked.map((t) => t.cand), uncovered, cancelledMessageIndexes: [...cancelled], releases };
 }

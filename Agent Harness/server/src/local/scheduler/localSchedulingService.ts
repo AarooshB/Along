@@ -1,16 +1,18 @@
 import type { SchedulingApi, SolverProblem } from "../../adapters/scheduling";
 import type {
   AvailabilityWindow, CompanyProfileService, Employee, ScheduleDraft, SchedulePlan, ScheduleRequest, ScheduleResult, SchedulingService,
-  ServiceContext, Shift, UnfilledShift, Weekday,
+  ServiceContext, Shift, ShiftSwapRequest, UnfilledShift, Weekday,
 } from "../../contracts";
 import { ServiceError } from "../../contracts/errors";
 import { scheduleRequestSchema } from "../../contracts/schemas";
 import type { SolverGeneration, SolverValidationResult } from "../../contracts/schedulingSchemas";
+import { shiftSwapSchema, SwapRefusal } from "../../scheduling/swaps";
 import { addDays, dateInTimezone, nextMonday, WEEKDAYS, weekdayOf } from "../../util/dates";
 import type { DB } from "../db";
 import { matchEmployee, type LocalDirectory } from "../localDirectory";
 import { buildWeekShifts } from "../seeds";
 import { DraftStore, draftKey } from "./draftStore";
+import { checkSwap, planSwap } from "./shiftSwap";
 
 interface Options {
   db: DB;
@@ -82,6 +84,64 @@ export class LocalSchedulingService implements SchedulingService {
       throw new ServiceError("invalid_input", "This draft has no CP-SAT input snapshot. Generate a new draft to check it.");
     }
     return this.options.api.validate(ctx, saved.source.problem, saved.source.assignments);
+  }
+
+  async swapShifts(ctx: ServiceContext, request: ShiftSwapRequest): Promise<ScheduleResult> {
+    managerOnly(ctx);
+    const pair = shiftSwapSchema.safeParse(request);
+    if (!pair.success) throw new SwapRefusal("Give two employees, valid calendar dates or weekdays, and optional HH:MM start times.");
+    const requestedBy = ctx.actor.userId;
+    const key = draftKey(ctx, { swap: pair.data, requestedBy });
+    const replay = this.drafts.replay(ctx.companyId, key);
+    if (replay) return replay;
+    const saved = this.drafts.get(ctx.companyId);
+    if (!saved) throw new SwapRefusal("There’s no saved schedule for this company. Generate a draft first.");
+    const { draft, source } = saved;
+    if (source?.problem.companyId !== ctx.companyId || source.request.employees ||
+        !draft.result.feasible || draft.result.draftStatus !== "complete" || !draft.result.validation?.valid || !draft.result.validation.complete) {
+      throw new SwapRefusal("I need a complete, verified draft for the company roster. Generate a fresh schedule first.");
+    }
+    const { api, db, clock, directory } = this.options;
+    const plan = planSwap(draft, source, pair.data, clock());
+    plan.checkFuture(clock());
+    const started = performance.now();
+    const verified = await api.validate(ctx, source.problem, plan.assignments);
+    const durationMs = Math.round(performance.now() - started);
+    const shiftMinutes = checkSwap(draft, plan.assignments, verified.validation);
+
+    // Rebuild the exact original period against current policy after validation. A
+    // newly approved absence or change to the source roster needs a fresh draft.
+    const revision = () => JSON.stringify([
+      directory.roster(ctx.companyId),
+      db.prepare("SELECT version FROM company_profiles WHERE company_id = ?").get(ctx.companyId),
+    ]);
+    const before = revision();
+    const live = await this.load(ctx, {
+      ...source.request, weekStart: source.problem.period.startDate, periodEnd: source.problem.period.endDate,
+    });
+    if (JSON.stringify(live.problem) !== JSON.stringify(source.problem)) {
+      throw new SwapRefusal("Roster, availability or scheduling rules changed. Generate a fresh draft first.");
+    }
+    // Reuse the normal checked result projection. Validation performed no search,
+    // so the source draft's optimization score and solver stats no longer apply.
+    const result = translate(source.problem, live.shifts, {
+      ...verified, solverStatus: "feasible", draftStatus: "complete", assignments: plan.assignments,
+      shiftMinutes, diagnostics: [], optimization: null,
+      stats: { fullStatus: "VALIDATED", diagnosticStatus: null, branches: 0, durationMs },
+    }, live.notes);
+    result.message = `Verified swap from draft #${draft.id}. ${plan.description}`;
+
+    return db.transaction(() => {
+      const repeated = this.drafts.replay(ctx.companyId, key);
+      if (repeated) return repeated;
+      if (JSON.stringify(this.drafts.get(ctx.companyId)) !== JSON.stringify(saved) || revision() !== before) {
+        throw new SwapRefusal("The schedule changed during validation. Review the latest draft first.");
+      }
+      plan.checkFuture(clock());
+      return this.drafts.save(ctx.companyId, {
+        ...source, assignments: plan.assignments, swap: { parentDraftId: draft.id, requestedBy },
+      }, result, key);
+    }).immediate();
   }
 
   private async load(ctx: ServiceContext, request: ScheduleRequest) {

@@ -8,13 +8,16 @@ import { shortDate, shortTime } from "../channels/classifyStaffText";
 import { firstName, type PeopleMessenger, type Person } from "../channels/messenger";
 import type { Outbound } from "../channels/relays";
 import type { StaffTextStore } from "../channels/staffTexts";
+import type { GroupShiftQuestion } from "../channels/groups";
+import { reviewAvailabilityUpdates } from "../scheduling/intake/staffHistory";
 import type { Actor, Employee, ScheduleDraft, Ticket } from "../contracts";
 import type { ToolRegistry } from "../harness/toolRegistry";
 import type { ToolContext } from "../harness/types";
 import { groundedShare, stems, timesMentioned } from "../tools/common";
 import { addDays, WEEKDAYS, weekdayOf } from "../util/dates";
 import { resolveRelativeDate } from "../utility/dateTime";
-import { datesIn, decisionIn, saidIn, wordsToPass } from "./grounding";
+import { datesIn, decisionIn, implicitLeaveRequest, needsDecisionClarification, relayTextFor, saidIn, wordsToPass } from "./grounding";
+import { coverageQuestion, FINISHED_AND_NOTIFY, needsCover, negatedTask, referencesExistingTask, safeCompletion, unrelatedDecision } from "./staffIntent";
 import { NOT_ON_TEAM } from "./interpret";
 import type { Act, Topic } from "./types";
 
@@ -28,6 +31,7 @@ export interface ActionContext {
   replies: string[];
   now: Date;
   today: string;
+  timezone?: string;
   sessionId: string;
   messageKey: string;
   /** True when the text holds a single request. */
@@ -43,6 +47,7 @@ export type ActionResult = { handled: true; reply: string; outbound?: Outbound[]
 const reply = (text: string, ...outbound: (Outbound | undefined)[]): ActionResult =>
   ({ handled: true, reply: text, outbound: outbound.filter((o): o is Outbound => !!o) });
 const AGENT: ActionResult = { handled: false };
+const MESSAGING_RESTRICTED = reply("I can't send staff messages here under your current permissions. I didn't send anything.");
 const isSelf = (who: string) => !who.trim() || /^(?:me|myself|i|self)$/i.test(who.trim());
 const EVERYONE = /^(?:everyone|everybody|all|the team|team|staff|the staff|us|we)$/i;
 /** Asked in `answer` when several questions are open; the next text only has to name one. */
@@ -76,6 +81,10 @@ const WHO_OFF = /\b(?:who(?:['’]?s|\s+is|\s+has|\s+all)?|any(?:one|body)|is|do
 
 export class Actions {
   constructor(private readonly deps: { messenger: PeopleMessenger; registry: ToolRegistry; staffTexts?: StaffTextStore; employees?: (actor: Actor) => Promise<Employee[]> }) {}
+
+  private mayMessage(ctx: ActionContext): boolean {
+    return this.deps.registry.allowsWithoutApproval("message_person", ctx.actor, ctx.sessionId);
+  }
 
   async run(act: Act, ctx: ActionContext, index: number): Promise<ActionResult> {
     if (ctx.only) {
@@ -132,6 +141,8 @@ export class Actions {
     if (decided.length > 1 && justNow.length) decided = justNow.slice(-1);
     if (decided.length !== 1) return undefined;
     const [request] = decided;
+    if (request.kind === "time_off" && dates.length && (request.dates.length !== dates.length ||
+      !dates.every((day) => request.dates.includes(day)))) return undefined;
     if (this.deps.messenger.waitingFor(ctx.actor).some((r) => r.fromEmployeeId === request.fromEmployeeId)) return undefined;
 
     const reversal = REVERSAL.test(t);
@@ -140,12 +151,14 @@ export class Actions {
     const points = dates.length ? (named.length > 0 || reversal || justNow.length > 0) && (off || needed || reversal) : reversal && (named.length > 0 || justNow.length > 0);
     // "actually tell maya to bring the keys" is a new message.
     if (!points || (TELLING.test(t) && !off && !needed)) return undefined;
+    if (needsDecisionClarification(t)) return reply("I haven't changed that decision. Is that a definite yes or no?");
     const said = decisionIn(t, act.answer);
     const next = request.decision === "yes" ? "no" : "yes";
     const agrees = next === "no"
       ? (said === "no" || needed || /\b(?:cancel|undo|revoke|take (?:that|it) back)\b/i.test(t)) && !/\b(?:can't|cant|cannot|won't|wont)\s+(?:work|come|make|be)\b/i.test(t)
       : said === "yes" || (said !== "no" && /\bcan\s+(?:have|take|go|leave|get)\b/i.test(t));
     if (!agrees) return undefined;
+    if (!this.mayMessage(ctx)) return MESSAGING_RESTRICTED;
     const done = await this.deps.messenger.revise(ctx.actor, request, next, wordsToPass(ctx.text, "", true));
     return reply(done.reply, done.outbound);
   }
@@ -164,6 +177,7 @@ export class Actions {
     const id = named[0]?.employeeId ?? (self ? ctx.actor.employeeId : undefined);
     if (id !== ctx.actor.employeeId && ctx.actor.role !== "manager") return undefined;
     const people = (await this.deps.employees(ctx.actor)).filter((e) => (id ? e.id === id : true));
+    if (id && !people.length) return undefined;
     const upcoming = (e: Employee) => [...new Set((e.approvedTimeOff ?? []).map((o) => o.date))].filter((d) => d >= ctx.today);
     const subject = (e: Employee) => (e.id === ctx.actor.employeeId ? "You" : firstName(e.name));
     if (off) {
@@ -182,13 +196,18 @@ export class Actions {
       const span = `${shortTime(w.start)}–${shortTime(w.end)}`;
       hours.set(span, [...(hours.get(span) ?? []), `${w.day[0].toUpperCase()}${w.day.slice(1, 3)}`]);
     }
-    const since = new Date(ctx.now.getTime() - 30 * 86_400_000).toISOString();
-    const texts = (this.deps.staffTexts?.list(ctx.actor.companyId, { from: since }) ?? []).filter((s) => s.employeeId === e.id && s.text !== ctx.text).slice(-4);
+    const updates: string[] = [];
+    if (this.deps.staffTexts && ctx.timezone) {
+      const rows = this.deps.staffTexts.history(ctx.actor.companyId, ctx.now.toISOString(), e.id);
+      updates.push(...reviewAvailabilityUpdates(rows, e, {
+        companyId: ctx.actor.companyId, now: ctx.now, timezone: ctx.timezone,
+      }));
+    }
     const you = e.id === ctx.actor.employeeId;
     return reply([
       hours.size ? `${subject(e)} can usually work:\n${[...hours].map(([span, days]) => `${days.join(", ")} ${span}`).join("\n")}` : `I don't have usual hours for ${you ? "you" : subject(e)}.`,
       ...(upcoming(e).length ? [`Approved off: ${upcoming(e).map(shortDate).join(", ")}`] : []),
-      ...(texts.length ? [`${you ? "You" : "They"} also texted:\n${texts.map((s) => `"${s.text}" (${shortDate(s.sentAt.slice(0, 10))})`).join("\n")}`] : []),
+      ...(updates.length ? [`Texted availability:\n${updates.join("\n")}`] : []),
     ].join("\n"));
   }
 
@@ -199,6 +218,35 @@ export class Actions {
       const name = firstName(p.fullName).toLowerCase();
       return said.has(name) || said.has(`${name}s`) || said.has(`${name}'s`);
     });
+  }
+
+  /** Never let the model select a recipient mentioned only in the body or in an old conversation. */
+  private async relaySource(ctx: ActionContext, to: Person): Promise<string | undefined> {
+    const manager = await this.deps.messenger.find(ctx.actor, "the manager");
+    const managerTarget = manager.status === "found" && manager.person.employeeId === to.employeeId;
+    return relayTextFor(ctx.text, to.name, { manager: managerTarget, fullName: to.fullName, priorReply: ctx.replies.at(-1) });
+  }
+
+  private async groundedAssignee(ctx: ActionContext, to: Person) {
+    const named = await this.namedIn(ctx);
+    if (named.length) {
+      if (negatedTask(ctx.text)) return false;
+      const pattern = /\b(?:(?:give|have|get|ask|tell|remind|assign|reassign|let)\s+(?:to\s+)?([\p{L}'-]+)|(?:can|could|will)\s+([\p{L}'-]+)\s+(?:please\s+)?(?:take|do|handle)|(?:to|for)\s+([\p{L}'-]+)(?=\s*(?:(?:instead|please|pls)\s*)?[.?!]*$))/giu;
+      const words = [...ctx.text.matchAll(pattern)].map((m) => (m[1] ?? m[2] ?? m[3]).toLowerCase());
+      const target = named.filter((p) => words.includes(firstName(p.fullName).toLowerCase()));
+      const possible = target.length ? target : named;
+      return possible.length === 1 && possible[0].employeeId === to.employeeId;
+    }
+    if (/\b(?:manager|boss|owner|supervisor)\b/i.test(ctx.text)) {
+      const manager = await this.deps.messenger.find(ctx.actor, "the manager");
+      return manager.status === "found" && manager.person.employeeId === to.employeeId;
+    }
+    // Follow-up answers to "what should I call Maya's task?" or "give it to her".
+    const recent = [...ctx.earlier.slice(-1), ...ctx.replies.slice(-1)].join("\n");
+    const prior = await this.namedIn({ ...ctx, text: recent });
+    const byTask = this.deps.messenger.waitingFor(ctx.actor).filter((r) => r.handoff);
+    if (byTask.length === 1 && byTask[0].handoff?.toEmployeeId === to.employeeId) return true;
+    return prior.length === 1 && prior[0].employeeId === to.employeeId;
   }
 
   /**
@@ -217,6 +265,7 @@ export class Actions {
   }
 
   private async passMessage(act: Act, ctx: ActionContext): Promise<ActionResult> {
+    if (!this.mayMessage(ctx)) return MESSAGING_RESTRICTED;
     if (await this.followsUp(act, ctx)) return this.checkMessages({ ...act, person: "", text: "" }, { ...ctx, topic: undefined });
     // "maya wanted to set a task": about a task, with nothing to pass on.
     if (ctx.only && !TELLING.test(ctx.text) && /\b(?:set|add|make|create|give)\b.{0,12}\b(?:task|to-?do|reminder)\b/i.test(ctx.text)) return this.createTask({ ...act, task: "", due: "" }, ctx, 0);
@@ -231,7 +280,14 @@ export class Actions {
     if (EVERYONE.test(act.person)) return this.tellEveryone(act, ctx);
     const who = await this.person(act.person, ctx);
     if ("ask" in who) return reply(who.ask);
-    const words = wordsToPass(ctx.text, act.text, ctx.only);
+    const source = await this.relaySource(ctx, who.person);
+    if (!source) return reply("I haven't sent a message. Who should I tell, and what should I say?");
+    // A small model can classify “ask Priya if she can” as a one-way message. Keep the
+    // question and its reply thread, including the link to the earlier shift request.
+    if (/^(?:(?:hey|hi|ok|please|pls|can you|could you|would you|can u)[,\s]+)*ask\s+/i.test(source)) {
+      return this.askPerson({ ...act, intent: "ask_person" }, ctx);
+    }
+    const words = wordsToPass(source, act.text, source !== ctx.text || ctx.only);
     // "tell maya yes" answers Maya's open question, if she has one the sender has seen.
     const open = this.deps.messenger.waitingFor(ctx.actor).filter((r) => r.fromEmployeeId === who.person.employeeId);
     if (open.length && decisionIn(words, act.answer) !== "other") return this.answerRequest({ ...act, person: who.person.fullName }, ctx);
@@ -249,17 +305,20 @@ export class Actions {
   }
 
   private async tellEveryone(act: Act, ctx: ActionContext): Promise<ActionResult> {
+    if (!this.mayMessage(ctx)) return MESSAGING_RESTRICTED;
     if (!can(ctx.actor, "people.broadcast")) return reply("Only a lead or manager can message the whole team. I can pass it on to one person. Who should I tell?");
-    const words = wordsToPass(ctx.text, ctx.only ? "" : act.text, ctx.only);
+    const source = relayTextFor(ctx.text, "", { broadcast: true });
+    if (!source) return reply("I haven't sent a team message. Who should I tell?");
+    const words = wordsToPass(source, ctx.only ? "" : act.text, ctx.only || source !== ctx.text);
     const others = (await this.deps.messenger.team(ctx.actor)).filter((p) => p.employeeId !== ctx.actor.employeeId);
     const sent = others.map((p) => ({ p, ...this.deps.messenger.deliver(ctx.actor.companyId, {
-      toEmployeeId: p.employeeId, fromName: firstName(ctx.actor.displayName), text: words, kind: "said",
+      toEmployeeId: p.employeeId, toName: p.name, fromName: firstName(ctx.actor.displayName), text: words, kind: "said",
     }) }));
     const reached = sent.filter((s) => s.reached).map((s) => s.p.name);
     const missed = sent.filter((s) => !s.reached).map((s) => s.p.name);
-    if (!reached.length) return reply("I don't have a phone number for anyone else on the team yet, so I couldn't pass that on.");
+    if (!reached.length) return reply(this.deps.messenger.unavailable("anyone else on the team"));
     return reply(`I'll tell ${missed.length ? reached.join(", ") : "everyone"}: "${words}".${this.deps.messenger.promise("Each of them")}` +
-      (missed.length ? ` I don't have a number for ${missed.join(", ")}.` : ""), ...sent.map((s) => s.outbound));
+      (missed.length ? " " + this.deps.messenger.unavailable(missed.join(", ")) : ""), ...sent.map((s) => s.outbound));
   }
 
   /** "The printer is jammed again": filed for the nearest manager in the sender's words. */
@@ -274,56 +333,70 @@ export class Actions {
     if (!known.ok) return AGENT;
     const { ticket, deduplicated } = known.output as { ticket: Ticket; deduplicated: boolean };
     if (deduplicated) return reply(`${boss?.name ?? "You"} already ${boss ? "has" : "have"} that one: #${ticket.id} ${ticket.title}.`);
-    const told = boss && this.deps.messenger.deliver(ctx.actor.companyId, {
+    const told = boss && this.mayMessage(ctx) ? this.deps.messenger.deliver(ctx.actor.companyId, {
       toEmployeeId: boss.employeeId, fromName: firstName(ctx.actor.displayName), kind: "answered",
       text: `${firstName(ctx.actor.displayName)} reported a problem: #${ticket.id} ${ticket.title}.`,
-    });
+    }) : undefined;
     return reply(`Thanks for the heads up. I filed #${ticket.id} ${ticket.title}${boss ? ` for ${boss.name}` : ""}.`, told?.outbound);
   }
 
   private async askPerson(act: Act, ctx: ActionContext): Promise<ActionResult> {
+    if (!this.mayMessage(ctx)) return MESSAGING_RESTRICTED;
     if (await this.followsUp(act, ctx)) return this.checkMessages({ ...act, person: "", text: "" }, { ...ctx, topic: undefined });
     if (LOOKING_BACK.test(ctx.text) && !/\b(?:ask|tell|check with)\s+(?:the\s+)?(?:manager|boss|\p{L}+)\s+(?:if|whether|what|when|why|how)\b/iu.test(ctx.text)) return this.checkMessages(act, ctx);
     // The reading repeated an old question the sender didn't ask again.
     const before = this.deps.messenger.askedBy(ctx.actor);
     if (act.text && !saidIn(act.text, ctx.text) && before.some((r) => saidIn(act.text, r.text))) return AGENT;
-    const who = await this.person(act.person || "the manager", ctx);
+    const implied = needsCover(ctx.text) || implicitLeaveRequest(ctx.text);
+    const who = await this.person(implied ? "the manager" : act.person || "the manager", ctx);
     // The top of the company asking "the manager" is really talking to the assistant.
     if ("ask" in who) return isSelf(act.person) || /manager|boss|owner/i.test(act.person) ? AGENT : reply(who.ask);
-    let question = asQuestion(wordsToPass(ctx.text, act.text, ctx.only));
+    const source = implied ? ctx.text : await this.relaySource(ctx, who.person);
+    if (!source) return reply("I haven't asked anyone. Who should I ask, and what should I say?");
+    let question = asQuestion(wordsToPass(source, act.text, ctx.only || source !== ctx.text));
     // "ask priya if she can" right after Jordan's question: on its own it means nothing to Priya.
-    const about = this.deps.messenger.waitingFor(ctx.actor).at(-1);
-    if (about && about.fromEmployeeId !== who.person.employeeId && !stems(question.replace(/\b(?:if|whether|can|could|would|will|is|able|free|to|do|it|that|this|he|she|they|you|instead|please)\b/gi, "")).size) {
-      question = `${about.fromName} asked: ${about.text.replace(/[.?!\s]+$/, "")}. Can you?`;
+    if (!stems(question.replace(/\b(?:if|whether|can|could|would|will|is|able|free|to|do|it|that|this|he|she|they|you|instead|please)\b/gi, "")).size) {
+      const waiting = this.deps.messenger.waitingFor(ctx.actor);
+      const about = waiting.length === 1 && waiting[0].fromEmployeeId !== who.person.employeeId
+        ? coverageQuestion(waiting[0], ctx.timezone ?? "UTC") : undefined;
+      if (!about) return reply(`What should I ask ${who.person.name} about?`);
+      question = about;
     }
     const sent = await this.deps.messenger.ask(ctx.actor, who.person, question);
     return reply(sent.reply, sent.outbound);
   }
 
   private async answerRequest(act: Act, ctx: ActionContext): Promise<ActionResult> {
+    if (!this.mayMessage(ctx)) return MESSAGING_RESTRICTED;
     const waiting = this.deps.messenger.waitingFor(ctx.actor);
-    let open = waiting;
+    let open = waiting.filter((r) => r.kind !== "time_off" || (r.dates.length > 0 && r.dates.every((date) => date >= ctx.today)));
+    if (waiting.length && !open.length) return reply("That time-off request has already passed. I haven't marked any days off.");
     if (!open.length) return AGENT;
+    if (unrelatedDecision(ctx.text)) return this.checkMessages({ ...act, person: "", text: "" }, { ...ctx, topic: undefined });
     // With several people waiting, a name counts only if the sender said it or their last reply was about one
     // person. A yes sent to the wrong person is worse than one more short question.
-    const people = new Set(open.map((r) => r.fromEmployeeId));
-    const lastNames = [...new Set(open.map((r) => r.fromName))].filter((name) => ctx.replies.at(-1)?.includes(name));
-    const sure = people.size === 1 || lastNames.length === 1 || (await this.namedIn(ctx)).length > 0;
-    if (sure && act.person && !isSelf(act.person)) {
-      const found = await this.deps.messenger.find(ctx.actor, act.person);
-      if (found.status === "found") open = open.filter((r) => r.fromEmployeeId === found.person.employeeId);
-      // A yes meant for someone with nothing open is a message, not an answer to someone else's question.
-      if (!open.length) return found.status === "found" ? this.passMessage({ ...act, answer: "none" }, ctx) : AGENT;
+    const named = (await this.namedIn(ctx)).filter((p) => p.employeeId !== ctx.actor.employeeId);
+    const explicit = open.filter((r) => named.some((p) => p.employeeId === r.fromEmployeeId));
+    if (explicit.length) open = explicit;
+    else if (named.length && !open.some((r) => r.handoff && named.some((p) => p.employeeId === r.handoff!.toEmployeeId))) {
+      if (named.length === 1 && await this.relaySource(ctx, named[0])) {
+        return this.passMessage({ ...act, person: named[0].fullName, answer: "none" }, ctx);
+      }
+      return reply("I couldn't match that answer to a question. Whose request are you answering?");
     }
-    // Two questions from the same person: the day or words in the answer may single one out.
-    if (open.length > 1) {
-      // "thursdays fine" is about Thursday.
-      const dates = datesIn(ctx.text.replace(/\b(\w+day)['’]?s\b/gi, "$1"), ctx.today);
-      const narrowed = open.filter((r) => r.dates.some((d) => dates.includes(d)));
-      if (narrowed.length === 1) open = narrowed;
+    // A date is a constraint, even when there's only one request. Don't partially approve a set of days.
+    const dates = datesIn(ctx.text.replace(/\b(\w+day)['’]?s\b/gi, "$1"), ctx.today);
+    if (dates.length && open.some((r) => r.kind === "time_off")) {
+      const narrowed = open.filter((r) => r.dates.length === dates.length && r.dates.every((d) => dates.includes(d)));
+      if (!narrowed.length) return reply("Those dates don't match the time-off request. Which person and dates are you answering for?");
+      open = narrowed;
     }
     if (open.length > 1) {
-      return reply(`${WHICH} ${open.map((r) => `${r.fromName} ("${r.text}")`).join(" or ")}?`);
+      return reply(`${WHICH} ${open.slice(0, 5).map((r) => `${r.fromName} ("${r.text.slice(0, 200)}")`).join(" or ")}?` +
+        (open.length > 5 ? ` There are ${open.length - 5} more. Please include a name and date.` : ""));
+    }
+    if ((open[0].kind === "time_off" || open[0].handoff) && needsDecisionClarification(ctx.text)) {
+      return reply(`I haven't changed anything. Is that a definite yes or no to ${open[0].fromName}'s request?`);
     }
     let words = wordsToPass(ctx.text, act.text, ctx.only, false);
     let decision = decisionIn(words, act.answer);
@@ -333,17 +406,32 @@ export class Actions {
       decision = decisionIn(previous, act.answer);
       if (decision !== "other") words = previous;
     }
-    const done = await this.deps.messenger.answer(ctx.actor, open[0], decision, words);
     const { handoff } = open[0];
-    if (!done.recorded || !handoff || decision !== "yes") return reply(done.reply, done.outbound);
+    if (handoff && decision === "other") return reply(`Is that a yes or no to moving task #${handoff.taskId}?`);
+    if (!handoff || decision !== "yes") {
+      if (decision === "other" && open[0].kind !== "time_off" && (!words || /\?/.test(ctx.text) || !saidIn(words, ctx.text))) {
+        return reply(`What should I tell ${open[0].fromName}?`);
+      }
+      const done = await this.deps.messenger.answer(ctx.actor, open[0], decision, words);
+      return reply(done.reply, done.outbound);
+    }
+    const current = (await this.tickets(ctx)).find((t) => t.id === handoff.taskId);
+    if (!current || current.status === "done" || current.assigneeEmployeeId !== open[0].fromEmployeeId) {
+      const stale = await this.deps.messenger.answer(ctx.actor, open[0], "other", "The task has changed since your request. I left it as it is.");
+      return reply(`Task #${handoff.taskId} has changed since the request. I left it as it is.`, stale.outbound);
+    }
+    if (!this.deps.registry.allowsWithoutApproval("update_ticket", ctx.actor, ctx.sessionId)) {
+      return reply("I can't approve that handoff here. I haven't moved the task or sent an answer.");
+    }
     const moved = await this.deps.registry.execute("update_ticket", { ticketId: handoff.taskId, assignee: handoff.toEmployeeId }, this.toolContext(ctx, "handoff"));
-    if (!moved.ok) return reply(`${done.reply} But I couldn't move the task: it may have changed since. Tell me who should have it.`, done.outbound);
+    if (!moved.ok) return reply("I couldn't confirm the task transfer, so I haven't sent an answer. Please check the task.");
+    const done = await this.deps.messenger.answer(ctx.actor, open[0], decision, words);
     const { ticket } = moved.output as { ticket: Ticket };
     const told = this.deps.messenger.deliver(ctx.actor.companyId, {
       toEmployeeId: handoff.toEmployeeId, fromName: firstName(ctx.actor.displayName), kind: "answered",
-      text: `${firstName(ctx.actor.displayName)} gave you a task: ${label(ticket, ctx.today)}.`,
+      text: `${firstName(ctx.actor.displayName)} gave you a task: ${taskLabel(ticket, ctx.today)}.`,
     });
-    return reply(`${done.reply} ${label(ticket, ctx.today)} is now ${firstName(ticket.assignee)}'s.`, done.outbound, told.outbound);
+    return reply(`${done.reply} ${taskLabel(ticket, ctx.today)} is now ${firstName(ticket.assignee)}'s.`, done.outbound, told.outbound);
   }
 
   private async checkMessages(act: Act, ctx: ActionContext): Promise<ActionResult> {
@@ -407,7 +495,7 @@ export class Actions {
       if (about.length === 1) {
         const [t] = about;
         const whose = t.assigneeEmployeeId === ctx.actor.employeeId ? "You have" : `${firstName(t.assignee)} has`;
-        return reply(t.status === "done" ? `Yes, #${t.id} ${t.title} is done.` : `Not yet. ${whose} ${label(t, ctx.today)}${t.status === "in_progress" ? ", started" : ""}.`);
+        return reply(t.status === "done" ? `Yes, #${t.id} ${t.title} is done.` : `Not yet. ${whose} ${taskLabel(t, ctx.today)}${t.status === "in_progress" ? ", started" : ""}.`);
       }
     }
     let tasks = all.filter((t) => t.status !== "done");
@@ -451,11 +539,17 @@ export class Actions {
   }
 
   private async createTask(act: Act, ctx: ActionContext, index: number): Promise<ActionResult> {
+    if (negatedTask(ctx.text) || referencesExistingTask(ctx.text)) return reply("I haven't created a task.");
     if (MAKE_FILE.test(ctx.text)) return { handled: false, topic: "files" };
     // "checkup 3": the number is part of the name, not a deadline.
     if (/^\d+$/.test(act.due.trim()) && ctx.text.toLowerCase().includes(`${act.task} ${act.due}`.toLowerCase())) act = { ...act, task: `${act.task} ${act.due.trim()}`, due: "" };
     if (MAKE_SCHEDULE.test(ctx.text) && !/\b(?:tasks?|remind|to-?do)\b/i.test(ctx.text)) return { handled: false, topic: "schedule" };
     const mine = isSelf(act.person) || EVERYONE.test(act.person);
+    const explicitSelf = /\b(?:remind me|give me (?:a |the )?task|my (?:tasks?|to-?do) list|task for (?:me|myself)|assign (?:me|to me))\b/i.test(ctx.text);
+    if (mine && !explicitSelf && /\b(?:give|have|assign|ask|get|remind|for|on)\s+(?!(?:me|my|us|a|the|myself)\b)[\p{L}'’-]+/iu.test(ctx.text)) {
+      const others = (await this.namedIn(ctx)).filter((p) => p.employeeId !== ctx.actor.employeeId);
+      if (others.length) return reply("Who's responsible for this task? I haven't added it yet.");
+    }
     let assignee = ctx.actor.employeeId ?? act.person;
     let name = "you";
     if (!mine) {
@@ -463,6 +557,7 @@ export class Actions {
       if (found.status === "ambiguous") return reply(`Who is it for: ${found.names.join(" or ")}?`);
       if (found.status === "unknown") return reply("I don't see that person on the team list. Who should do it?");
       if (found.status === "found") {
+        if (!await this.groundedAssignee(ctx, found.person)) return reply("Who should do that task?");
         assignee = found.person.employeeId;
         name = found.person.name;
       }
@@ -486,7 +581,12 @@ export class Actions {
         // "remind jordan to bring the calculators" from a coworker is a message, which anyone may send.
         const to = await this.deps.messenger.find(ctx.actor, act.person);
         if (to.status === "found" && TELLING.test(ctx.text)) {
-          const sent = await this.deps.messenger.say(ctx.actor, to.person, wordsToPass(ctx.text, ctx.only ? "" : act.text, ctx.only).replace(/^to\s+/i, ""));
+          if (!this.mayMessage(ctx)) return MESSAGING_RESTRICTED;
+          const source = await this.relaySource(ctx, to.person);
+          if (!source) return reply("I haven't sent anything. Who should I tell, and what should I say?");
+          const words = wordsToPass(source, act.text, source !== ctx.text || ctx.only).replace(/^to\s+/i, "");
+          if (!words) return reply(`What should I tell ${name}?`);
+          const sent = await this.deps.messenger.say(ctx.actor, to.person, words);
           return reply(sent.reply, sent.outbound);
         }
         return reply(`Only a lead or manager can give ${name} a task. Want me to send ${name} a message about it instead?`);
@@ -494,18 +594,22 @@ export class Actions {
       return reply(plainError(result.message));
     }
     const { ticket, deduplicated } = result.output as { ticket: Ticket; deduplicated: boolean };
-    if (deduplicated) return reply(`That one's already on the list: ${label(ticket, ctx.today)}.`);
+    if (deduplicated) return reply(`That one's already on the list: ${taskLabel(ticket, ctx.today)}.`);
     const note = act.due && !due.date ? " I didn't catch when it's due. When should it be done?" : "";
-    const told = name !== "you" && ticket.assigneeEmployeeId
+    const told = name !== "you" && ticket.assigneeEmployeeId && this.mayMessage(ctx)
       ? this.deps.messenger.deliver(ctx.actor.companyId, {
-          toEmployeeId: ticket.assigneeEmployeeId, fromName: firstName(ctx.actor.displayName), kind: "answered",
-          text: `${firstName(ctx.actor.displayName)} gave you a task: ${label(ticket, ctx.today)}.`,
+          toEmployeeId: ticket.assigneeEmployeeId, toName: name, fromName: firstName(ctx.actor.displayName), kind: "answered",
+          text: `${firstName(ctx.actor.displayName)} gave you a task: ${taskLabel(ticket, ctx.today)}.`,
         })
       : undefined;
-    return reply(`Added ${name === "you" ? "" : `for ${name}: `}${label(ticket, ctx.today)}.${note}`, told?.outbound);
+    const warning = told?.reached === false ? " " + this.deps.messenger.unavailable(name) : "";
+    return reply(`Added ${name === "you" ? "" : `for ${name}: `}${taskLabel(ticket, ctx.today)}.${note}${warning}`, told?.outbound);
   }
 
   private async changeTask(act: Act, ctx: ActionContext, index: number): Promise<ActionResult> {
+    if (negatedTask(ctx.text)) return reply("I haven't changed any tasks.");
+    const numbers = [...ctx.text.matchAll(/#\s*(\d+)|\b(?:task|ticket|number)\s+(\d+)\b/gi)].map((m) => m[1] ?? m[2]);
+    if (new Set(numbers).size > 1) return reply("Which task should I change? Please send one number at a time.");
     const all = await this.tickets(ctx);
     const pool = act.change === "reopen" ? all.filter((t) => t.status === "done") : all.filter((t) => t.status !== "done");
     const picked = this.pickTask(act, pool, ctx);
@@ -518,7 +622,14 @@ export class Actions {
     const change: Record<string, unknown> = { ticketId: picked.id };
     let person: Person | undefined;
     switch (act.change) {
-      case "done": change.status = "done"; break;
+      case "done": {
+        if (!safeCompletion(ctx.text, picked.title)) return reply(`I left #${picked.id} open. Is it finished?`);
+        if (FINISHED_AND_NOTIFY.test(ctx.text) && picked.assigneeEmployeeId !== ctx.actor.employeeId) {
+          return reply("Which of your tasks did you finish?");
+        }
+        change.status = "done";
+        break;
+      }
       case "start": change.status = "in_progress"; break;
       case "reopen": change.status = "open"; break;
       case "rename": {
@@ -544,18 +655,20 @@ export class Actions {
         const who = target && target.employeeId !== ctx.actor.employeeId ? { person: target } : await this.person(act.person, ctx);
         if ("ask" in who) return reply(who.ask);
         person = who.person;
+        if (!await this.groundedAssignee(ctx, person)) return reply(`Who should take #${picked.id}?`);
         change.assignee = person.employeeId;
         break;
       }
       default: return AGENT;
     }
-    if (person && picked.assigneeEmployeeId === person.employeeId) return reply(`${label(picked, ctx.today)} is now ${person.name}'s.`);
+    if (person && picked.assigneeEmployeeId === person.employeeId) return reply(`${taskLabel(picked, ctx.today)} is now ${person.name}'s.`);
     const result = await this.deps.registry.execute("update_ticket", change, this.toolContext(ctx, `change${index}`));
     if (!result.ok) {
       const above = person && picked.assigneeEmployeeId === ctx.actor.employeeId && result.errorType === "permission_denied"
         ? await this.deps.messenger.find(ctx.actor, "the manager") : undefined;
       // Staff can't move a task themselves, so the person who can is asked. Their yes moves it.
       if (person && above?.status === "found") {
+        if (!this.mayMessage(ctx)) return MESSAGING_RESTRICTED;
         const asked = await this.deps.messenger.ask(ctx.actor, above.person, `Can ${person.name} take #${picked.id} ${picked.title} instead of me?`, { taskId: picked.id, toEmployeeId: person.employeeId });
         return { ...reply(asked.reply, asked.outbound), absorbs: true } as ActionResult;
       }
@@ -564,13 +677,13 @@ export class Actions {
     }
     const ticket = (result.output as { ticket: Ticket }).ticket;
     const by = firstName(ctx.actor.displayName);
-    const notify = person ? { to: person.employeeId, text: `${by} gave you a task: ${label(ticket, ctx.today)}.` }
+    const notify = person ? { to: person.employeeId, text: `${by} gave you a task: ${taskLabel(ticket, ctx.today)}.` }
       : act.change === "done" ? { to: await this.creatorOf(ticket, ctx), text: `${by} finished #${ticket.id} ${ticket.title}.` } : undefined;
-    const told = notify?.to && notify.to !== ctx.actor.employeeId
+    const told = notify?.to && notify.to !== ctx.actor.employeeId && this.mayMessage(ctx)
       ? this.deps.messenger.deliver(ctx.actor.companyId, { toEmployeeId: notify.to, fromName: by, kind: "answered", text: notify.text }) : undefined;
     // Moving the task is also the answer to "can Maya take it?".
     const settled: (Outbound | undefined)[] = [];
-    if (person) for (const r of this.deps.messenger.waitingFor(ctx.actor).filter((r) => r.handoff?.taskId === ticket.id)) {
+    if (person && this.mayMessage(ctx)) for (const r of this.deps.messenger.waitingFor(ctx.actor).filter((r) => r.handoff?.taskId === ticket.id)) {
       const same = r.handoff!.toEmployeeId === person.employeeId;
       settled.push((await this.deps.messenger.answer(ctx.actor, r, same ? "yes" : "other", same ? "yes" : `${person.name} has it now`)).outbound);
     }
@@ -578,9 +691,9 @@ export class Actions {
       done: `Nice, #${ticket.id} ${ticket.title} is done.`,
       start: `Marked #${ticket.id} ${ticket.title} as started.`,
       reopen: `Reopened #${ticket.id} ${ticket.title}.`,
-      rename: `Renamed it: ${label(ticket, ctx.today)}.`,
-      due: `Updated: ${label(ticket, ctx.today)}.`,
-      assign: `${label(ticket, ctx.today)} is now ${person ? `${person.name}'s` : "yours"}.`,
+      rename: `Renamed it: ${taskLabel(ticket, ctx.today)}.`,
+      due: `Updated: ${taskLabel(ticket, ctx.today)}.`,
+      assign: `${taskLabel(ticket, ctx.today)} is now ${person ? `${person.name}'s` : "yours"}.`,
     };
     return reply(done[act.change], told?.outbound, ...settled);
   }
@@ -593,15 +706,22 @@ export class Actions {
       (datesIn(t, ctx.today).length > 0 || ctx.topic === "schedule" || /\bwhat days|\bwhen\b.*\bi\b|\bmy (?:shifts?|schedule|hours)\b/i.test(t));
   }
 
+  /** A spontaneous group reply must answer a clear shift question from an existing draft. */
+  async groupSchedule(ctx: ActionContext, query: GroupShiftQuestion): Promise<string | undefined> {
+    if (/^is\s/i.test(ctx.text) && (await this.namedIn(ctx)).length !== 1) return;
+    const answer = await this.readSchedule(ctx, query);
+    return answer.handled ? answer.reply : undefined;
+  }
+
   /** Reads the saved draft for one person or day. Making or changing a schedule stays with the agent and solver. */
-  private async readSchedule(ctx: ActionContext): Promise<ActionResult> {
+  private async readSchedule(ctx: ActionContext, group?: GroupShiftQuestion): Promise<ActionResult> {
     const result = await this.deps.registry.execute("get_schedule", {}, this.toolContext(ctx, "schedule"));
-    if (!result.ok) return result.errorType === "not_found" || /no schedule/i.test(result.message) ? reply("There's no schedule saved yet.") : AGENT;
+    if (!result.ok) return !group && (result.errorType === "not_found" || /no schedule/i.test(result.message)) ? reply("There's no schedule saved yet.") : AGENT;
     const draft = result.output as ScheduleDraft;
     const { assignments, weekStart, periodEnd } = draft.result;
     if (!assignments.length) return AGENT;
 
-    const named = await this.namedIn(ctx);
+    const named = group && !/^is\s/i.test(ctx.text) ? [] : await this.namedIn(ctx);
     const everyone = /\bwho(?:['’]?s)?\b/i.test(ctx.text) && !/\b(?:i|me|my)\b/i.test(ctx.text);
     let id = everyone && !named.length ? undefined : ctx.actor.employeeId;
     let subject = "You're";
@@ -612,18 +732,24 @@ export class Actions {
 
     const days = datesIn(ctx.text, ctx.today);
     const day = days.length === 1 && !/\bweek\b/i.test(ctx.text) ? days[0] : undefined;
+    if (group && ((!group.mine && !day) || (!id && !everyone))) return AGENT;
     const span = weekStart ? `${shortDate(weekStart)}${periodEnd ? ` to ${shortDate(periodEnd)}` : ""}` : "";
     if (day && ((weekStart && day < weekStart) || (periodEnd && day > periodEnd))) {
+      if (group) return AGENT;
       return reply(`The latest schedule only covers ${span}, so I can't tell for ${shortDate(day)} yet.`);
     }
-    const shifts = assignments.filter((a) => (!day || a.date === day) && (!id || a.employeeIds.includes(id)));
+    const at = group?.at;
+    const shifts = assignments.filter((a) => (!day || a.date === day) && (!id || a.employeeIds.includes(id)) &&
+      (!at || (at.startOnly ? a.start === at.time : a.start <= at.time && at.time < a.end)));
     const note = `This is from draft #${draft.id}, which ${draft.result.draftStatus === "incomplete" ? "still has gaps and " : ""}can still change.`;
     if (!shifts.length) {
+      if (group && draft.result.draftStatus === "incomplete") return AGENT;
+      if (at && day) return reply(`No one ${at.startOnly ? "starts" : "is on shift"} at ${shortTime(at.time)} on ${shortDate(day)}. ${note}`);
       return reply(id ? `${subject} not on the schedule${day ? ` for ${shortDate(day)}` : ` for ${span}`}. ${note}` : `No one is on the schedule for ${day ? shortDate(day) : span}. ${note}`);
     }
     const lines = shifts.slice(0, 14).map((a) => {
       const others = a.employeeNames.filter((_, i) => a.employeeIds[i] !== id).map(firstName);
-      const who = id ? (others.length ? `, with ${others.join(", ")}` : "") : `: ${others.join(", ")}`;
+      const who = id ? (!group && others.length ? `, with ${others.join(", ")}` : "") : `: ${others.join(", ")}`;
       return `${shortDate(a.date)} ${shortTime(a.start)}–${shortTime(a.end)}${who}`;
     });
     if (shifts.length > lines.length) lines.push(`…and ${shifts.length - lines.length} more.`);
@@ -639,7 +765,7 @@ export class Actions {
     if (!pool.length) return "none";
     const number = /#\s*(\d+)|\b(?:task|ticket|number)\s+(\d+)\b/i.exec(ctx.text);
     const byNumber = number && pool.find((t) => t.id === Number(number[1] ?? number[2]));
-    if (byNumber) return byNumber;
+    if (number) return byNumber ?? "none";
     // For a rename, the new name must not be mistaken for the task it is replacing.
     const wanted = stems(act.task);
     if (wanted.size && !(act.change === "rename" && act.task.trim().toLowerCase() === act.text.trim().toLowerCase())) {
@@ -695,7 +821,7 @@ function dueText(t: Ticket, today: string): string {
   return `, ${t.dueDate < today ? "was due" : "due"} ${day}${t.dueTime ? ` ${shortTime(t.dueTime)}` : ""}`;
 }
 
-const label = (t: Ticket, today: string) => `#${t.id} ${t.title}${dueText(t, today)}`;
+export const taskLabel = (t: Ticket, today = "") => `#${t.id} ${t.title}${dueText(t, today)}`;
 
 /** Tool errors end with a note for the model ("Ask the user …"): people get the first sentence. */
 function plainError(message: string): string {

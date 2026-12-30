@@ -5,8 +5,11 @@
  */
 import type { DB } from "../local/db";
 
+/** Fetch one extra to tell the user there is another page without counting a large inbox. */
+export const RELAY_PAGE = 5;
+
 /** said = "tell Maya …", asked = a question that expects an answer, answered = the answer coming back. */
-export type RelayKind = "said" | "asked" | "answered";
+export type RelayKind = "said" | "asked" | "answered" | "manager_review";
 
 export interface PendingRelay {
   fromName: string;
@@ -15,30 +18,40 @@ export interface PendingRelay {
   requestId?: number;
 }
 
+export interface QueuedRelay extends PendingRelay {
+  id: number;
+}
+
 export interface HeldRelay extends PendingRelay {
   toEmployeeId: string;
+  toName?: string;
 }
 
 export interface PendingRelayStore {
   /** Hold a message for a person (by employee id) in their company. */
   record(companyId: string, relay: HeldRelay): void;
-  /** Undelivered messages held for this person, oldest first; marks them delivered so they go out once. */
-  takeFor(companyId: string, employeeId: string): PendingRelay[];
+  /** Read without draining the inbox. A crash before saving the reply must not lose these. */
+  pending(companyId: string, employeeId: string, manager?: boolean): QueuedRelay[];
+  acknowledge(companyId: string, employeeId: string, ids: number[]): void;
   /** Drops an answer nobody has seen yet, because it changed. Returns how many were dropped. */
   withdrawAnswer(companyId: string, requestId: number): number;
 }
 
 /** In-memory fallback (tests, or a caller that wires no database). */
 export class InMemoryPendingRelayStore implements PendingRelayStore {
-  private rows: (HeldRelay & { companyId: string })[] = [];
+  private rows: (HeldRelay & { companyId: string; id: number })[] = [];
+  private nextId = 1;
   record(companyId: string, relay: HeldRelay): void {
-    this.rows.push({ companyId, ...relay });
+    this.rows.push({ companyId, ...relay, id: this.nextId++ });
   }
-  takeFor(companyId: string, employeeId: string): PendingRelay[] {
-    const mine = (r: HeldRelay & { companyId: string }) => r.companyId === companyId && r.toEmployeeId === employeeId;
-    const hits = this.rows.filter(mine);
-    this.rows = this.rows.filter((r) => !mine(r));
-    return hits.map(({ fromName, text, kind, requestId }) => ({ fromName, text, kind, ...(requestId ? { requestId } : {}) }));
+  pending(companyId: string, employeeId: string, manager = false): QueuedRelay[] {
+    const mine = (r: HeldRelay & { companyId: string }) => r.companyId === companyId && r.toEmployeeId === employeeId &&
+      (manager || r.kind !== "manager_review");
+    const hits = this.rows.filter(mine).slice(0, RELAY_PAGE + 1);
+    return hits.map(({ id, fromName, text, kind, requestId }) => ({ id, fromName, text, kind, ...(requestId ? { requestId } : {}) }));
+  }
+  acknowledge(companyId: string, employeeId: string, ids: number[]): void {
+    this.rows = this.rows.filter((r) => r.companyId !== companyId || r.toEmployeeId !== employeeId || !ids.includes(r.id));
   }
   withdrawAnswer(companyId: string, requestId: number): number {
     const before = this.rows.length;
@@ -61,13 +74,19 @@ export class SqlitePendingRelayStore implements PendingRelayStore {
       .run(companyId, requestId).changes;
   }
 
-  takeFor(companyId: string, employeeId: string): PendingRelay[] {
+  pending(companyId: string, employeeId: string, manager = false): QueuedRelay[] {
     const rows = this.db
-      .prepare(`UPDATE pending_relays SET delivered_at = ? WHERE company_id = ? AND to_employee_id = ? AND delivered_at IS NULL
-                RETURNING id, from_name, text, kind, request_id`)
-      .all(this.clock().toISOString(), companyId, employeeId) as
+      .prepare(`SELECT id, from_name, text, kind, request_id FROM pending_relays
+                WHERE company_id = ? AND to_employee_id = ? AND delivered_at IS NULL
+                AND (? OR kind <> 'manager_review') ORDER BY id LIMIT ?`)
+      .all(companyId, employeeId, Number(manager), RELAY_PAGE + 1) as
       { id: number; from_name: string; text: string; kind: RelayKind; request_id: number | null }[];
-    return rows.sort((a, b) => a.id - b.id)
-      .map((r) => ({ fromName: r.from_name, text: r.text, kind: r.kind, ...(r.request_id ? { requestId: r.request_id } : {}) }));
+    return rows.map((r) => ({ id: r.id, fromName: r.from_name, text: r.text, kind: r.kind, ...(r.request_id ? { requestId: r.request_id } : {}) }));
+  }
+
+  acknowledge(companyId: string, employeeId: string, ids: number[]): void {
+    const ack = this.db.prepare(`UPDATE pending_relays SET delivered_at = ?
+      WHERE company_id = ? AND to_employee_id = ? AND id = ? AND delivered_at IS NULL`);
+    for (const id of ids) ack.run(this.clock().toISOString(), companyId, employeeId, id);
   }
 }

@@ -3,6 +3,7 @@
  * does calendar math itself. Read-only; schedule drafts and tickets are only looked up.
  */
 import { z } from "zod";
+import { canReadTicket } from "./ticketTools";
 import type {
   CompanyProfile,
   CompanyProfileService,
@@ -11,7 +12,7 @@ import type {
   Weekday,
 } from "../contracts";
 import { hoursOnDay } from "../context/profileText";
-import { ToolInputError, defineTool, repairLooseArgs } from "../harness/toolRegistry";
+import { ToolInputError, ToolPermissionError, defineTool, repairLooseArgs } from "../harness/toolRegistry";
 import type { ToolContext } from "../harness/types";
 import { dateInTimezone, timeInTimezone, weekdayOf } from "../util/dates";
 import {
@@ -51,11 +52,14 @@ export const dateTimeSchema = z.strictObject({
 });
 export type DateTimeInput = z.infer<typeof dateTimeSchema>;
 
+type Dependency = "get_company_profile" | "get_schedule" | "list_tickets";
 export interface DateTimeToolDeps {
   companyProfile: CompanyProfileService;
   scheduling?: SchedulingService;
   tickets?: TicketService;
   defaultTimezone: string;
+  timezoneOf?: (companyId: string) => Promise<string>;
+  canRead?: (name: Dependency, ctx: ToolContext) => boolean;
 }
 
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
@@ -67,10 +71,16 @@ function openDays(profile: CompanyProfile | null): Weekday[] | undefined {
 }
 
 export function createDateTimeTool(deps: DateTimeToolDeps) {
+  const canRead = (name: Dependency, ctx: ToolContext) =>
+    (!ctx.allowedTools || ctx.allowedTools.includes(name)) && (deps.canRead?.(name, ctx) ?? true);
+
   async function context(ctx: ToolContext) {
-    const profile = await deps.companyProfile.getCompanyProfile(serviceCtx(ctx));
-    const timezone = profile?.timezone ?? deps.defaultTimezone;
-    return { profile, timezone, today: dateInTimezone(ctx.now, timezone) };
+    // An operator can disable the profile while still allowing date arithmetic.
+    // Use the trusted timezone internally, without returning restricted fields.
+    const visible = canRead("get_company_profile", ctx);
+    const profile = visible ? await deps.companyProfile.getCompanyProfile(serviceCtx(ctx)) : null;
+    const timezone = (visible ? profile?.timezone : await deps.timezoneOf?.(ctx.actor.companyId)) ?? deps.defaultTimezone;
+    return { profile, visible, timezone, today: dateInTimezone(ctx.now, timezone) };
   }
 
   function resolveDate(text: string, today: string): string {
@@ -98,14 +108,14 @@ export function createDateTimeTool(deps: DateTimeToolDeps) {
   }
 
   async function nextTaskDue(ctx: ToolContext, today: string) {
-    if (!deps.tickets) return undefined;
+    if (!deps.tickets || ctx.actor.group) return undefined;
     const sctx = serviceCtx(ctx);
     const tickets = [
       ...(await deps.tickets.listTickets(sctx, { status: "open", limit: 200 })),
       ...(await deps.tickets.listTickets(sctx, { status: "in_progress", limit: 200 })),
     ];
     const t = tickets
-      .filter((x) => x.dueDate && x.dueDate >= today)
+      .filter((x) => x.dueDate && x.dueDate >= today && canReadTicket(ctx.actor, x))
       .sort((a, b) => `${a.dueDate}${a.dueTime ?? "99:99"}`.localeCompare(`${b.dueDate}${b.dueTime ?? "99:99"}`))[0];
     if (!t) return undefined;
     return {
@@ -133,7 +143,7 @@ export function createDateTimeTool(deps: DateTimeToolDeps) {
       { label: "Hours tomorrow", input: { op: "hours", date: "tomorrow" } },
     ],
     execute: async (input: DateTimeInput, ctx: ToolContext): Promise<Record<string, unknown>> => {
-      const { profile, timezone, today } = await context(ctx);
+      const { profile, visible, timezone, today } = await context(ctx);
       const hoursFor = (date: string) => (profile ? hoursOnDay(profile, weekdayOf(date)) : "NOT PROVIDED");
 
       switch (input.op) {
@@ -142,13 +152,13 @@ export function createDateTimeTool(deps: DateTimeToolDeps) {
             date: today,
             weekday: dayName(today),
             time: timeInTimezone(ctx.now, timezone),
-            timezone,
+            ...(visible ? { timezone } : {}),
           };
           if (profile) {
             const s = businessHoursStatus(profile, ctx.now);
             out.open = s.hoursProvided ? s.open : "unknown (hours not provided)";
             out.todayHours = s.todayHours;
-          } else {
+          } else if (visible) {
             out.todayHours = "NOT PROVIDED";
           }
           return out;
@@ -192,12 +202,20 @@ export function createDateTimeTool(deps: DateTimeToolDeps) {
           } else {
             // "Next scheduled event" is ambiguous for a small model: look at both saved kinds.
             // The requested kind wins; if nothing of that kind is upcoming, report the other one, labelled.
-            const [shift, task] = await Promise.all([nextShift(ctx, today), nextTaskDue(ctx, today)]);
+            const group = ctx.actor.group || ctx.sessionId.startsWith("imessage:group:");
+            const shifts = !group && canRead("get_schedule", ctx);
+            const tasks = !group && canRead("list_tickets", ctx);
+            if ((!shifts && !tasks) || (input.event === "next_shift" && !shifts) || (input.event === "next_task_due" && !tasks)) {
+              throw new ToolPermissionError("I can't look up that event here. Please give me a date.");
+            }
+            const [shift, task] = await Promise.all([shifts ? nextShift(ctx, today) : undefined, tasks ? nextTaskDue(ctx, today) : undefined]);
             const wanted = input.event === "next_shift" ? shift : input.event === "next_task_due" ? task : undefined;
             const earliest = [shift, task].filter((x): x is NonNullable<typeof x> => !!x)
               .sort((a, b) => a.target.localeCompare(b.target))[0];
             found = wanted ?? earliest;
-            if (!found) return { found: false, note: "No upcoming shift or task due date is saved. Say so; do not guess." };
+            if (!found) return { found: false, note: shifts && tasks
+              ? "No upcoming shift or task due date is saved. Say so; do not guess."
+              : "No upcoming event found in the records available here." };
             if (input.event && !wanted) {
               const missing = input.event === "next_shift" ? "shift" : "task due date";
               found = { ...found, label: `${found.label} (no upcoming ${missing} is saved)` };
@@ -214,6 +232,7 @@ export function createDateTimeTool(deps: DateTimeToolDeps) {
           };
         }
         case "hours": {
+          if (!visible) throw new ToolPermissionError("I can't look up opening hours here.");
           const date = input.date ? resolveDate(input.date, today) : today;
           if (!profile) return { date, weekday: dayName(date), hours: "NOT PROVIDED" };
           const out: Record<string, unknown> = { date, weekday: dayName(date), hours: hoursFor(date) };

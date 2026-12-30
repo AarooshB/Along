@@ -5,7 +5,8 @@
   "conversationId": "dm-403",
   "text": "Can u ask the manager if I can take Friday off",
   "expect": {
-   "match": "Alex"
+   "match": "Alex",
+   "approvedDays": 0
   }
  },
  {
@@ -23,7 +24,8 @@
   "conversationId": "dm-401",
   "text": "tell maya yea you can take it off",
   "expect": {
-   "match": "Maya yes.*marked off"
+   "match": "Maya yes.*marked off",
+   "approvedDays": 1
   }
  },
  {
@@ -42,7 +44,11 @@
   "conversationId": "dm-401",
   "text": "give maya a task called checkup 5",
   "expect": {
-   "match": "checkup 5"
+   "match": "checkup 5",
+   "ownerOf": [
+    1,
+    "ct-t1"
+   ]
   }
  },
  {
@@ -51,7 +57,8 @@
   "conversationId": "dm-403",
   "text": "What’s on my plate?",
   "expect": {
-   "match": "^You have 1 open task.*Alex gave you a task"
+   "match": "^You have 1 open task.*Alex gave you a task",
+   "notMatch": "#1.*#1"
   }
  },
  {
@@ -60,7 +67,9 @@
   "conversationId": "dm-403",
   "text": "I finished it let him know",
   "expect": {
-   "match": "done"
+   "match": "done",
+   "completed": 1,
+   "pendingRelays": 1
   }
  },
  {
@@ -69,7 +78,8 @@
   "conversationId": "dm-403",
   "text": "Any tasks left for me?",
   "expect": {
-   "match": "no open tasks"
+   "match": "no open tasks",
+   "completed": 1
   }
  },
  {
@@ -79,7 +89,8 @@
   "text": "did she do it",
   "expect": {
    "match": "Maya finished",
-   "notMatch": "Friday off"
+   "notMatch": "Friday off",
+   "pendingRelays": 0
   }
  }
 ]

@@ -5,8 +5,9 @@
 import type { Employee, EmployeeMatch, Weekday } from "../../contracts";
 import { matchEmployee } from "../../local/localDirectory";
 import { timesMentioned } from "../../tools/common";
-import { DATE_RE, TIME_RE, WEEKDAYS, addDays, dateInTimezone, isValidDate, toMinutes, weekdayOf } from "../../util/dates";
+import { DATE_RE, TIME_RE, WEEKDAYS, addDays, isValidDate, toMinutes, weekdayOf } from "../../util/dates";
 import { SAME_AS_RE, clauseWindows, extractDays, hedgedSpans, questionSpans, sentenceHedged } from "./rules";
+import { localDateOf, monthScope } from "./standing";
 import type {
   ConstraintKind,
   ConstraintStatus,
@@ -52,19 +53,6 @@ export function statedTimes(text: string): Set<string> {
   if (/\bafternoons?\b/i.test(text)) out.add("12:00");
   if (/\b(?:evenings?|nights?|tonight|closing|closes?|closers?)\b/i.test(text)) out.add("17:00");
   return out;
-}
-
-function localDateOf(sentAt: string | undefined, ctx: IntakeContext): string {
-  if (sentAt) {
-    // Thread exports carry the thread's own wall clock without an offset: use its date as-is.
-    if (/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$/.test(sentAt)) {
-      const date = sentAt.slice(0, 10);
-      if (isValidDate(date)) return date;
-    }
-    const d = new Date(sentAt);
-    if (!Number.isNaN(d.getTime())) return dateInTimezone(d, ctx.timezone);
-  }
-  return dateInTimezone(ctx.now, ctx.timezone);
 }
 
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
@@ -284,7 +272,14 @@ function validateOne(
   if (c.kind === "swap_or_cover") v.confirm("swap/cover offers need a manager's approval");
   if (c.kind !== "swap_or_cover" && askedAround(c.evidence, msg.text, ctx)) v.confirm("asked as a question");
   if (c.origin === "model") {
-    if ((c.date || c.weekday || c.relativeDay) && !dayStated(c, msg.text, ctx)) v.reject("date not stated in the message");
+    // A model retry on an uncovered clause cannot turn “Saturdays in January” into an
+    // arbitrary Saturday, an undated time limit, or a weekly pattern in the draft.
+    const scope = monthScope(msg.text);
+    if (scope) {
+      if (scope === "unclear" || !c.date || !extractDays(msg.text, ctx.period, localDateOf(msg.sentAt, ctx)).days.some((d) => d.date === c.date)) {
+        v.reject("date not stated within a clear month");
+      } else v.confirm("confirm the hours for this monthly pattern");
+    } else if ((c.date || c.weekday || c.relativeDay) && !dayStated(c, msg.text, ctx)) v.reject("date not stated in the message");
     if (contradictsWindow(c, msg.text, ctx)) v.reject("contradicts the message");
     // A soft preference needs preference language; "Sunday is fine for me" or a manager's
     // policy line ("nobody off fri unless approved") is not one (live qwen read both as prefers).

@@ -1,6 +1,9 @@
 import Database from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { migrateStaffTexts } from "../channels/staffTexts";
+import { migrateBookings } from "../bookings";
+import { migrateTranscriptSearch } from "../memory/transcriptSearch";
 
 export type DB = Database.Database;
 
@@ -107,24 +110,6 @@ function migrate(db: DB): void {
       user_id     TEXT
     );
 
-    -- Staff texts that carry scheduling content (availability, time off, preferences),
-    -- kept per company so a manager can build a schedule from them later.
-    CREATE TABLE IF NOT EXISTS staff_texts (
-      id              INTEGER PRIMARY KEY AUTOINCREMENT,
-      company_id      TEXT NOT NULL,
-      channel         TEXT NOT NULL,
-      conversation_id TEXT NOT NULL,
-      message_id      TEXT NOT NULL,
-      employee_id     TEXT NOT NULL,
-      speaker         TEXT NOT NULL,
-      text            TEXT NOT NULL,
-      sent_at         TEXT NOT NULL,
-      received_at     TEXT NOT NULL,
-      chat_type       TEXT NOT NULL CHECK (chat_type IN ('dm', 'group')),
-      UNIQUE (company_id, channel, message_id)
-    );
-    CREATE INDEX IF NOT EXISTS staff_texts_company ON staff_texts (company_id, sent_at);
-
     -- Messages one person asked the assistant to relay to another, held until the recipient next texts.
     CREATE TABLE IF NOT EXISTS pending_relays (
       id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -179,6 +164,13 @@ function migrate(db: DB): void {
     );
     CREATE INDEX IF NOT EXISTS outbox_due ON outbox (status, send_at);
 
+    -- Only the immediately following turn in a sender's own DM can edit "that reminder".
+    CREATE TABLE IF NOT EXISTS reminder_focus (
+      company_id TEXT NOT NULL, channel TEXT NOT NULL, conversation_id TEXT NOT NULL,
+      user_id TEXT NOT NULL, reminder_id INTEGER NOT NULL, expires_at TEXT NOT NULL,
+      PRIMARY KEY (company_id, channel, conversation_id, user_id)
+    );
+
     -- Days off a manager approved. Merged into the roster, so every schedule run respects them.
     CREATE TABLE IF NOT EXISTS approved_time_off (
       company_id  TEXT NOT NULL,
@@ -193,9 +185,38 @@ function migrate(db: DB): void {
     CREATE TABLE IF NOT EXISTS channel_outcomes (
       company_id   TEXT NOT NULL,
       message_key  TEXT NOT NULL,
+      request_hash TEXT,
       outcome_json TEXT NOT NULL,
       created_at   TEXT NOT NULL,
       PRIMARY KEY (company_id, message_key)
+    );
+    CREATE INDEX IF NOT EXISTS channel_outcomes_created ON channel_outcomes (created_at);
+
+    -- Short-lived ownership is separate from the durable duplicate marker. A missing
+    -- result alone cannot tell a competing listener whether the owner is still working.
+    CREATE TABLE IF NOT EXISTS channel_active_turns (
+      company_id   TEXT NOT NULL,
+      scope_key    TEXT NOT NULL,
+      message_key  TEXT NOT NULL,
+      worker_id    TEXT NOT NULL,
+      owner_pid    INTEGER NOT NULL,
+      expires_at   INTEGER NOT NULL,
+      PRIMARY KEY (company_id, scope_key),
+      UNIQUE (company_id, message_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS channel_groups (
+      channel         TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      company_id      TEXT NOT NULL,
+      PRIMARY KEY (channel, conversation_id)
+    );
+    CREATE TABLE IF NOT EXISTS group_tickets (
+      company_id      TEXT NOT NULL,
+      channel         TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      ticket_id       INTEGER NOT NULL,
+      PRIMARY KEY (company_id, channel, conversation_id, ticket_id)
     );
 
     -- Long-term memory (see docs/memory.md). Layer 1: the raw transcript of every text
@@ -251,10 +272,31 @@ function migrate(db: DB): void {
 
   // Databases created by an early build of long-term memory lack the sender role.
   if (!columns(db, "channel_messages").has("sender_role")) db.exec("ALTER TABLE channel_messages ADD COLUMN sender_role TEXT");
+  migrateStaffTexts(db);
+  migrateBookings(db);
+  migrateTranscriptSearch(db);
+  if (!columns(db, "channel_outcomes").has("request_hash")) db.exec("ALTER TABLE channel_outcomes ADD COLUMN request_hash TEXT");
 
   const relayColumns = columns(db, "pending_relays");
   if (!relayColumns.has("kind")) db.exec("ALTER TABLE pending_relays ADD COLUMN kind TEXT NOT NULL DEFAULT 'said'");
   if (!relayColumns.has("request_id")) db.exec("ALTER TABLE pending_relays ADD COLUMN request_id INTEGER");
+
+  // The original outbox was WhatsApp-only and contained just reminders. Keep old IDs usable
+  // by the listener. New sends also have a UUID that survives retries and cannot collide on reset.
+  const outbox = columns(db, "outbox");
+  if (!outbox.has("channel")) db.exec("ALTER TABLE outbox ADD COLUMN channel TEXT NOT NULL DEFAULT 'whatsapp'");
+  if (!outbox.has("kind")) db.exec("ALTER TABLE outbox ADD COLUMN kind TEXT NOT NULL DEFAULT 'reminder'");
+  if (!outbox.has("delivery_id")) db.exec("ALTER TABLE outbox ADD COLUMN delivery_id TEXT");
+  if (!outbox.has("request_id")) db.exec("ALTER TABLE outbox ADD COLUMN request_id INTEGER");
+  if (!outbox.has("recurrence")) db.exec("ALTER TABLE outbox ADD COLUMN recurrence TEXT");
+  if (!outbox.has("series_id")) db.exec("ALTER TABLE outbox ADD COLUMN series_id INTEGER");
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS outbox_delivery ON outbox(delivery_id) WHERE delivery_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS outbox_by_channel ON outbox(channel, status, send_at);
+    CREATE INDEX IF NOT EXISTS outbox_recipient ON outbox(company_id, channel, to_employee_id, status, send_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS outbox_one_active_repeat ON outbox(company_id, series_id)
+      WHERE series_id IS NOT NULL AND status IN ('scheduled', 'sending');
+  `);
 
   // "Can Maya take #3 instead of me?": a yes moves that task.
   const requestColumns = columns(db, "person_requests");

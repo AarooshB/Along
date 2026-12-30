@@ -385,8 +385,19 @@ export interface SchedulePlan {
   shifts: Shift[];
 }
 
+export interface ShiftSwapTarget {
+  employee: string;
+  /** ISO date, explicit relative day, or weekday occurring exactly once in the draft. */
+  day: string;
+  /** Local HH:MM, needed when the employee has multiple shifts on one date. */
+  start?: string;
+}
+export type ShiftSwapRequest = [ShiftSwapTarget, ShiftSwapTarget];
+
 export interface SchedulingService {
   generateSchedule(ctx: ServiceContext, request: ScheduleRequest): Promise<ScheduleResult>;
+  /** Validate two changed assignments against a complete snapshot, then append a new draft. */
+  swapShifts?(ctx: ServiceContext, request: ShiftSwapRequest): Promise<ScheduleResult>;
   listDrafts(ctx: ServiceContext, limit?: number): Promise<ScheduleDraft[]>;
   getDraft(ctx: ServiceContext, scheduleId?: number): Promise<ScheduleDraft | null>;
   validateDraft(ctx: ServiceContext, scheduleId?: number): Promise<SolverValidationResult>;

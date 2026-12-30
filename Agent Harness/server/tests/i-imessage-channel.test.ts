@@ -165,7 +165,7 @@ describe("I inbound routing", () => {
   });
 
   it("in a group chat, stores availability silently and only answers when addressed", async () => {
-    const llm = new MockLLMClient([say("Nobody is scheduled yet.")]);
+    const llm = new MockLLMClient([say("I'm here.")]);
     const rt = runtime(llm);
     const group = { chatType: "group" as const, conversationId: "group-cafe" };
     const avail = await rt.imessage.handle(text(PHONES.priya, "I can't work Saturday", group));
@@ -176,8 +176,11 @@ describe("I inbound routing", () => {
     expect(llm.callCount).toBe(0);
 
     const asked = await rt.imessage.handle(text(PHONES.lena, "Along, who's working friday?", group));
-    expect(asked).toMatchObject({ route: "agent", reply: "Nobody is scheduled yet." });
-    expect(llm.requests[0].messages.at(-1)).toMatchObject({ role: "user", content: "who's working friday?" });
+    expect(asked).toMatchObject({ route: "understood", reply: expect.stringMatching(/can.t verify/i) });
+    expect(llm.callCount).toBe(0);
+    const greeting = await rt.imessage.handle(text(PHONES.lena, "Along, are you there?", group));
+    expect(greeting).toMatchObject({ route: "agent", reply: "I'm here." });
+    expect(llm.requests[0].messages.at(-1)).toMatchObject({ role: "user", content: "are you there?" });
   });
 
   it("keeps each company's staff texts separate", async () => {

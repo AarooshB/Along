@@ -16,7 +16,7 @@ export interface Attachment {
  * The distinct artifacts a turn produced: every tool call that succeeded with an artifact result,
  * deduped by id. A failed or non-artifact call contributes nothing.
  */
-export function turnAttachments(result: AgentTurnResult): Attachment[] {
+export function turnAttachments(result: Pick<AgentTurnResult, "toolResults">): Attachment[] {
   const files = new Map<string, Attachment>();
   for (const call of result.toolResults) {
     if (!call.ok || call.resultKind !== "artifact" || call.status === "failed") continue;

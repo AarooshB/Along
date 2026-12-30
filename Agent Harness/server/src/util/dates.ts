@@ -89,3 +89,24 @@ export function zonedToUtc(date: string, time: string, timeZone: string): Date {
   at -= shown(at) - wanted;
   return new Date(at);
 }
+
+// Sample the UTC offsets on both sides of a clock change. For a skipped local
+// minute none will round-trip. During a repeated hour two distinct instants do.
+export function wallInstants(date: string, time: string, tz: string): number[] {
+  const wanted = Date.parse(`${date}T${time}:00Z`);
+  const wall = (ms: number) => {
+    const at = new Date(ms);
+    return Date.parse(`${dateInTimezone(at, tz)}T${timeInTimezone(at, tz)}:00Z`);
+  };
+  const matches = new Set<number>();
+  for (const probe of [wanted - 86_400_000, wanted + 86_400_000]) {
+    const candidate = wanted - (wall(probe) - probe);
+    if (wall(candidate) === wanted) matches.add(candidate);
+  }
+  return Array.from(matches).sort((a, b) => a - b);
+}
+
+export function exactInstant(date: string, time: string, tz: string): number | undefined {
+  const matches = wallInstants(date, time, tz);
+  return matches.length === 1 ? matches[0] : undefined;
+}

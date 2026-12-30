@@ -23,9 +23,9 @@ import { analyzeBodySchema, generateBodySchema } from "./scheduling/intake/servi
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import type { AccessLevel } from "./access/levels";
 import { imessageInboundSchema } from "./channels/imessageGateway";
+import { ChannelBusyError } from "./channels/receipts";
 import { parseToolApprovalCommand, resolveToolApproval } from "./harness/approvalCommands";
 import type { ToolExecutionResult } from "./harness/types";
-import { canSee } from "./memory/visibility";
 
 const chatBody = z.object({
   userId: z.string().min(1).max(100),
@@ -62,6 +62,19 @@ function toolHttpStatus(result: ToolExecutionResult): number {
 
 export function createApp(rt: Runtime) {
   const app = express();
+  const dedicated = rt.config.staffChannel;
+  if (dedicated) {
+    if (!["imessage", "whatsapp", "telegram"].includes(dedicated) || !rt.config.imessage.apiKey) {
+      throw new Error("A staff server needs a supported STAFF_CHANNEL and CHANNEL_API_KEY.");
+    }
+    app.use("/api", (req, res, next) => {
+      res.set("Cache-Control", "no-store");
+      if (!/^\/channels\/imessage\/(inbound|artifacts\/[^/]+|outbox\/claim|outbox\/\d+\/result)\/?$/i.test(req.path)) {
+        return void res.sendStatus(404);
+      }
+      next();
+    });
+  }
   if (rt.config.business?.enabled) {
     // A playground token grants access to its testing identities. Check it before reading
     // bodies, resolving a user, or returning any data from the shared workspace/transcript.
@@ -337,13 +350,14 @@ export function createApp(rt: Runtime) {
   //   body: { conversationId, messageId, sender: "+14155550123", text, sentAt?: ISO, chatType?: "dm" | "group" }
   //   200: { reply: string | null, route, sender, staffText?, turn? }   reply null = stay silent
   // The sender's phone number is the only identity input: it resolves to one person and company.
-  const inbound = async (req: Request, res: Response) => {
+  const inbound = async (req: Request, res: Response, queueRelays = false) => {
     const body = imessageInboundSchema.safeParse(req.body ?? {});
     if (!body.success) {
       res.status(400).json({ error: body.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; ") });
       return;
     }
-    res.json(await rt.imessage.handle(body.data));
+    if (dedicated && body.data.channel !== dedicated) return void res.sendStatus(403);
+    res.json(await rt.imessage.handle(body.data, { queueRelays }));
   };
 
   app.post("/api/channels/imessage/inbound", async (req, res) => {
@@ -352,13 +366,13 @@ export function createApp(rt: Runtime) {
       res.status(401).json({ error: "Missing or wrong channel API key." });
       return;
     }
-    await inbound(req, res);
+    await inbound(req, res, !!key);
   });
 
-  // Messages the assistant sends on its own (reminders). The listener claims what is due and reports each result.
-  // POST /api/channels/imessage/outbox/claim        200: { messages: [{ id, text, toPhone? , toConversation? }] }
-  // POST /api/channels/imessage/outbox/:id/result   body: { status: "accepted" | "failed" | "uncertain" | "retry" }
+  // Listeners claim due messages by channel and report { status, attempt, deliveryId }
+  // against the numeric ID. A legacy WhatsApp listener only knows the ID.
   // Always needs the channel key: the answer holds people's numbers.
+  const channelSchema = z.enum(["imessage", "whatsapp", "telegram"]);
   const channelOnly = (req: Request, res: Response): boolean => {
     const key = rt.config.imessage.apiKey;
     if (key && bearerMatches(req.header("authorization"), key)) return true;
@@ -366,14 +380,33 @@ export function createApp(rt: Runtime) {
     return false;
   };
   app.post("/api/channels/imessage/outbox/claim", async (req, res) => {
-    if (channelOnly(req, res)) res.json({ messages: await rt.imessage.outbox() });
+    if (!channelOnly(req, res)) return;
+    const claim = z.strictObject({ channel: channelSchema.optional() }).safeParse(req.body ?? {});
+    if (!claim.success) return void res.status(400).json({ error: "Unknown messaging channel." });
+    const channel = claim.data.channel ?? "whatsapp";
+    if (dedicated && channel !== dedicated) return void res.sendStatus(403);
+    res.json({ messages: await rt.imessage.outbox(channel, 2, claim.data.channel === undefined) });
   });
   app.post("/api/channels/imessage/outbox/:id/result", async (req, res) => {
     if (!channelOnly(req, res)) return;
-    const status = z.enum(["accepted", "failed", "uncertain", "retry"]).safeParse(req.body?.status);
+    const report = z.strictObject({
+      status: z.enum(["accepted", "failed", "uncertain", "retry"]),
+      attempt: z.number().int().positive().optional(),
+      deliveryId: z.string().uuid().optional(),
+      channel: channelSchema.optional(),
+    }).safeParse(req.body);
     const id = Number(req.params.id);
-    if (!status.success || !Number.isInteger(id)) return void res.status(400).json({ error: "Unknown result." });
-    await rt.imessage.outboxResult(id, status.data);
+    if (!report.success || !/^[1-9]\d*$/.test(req.params.id) || !Number.isSafeInteger(id)) {
+      return void res.status(400).json({ error: "Unknown result." });
+    }
+    // A header also works with older servers that only accept the original result body.
+    const header = req.header("x-along-channel");
+    const { status, channel, ...receipt } = report.data;
+    if (header !== undefined && channel && channel !== header) return void res.status(400).json({ error: "Conflicting channel." });
+    const source = channelSchema.optional().safeParse(header ?? channel ?? dedicated);
+    if (!source.success) return void res.status(400).json({ error: "Unknown messaging channel." });
+    if (dedicated && source.data !== dedicated) return void res.sendStatus(403);
+    await rt.imessage.outboxResult(id, status, { ...receipt, channel: source.data, fromListener: true });
     res.json({ ok: true });
   });
 
@@ -397,7 +430,7 @@ export function createApp(rt: Runtime) {
   });
 
   // Playground simulator: same handler, for texting as a seeded phone number from the dashboard.
-  app.post("/api/playground/imessage", inbound);
+  app.post("/api/playground/imessage", (req, res) => inbound(req, res));
 
   app.get("/api/playground/imessage/contacts", async (req, res) => {
     const companyId = typeof req.query.companyId === "string" ? req.query.companyId : "";
@@ -422,22 +455,21 @@ export function createApp(rt: Runtime) {
   const viewerOf = (actor: { companyId: string; role: string; employeeId?: string; level?: AccessLevel }) =>
     ({ companyId: actor.companyId, role: actor.role, employeeId: actor.employeeId, level: actor.level });
 
-  /** Saved text conversations the identity may see (managers: all of the company's). */
+  /** Filter conversations before returning any metadata, including titles and counts. */
   app.get("/api/conversations", async (req, res) => {
     const actor = await actorOf(req);
     if (!rt.memory) return void res.json([]);
     const prefix = typeof req.query.prefix === "string" ? req.query.prefix : "";
-    res.json(rt.memory.transcript.conversations(actor.companyId)
-      .filter((c) => c.conversationId.startsWith(prefix) && canSee(viewerOf(actor), c.audience)));
+    res.json(rt.memory.transcript.conversations(actor.companyId, viewerOf(actor))
+      .filter((c) => c.conversationId.startsWith(prefix)));
   });
 
   /** One conversation's saved messages, oldest first (newest `limit`). */
   app.get("/api/conversations/:id/messages", async (req, res) => {
     const actor = await actorOf(req);
     if (!rt.memory) return void res.json([]);
-    const limit = Math.min(Number(req.query.limit) || 200, 1000);
-    res.json(rt.memory.transcript.list(actor.companyId, String(req.params.id), { limit })
-      .filter((m) => canSee(viewerOf(actor), m.audience)));
+    const limit = Math.max(1, Math.min(Math.floor(Number(req.query.limit)) || 200, 1000));
+    res.json(rt.memory.transcript.list(actor.companyId, String(req.params.id), { limit, viewer: viewerOf(actor) }));
   });
 
   /** Remembered facts and digests the identity may see. */
@@ -445,17 +477,18 @@ export function createApp(rt: Runtime) {
     const actor = await actorOf(req);
     if (!rt.memory) return void res.json({ enabled: false, records: [], digests: [] });
     const viewer = viewerOf(actor);
-    const records = rt.memory.store.listRecords(actor.companyId)
-      .map((r) => ({ ...r, facts: r.facts.filter((f) => canSee(viewer, f.audience)) }))
-      .filter((r) => r.facts.length);
-    const digests = rt.memory.store.listDigests(actor.companyId, { limit: 30 }).filter((d) => canSee(viewer, d.audience));
+    const records = rt.memory.recall.visibleRecords(viewer);
+    const digests = rt.memory.store.listDigests(actor.companyId, { limit: 30, viewer });
     res.json({ enabled: true, records, digests });
   });
 
   app.get("/api/memory/search", async (req, res) => {
     const actor = await actorOf(req);
     if (!rt.memory) return void res.json({ terms: [], records: [], messages: [] });
-    res.json(rt.memory.recall.search(viewerOf(actor), String(req.query.q ?? "")));
+    const profile = await rt.services.companyProfile.getCompanyProfile(rt.serviceContext(actor));
+    res.json(rt.memory.recall.search(viewerOf(actor), String(req.query.q ?? "").slice(0, 200), {
+      now: rt.clock(), timezone: profile?.timezone ?? rt.config.defaultTimezone,
+    }));
   });
 
   /** Run the consolidation job now (managers). It also runs after each text and on a timer. */
@@ -469,6 +502,10 @@ export function createApp(rt: Runtime) {
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const message = err instanceof Error ? err.message : String(err);
+    if (err instanceof ChannelBusyError) {
+      res.set("Retry-After", "1").status(409).json({ code: "busy", error: message });
+      return;
+    }
     if (err instanceof UnknownUserError) {
       res.status(401).json({ error: message });
       return;

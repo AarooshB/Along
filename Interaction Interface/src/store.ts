@@ -3,6 +3,8 @@ import { closeSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { NormalizedMessage, SendResult } from "./messaging.ts";
+import { OutboxReceipts } from "./outbox.ts";
+import { TelegramStore } from "./telegramStore.ts";
 
 const HISTORY_LIMIT = 16;
 
@@ -16,7 +18,10 @@ export class ConversationStore {
   private readonly selectMessages: StatementSync;
   private readonly pruneMessages: StatementSync;
 
-  constructor(path: string) {
+  private readonly keepContext: boolean;
+
+  constructor(path: string, options: { keepContext?: boolean } = {}) {
+    this.keepContext = options.keepContext ?? true;
     if (path !== ":memory:") {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       closeSync(openSync(path, "a", 0o600));
@@ -104,9 +109,21 @@ export class ConversationStore {
     }
   }
 
+  /** Called only for Spectrum staff mode with proactive delivery explicitly enabled. */
+  photonOutbox(): OutboxReceipts {
+    return new OutboxReceipts(this.database, "imessage");
+  }
+
+  telegramInbox(): TelegramStore {
+    return new TelegramStore(this.database);
+  }
+
   recordInbound(message: NormalizedMessage, recoverReceived = false): boolean {
+    // WhatsApp conversation IDs already encode chat type. Preserve their pre-upgrade fingerprints.
+    const fields = [message.senderId, message.text, message.timestamp];
+    if (message.chatType === "group" && message.provider !== "whatsapp") fields.push("group");
     const fingerprint = recoverReceived
-      ? createHash("sha256").update(JSON.stringify([message.senderId, message.text, message.timestamp])).digest("hex")
+      ? createHash("sha256").update(JSON.stringify(fields)).digest("hex")
       : null;
     return this.transaction(() => {
       const receipt = this.insertReceipt.run(
@@ -124,9 +141,22 @@ export class ConversationStore {
     });
   }
 
+  /** A silent observation is complete. A null fingerprint makes it ineligible for recovery, like echo mode. */
+  finishSilent(message: NormalizedMessage): void {
+    this.database.prepare(`UPDATE inbound_receipts SET message_fingerprint = NULL, updated_at = ?
+      WHERE provider = ? AND conversation_id = ? AND message_id = ? AND status = 'received'`)
+      .run(new Date().toISOString(), message.provider, message.conversationId, message.messageId);
+  }
+
   beginSend(inbound: NormalizedMessage): boolean {
     // A crash before the provider acknowledges the send leaves an uncertain outcome.
     return this.recordOutcome(inbound, { status: "uncertain" }, "received");
+  }
+
+  /** Release a reserved reply only after a definite rejection. A restart can recover it. */
+  releaseRejectedSend(inbound: NormalizedMessage): void {
+    this.updateReceipt.run("received", null, new Date().toISOString(),
+      inbound.provider, inbound.conversationId, inbound.messageId, "uncertain");
   }
 
   hasAcceptedReply(inbound: NormalizedMessage): boolean {
@@ -159,6 +189,8 @@ export class ConversationStore {
   }
 
   private append(message: NormalizedMessage): void {
+    // Staff history and booking details belong to the harness. A receipt needs only a fingerprint.
+    if (!this.keepContext) return;
     const { provider, conversationId, messageId, senderId, text, timestamp, direction } = message;
     this.insertMessage.run(provider, conversationId, messageId, senderId, text, timestamp, direction);
     this.pruneMessages.run(provider, conversationId, provider, conversationId, HISTORY_LIMIT);

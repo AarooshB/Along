@@ -2,17 +2,18 @@ import { closeSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { NormalizedMessage } from "./messaging.ts";
+import { OutboxReceipts } from "./outbox.ts";
 
 const KEEP_DAYS = 7;
 /** How long an @lid nobody could match stays unknown before it is looked up again (lookups are limited per month). */
 const UNKNOWN_HOURS = 24;
 
 export interface StoredInbound { readonly chatId: string; readonly message: NormalizedMessage }
-export type OutboxReport = "accepted" | "failed" | "uncertain";
 
 /** What the WhatsApp listener must not forget over a restart: texts being answered, who an @lid is, what was sent. */
 export class WhatsAppStore {
   private readonly database: DatabaseSync;
+  readonly receipts: OutboxReceipts;
 
   constructor(path: string) {
     if (path !== ":memory:") {
@@ -28,11 +29,20 @@ export class WhatsAppStore {
         PRIMARY KEY (chat_id, message_id)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS whatsapp_ids (lid TEXT PRIMARY KEY, phone TEXT, checked_at TEXT NOT NULL) STRICT;
-      CREATE TABLE IF NOT EXISTS whatsapp_outbox (id INTEGER PRIMARY KEY, result TEXT, started_at TEXT NOT NULL) STRICT;
     `);
+    this.receipts = new OutboxReceipts(this.database, "whatsapp");
+    // Earlier listeners saved group ids in the inbox only, for seven days. Recover those destinations
+    // before pruning completed entries. The first verified text binds the current linked number.
+    this.database.exec(`INSERT OR IGNORE INTO outbox_groups (channel, conversation_id, line)
+      SELECT DISTINCT 'whatsapp', 'whatsapp:' || chat_id, '' FROM whatsapp_inbox WHERE chat_id LIKE '%@g.us'`);
+    // Older processed groups may have aged out of the inbox but still have conversation receipts.
+    if (this.database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'inbound_receipts'").get()) {
+      this.database.exec(`INSERT OR IGNORE INTO outbox_groups (channel, conversation_id, line)
+        SELECT DISTINCT provider, conversation_id, '' FROM inbound_receipts
+        WHERE provider = 'whatsapp' AND conversation_id LIKE 'whatsapp:%@g.us'`);
+    }
     const old = new Date(Date.now() - KEEP_DAYS * 86_400_000).toISOString();
-    this.database.prepare("DELETE FROM whatsapp_inbox WHERE received_at < ?").run(old);
-    this.database.prepare("DELETE FROM whatsapp_outbox WHERE started_at < ?").run(old);
+    this.database.prepare("DELETE FROM whatsapp_inbox WHERE payload IS NULL AND received_at < ?").run(old);
   }
 
   /** Keeps a text until it is answered. False when this exact message was already taken in. */
@@ -66,25 +76,6 @@ export class WhatsAppStore {
   learn(lid: string, phone: string | null): void {
     this.database.prepare("INSERT INTO whatsapp_ids (lid, phone, checked_at) VALUES (?, ?, ?) ON CONFLICT (lid) DO UPDATE SET phone = excluded.phone, checked_at = excluded.checked_at")
       .run(lid, phone, new Date().toISOString());
-  }
-
-  /**
-   * Claims the right to send an outbox message. False when a send was already started, even by a run that
-   * crashed: its outcome is then whatever was recorded, or unknown.
-   */
-  beginOutbox(id: number): boolean {
-    return this.database.prepare("INSERT INTO whatsapp_outbox (id, started_at) VALUES (?, ?) ON CONFLICT DO NOTHING").run(id, new Date().toISOString()).changes > 0;
-  }
-
-  /** `undefined` clears the claim: the message was certainly not sent and may be tried again. */
-  finishOutbox(id: number, result: OutboxReport | undefined): void {
-    if (result) this.database.prepare("UPDATE whatsapp_outbox SET result = ? WHERE id = ?").run(result, id);
-    else this.database.prepare("DELETE FROM whatsapp_outbox WHERE id = ?").run(id);
-  }
-
-  outboxResult(id: number): OutboxReport {
-    const row = this.database.prepare("SELECT result FROM whatsapp_outbox WHERE id = ?").get(id);
-    return (row?.result as OutboxReport | null | undefined) ?? "uncertain";
   }
 
   close(): void {

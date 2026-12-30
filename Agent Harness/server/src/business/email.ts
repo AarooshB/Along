@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { assertBillingRecipient, assertOutstandingDraft } from "./billing";
 import { z } from "zod";
 import { ServiceError } from "../contracts/errors";
 import { neutralizeInstructions } from "../external/injection";
 import { canonicalJson } from "../harness/executionLedger";
 import { defineTool, ToolInputError, type ToolRegistry } from "../harness/toolRegistry";
-import type { ToolContext } from "../harness/types";
+import type { HarnessActor, ToolContext, ToolResultSummary } from "../harness/types";
 import type { DB } from "../local/db";
 import { artifactRefSchema, type ArtifactWorkspace } from "./workspace";
 
@@ -15,6 +16,11 @@ const messageSchema = z.object({
   id: refId, threadId: refId, from: address, to: z.array(address).max(8), subject,
   body: z.string().max(24_000), receivedAt: z.iso.datetime(),
   attachments: z.array(artifactRefSchema).max(8),
+});
+const headerSchema = messageSchema.pick({ id: true, threadId: true, from: true, subject: true, receivedAt: true });
+const recentSchema = z.strictObject({
+  kind: z.literal("recent"), mailbox: z.enum(["mock", "inbox"]), readStatus: z.literal("unavailable"),
+  messages: z.array(headerSchema).max(8),
 });
 const draftInput = z.strictObject({
   to: z.array(address).min(1).max(5).optional().describe("Omit for a reply; uses the original sender."),
@@ -52,6 +58,53 @@ export interface EmailProvider {
   receipt(draftId: string, ctx: EmailContext): Promise<EmailReceipt | undefined>;
 }
 
+const RECENT = ":recent";
+const REVIEW_UNAVAILABLE = "I couldn’t verify the latest messages in this inbox.";
+function supportsRecent(provider: EmailProvider) {
+  // Providers that don't advertise the convention keep normal keyword search.
+  try { return provider.capabilities().includes("recent"); } catch { return false; }
+}
+
+/** Match one complete inbox review request. A sender, topic, date range or
+ * second action needs its own search and must never fall back to the whole inbox. */
+function recentLimit(text: string): number | undefined {
+  const q = text.trim().toLowerCase().replace(/[.!?]+$/, "").replace(/\s+/g, " ")
+    .replace(/^(?:(?:can|could|would) you )?(?:please )?/, "").replace(/,? please$/, "");
+  if (/^(?:check|review|show(?: me)?|open) (?:my |our |the )?(?:inbox|mailbox)$/.test(q) ||
+      /^(?:anything(?: new| unread)?|what(?:['’]s| is)(?: new| unread)?|what do (?:i|we) have) in (?:my |our |the )?(?:inbox|mailbox)$/.test(q)) return 4;
+  const mail = q.replace(/^(?:show(?: me)?|list|check(?: for)?|review|did (?:i|we) (?:get|receive)|have (?:i|we) (?:got|received)|do (?:i|we) have|are there|is there|what(?:['’]s| is| are)) /, "");
+  const match = /^(?:(?:my|our|the|any) )?(?:(new|latest|recent|newest|last|unread) )?(?:([1-8]) )?(e-?mails?|mail)(?: in (?:my |our |the )?(?:inbox|mailbox))?$/.exec(mail);
+  if (!match || (mail === q && !match[1] && !q.startsWith("any "))) return undefined;
+  // "What's my email?" asks for an address. "New email" could begin a draft.
+  if ((!match[1] && /^what(?:['’]s| is) /.test(q)) || /^new e-?mail$/.test(q)) return undefined;
+  if (match[2]) return Number(match[2]);
+  return /^(?:latest|last|newest)$/.test(match[1]) && /^e-?mail$/.test(match[3]) ? 1 : 4;
+}
+
+export function recentEmailRoute(provider: EmailProvider | undefined, input: {
+  actor: HarnessActor; offeredTools: string[]; text: string;
+}) {
+  if (input.actor.group || input.actor.role !== "manager" || !input.offeredTools.includes("email_search")) return undefined;
+  const limit = recentLimit(input.text);
+  if (!limit || !provider?.available() || !supportsRecent(provider)) return undefined;
+  return [{ name: "email_search", arguments: { query: RECENT, limit } }];
+}
+
+function renderRecent({ mailbox, messages }: z.infer<typeof recentSchema>): string {
+  const inbox = mailbox === "mock" ? "mock inbox" : "inbox";
+  const heading = messages.length ? "Latest messages in the " + inbox + " (UTC)." : "No messages found in the " + inbox + ".";
+  const lines = messages.map((mail) => mail.receivedAt.slice(0, 16).replace("T", " ") + " · " + mail.from + " · “" + mail.subject + "”");
+  return [heading + " Read/unread status is unavailable.", ...lines].join("\n");
+}
+
+/** Inbox metadata is the source of truth. A provider failure is never an empty inbox. */
+export function recentEmailReply(text: string, results: ToolResultSummary[]) {
+  if (!recentLimit(text) || results.some((r) => r.status === "awaiting_approval")) return undefined;
+  const review = results.find((r) => r.tool === "email_search" && r.ok && (r.input as { query?: string })?.query === RECENT &&
+    r.verification?.status === "verified");
+  return { reply: review?.verification?.evidence.summary ?? REVIEW_UNAVAILABLE, reason: "checked recent inbox headers" };
+}
+
 type JsonRow = { payload: string };
 function decoded<T>(row: JsonRow | undefined, schema: z.ZodType<T>): T | undefined {
   return row ? schema.parse(JSON.parse(row.payload)) : undefined;
@@ -59,10 +112,6 @@ function decoded<T>(row: JsonRow | undefined, schema: z.ZodType<T>): T | undefin
 
 const bareSubject = (subject: string) => subject.replace(/^(?:re|fwd?):\s*/i, "").trim().toLowerCase();
 
-/**
- * A draft to one sender with that sender's subject is a reply even when the model omits replyTo.
- * Link it only when exactly one thread matches, so the draft stays in that conversation.
- */
 /**
  * A recipient the model supplies must come from the user's own messages or the mailbox. Live 2026-12-13:
  * "write an email to the Garcias" was drafted to an invented garcia@example.com.
@@ -81,12 +130,22 @@ async function assertRecipientsGiven(provider: EmailProvider, input: EmailDraftI
   }
 }
 
-async function linkReply(provider: EmailProvider, input: EmailDraftInput, ctx: EmailContext): Promise<EmailDraftInput> {
+/** A paraphrased subject is safe only if the user asked for a reply to a named address
+ * and that sender has exactly one known conversation. A new subject alone isn't enough. */
+async function linkReply(provider: EmailProvider, input: EmailDraftInput, ctx: ToolContext): Promise<EmailDraftInput> {
   if (input.replyTo || input.to?.length !== 1 || !input.subject) return input;
   const sender = input.to[0].toLowerCase();
-  const candidates = (await provider.search(sender, 20, ctx))
-    .filter((mail) => mail.from.toLowerCase() === sender && bareSubject(mail.subject) === bareSubject(input.subject!));
-  if (!candidates.length || new Set(candidates.map((mail) => mail.threadId)).size !== 1) return input;
+  const results = await provider.search(sender, 20, ctx);
+  const fromSender = results.filter((mail) => mail.from.toLowerCase() === sender);
+  const subjectMatches = fromSender.filter((mail) => bareSubject(mail.subject) === bareSubject(input.subject!));
+  const request = ctx.conversation?.userMessage ?? "";
+  const explicit = /\b(?:reply|respond|write back|get back)\b/i.test(request) &&
+    request.toLowerCase().match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/g)?.includes(sender);
+  const candidates = subjectMatches.length || !explicit ? subjectMatches : fromSender;
+  if (explicit && (results.length >= 20 || new Set(candidates.map((mail) => mail.threadId)).size !== 1)) {
+    throw new ToolInputError("I need the original message to link this reply. Please specify its subject or message ID.");
+  }
+  if (!candidates.length || results.length >= 20 || new Set(candidates.map((mail) => mail.threadId)).size !== 1) return input;
   const latest = [...candidates].sort((a, b) => b.receivedAt.localeCompare(a.receivedAt))[0];
   return { ...input, replyTo: latest.id };
 }
@@ -99,6 +158,7 @@ export class MockEmailProvider implements EmailProvider {
       "company_id TEXT NOT NULL,id TEXT NOT NULL,thread_id TEXT NOT NULL,received_at TEXT NOT NULL,payload TEXT NOT NULL," +
       "PRIMARY KEY(company_id,id)); " +
       "CREATE INDEX IF NOT EXISTS mock_emails_thread ON mock_emails(company_id,thread_id,received_at); " +
+      "CREATE INDEX IF NOT EXISTS mock_emails_recent ON mock_emails(company_id,julianday(received_at) DESC,id); " +
       "CREATE TABLE IF NOT EXISTS mock_email_drafts (" +
       "company_id TEXT NOT NULL,id TEXT NOT NULL,operation_key TEXT,payload TEXT NOT NULL," +
       "PRIMARY KEY(company_id,id),UNIQUE(company_id,operation_key)); " +
@@ -107,7 +167,7 @@ export class MockEmailProvider implements EmailProvider {
     );
   }
 
-  capabilities() { return ["search", "message", "thread", "draft", "send", "attachment_refs"]; }
+  capabilities() { return ["search", "recent", "message", "thread", "draft", "send", "attachment_refs"]; }
   available() { return this.db.open; }
   async health() { return { ok: this.available(), mode: "mock" }; }
 
@@ -125,9 +185,17 @@ export class MockEmailProvider implements EmailProvider {
 
   async search(query: string, limit: number, ctx: EmailContext): Promise<EmailMessage[]> {
     this.requireManager(ctx);
+    if (query === RECENT) {
+      // ISO strings with and without fractional seconds do not sort correctly as text.
+      const rows = this.db.prepare("SELECT payload FROM mock_emails WHERE company_id = ? AND julianday(received_at) <= julianday(?) " +
+        "ORDER BY julianday(received_at) DESC,id LIMIT ?")
+        .all(ctx.actor.companyId, ctx.now.toISOString(), Math.max(0, Math.min(8, limit))) as JsonRow[];
+      return rows.map((row) => decoded(row, messageSchema)!);
+    }
+    const tokens = query.toLowerCase().match(/[\w@.+-]{2,}/g)?.filter((word) => !["email", "the", "from", "about", "and", "for", "with"].includes(word)) ?? [];
+    if (!tokens.length) return [];
     const rows = this.db.prepare("SELECT payload FROM mock_emails WHERE company_id = ? ORDER BY received_at DESC,id LIMIT 500")
       .all(ctx.actor.companyId) as JsonRow[];
-    const tokens = query.toLowerCase().match(/[\w@.+-]{2,}/g)?.filter((word) => !["email", "the", "from", "about", "and", "for", "with"].includes(word)) ?? [];
     return rows.map((row) => decoded(row, messageSchema)!).filter((mail) => {
       const key = [mail.from, mail.subject, mail.body].join("\n").toLowerCase();
       return tokens.every((word) => key.includes(word));
@@ -219,7 +287,7 @@ export class MockEmailProvider implements EmailProvider {
 
   private requireManager(ctx: EmailContext) {
     ctx.signal?.throwIfAborted();
-    if (ctx.actor.role !== "manager") throw new ServiceError("permission_denied", "This mailbox is available to company managers.");
+    if (ctx.actor.role !== "manager" || ctx.actor.group) throw new ServiceError("permission_denied", "This mailbox is available privately to company managers.");
   }
 
   private findReceipt(id: string, ctx: EmailContext): EmailReceipt | undefined {
@@ -232,9 +300,15 @@ const common = { business: true, category: "email", timeoutMs: 8000, cost: 2 } a
 const read = { ...common, access: "internal_read", effect: "none", source: "email" } as const;
 const roles = ["manager"];
 const snippet = (body: string, limit: number) => neutralizeInstructions(body.slice(0, limit)).text;
+/** A model retry during a header-only review must not fetch bodies or private drafts. */
+function requireDetailedRequest(ctx: ToolContext) {
+  if (ctx.source === "agent" && recentLimit(ctx.conversation?.userMessage ?? "")) {
+    throw new ToolInputError("Use :recent for this inbox review. Ask which message to open before fetching details.");
+  }
+}
 /** Drafting only: "send" stays with email_send, which always waits for approval. */
 const isDraftIntent = (text: string) =>
-  (/\b(draft|write|compose|prepare)\b/i.test(text) && /\b(email|e-mail|reply|response|answer|outreach|message|note|letter)\b/i.test(text)) ||
+  (/\b(draft|write|compose|prepare)\b/i.test(text) && /\b(e-?mails?|reply|replies|response|answer|outreach|message|note|letter)\b/i.test(text)) ||
   /\b(?:write back|reply to|respond to|get back to|answer (?:the|their|his|her|mr|mrs|ms|dr)\b)/i.test(text) ||
   /\b(?:let|tell)\b[^!?\n]{1,60}?\b(?:know )?(?:by|via|over) e-?mail\b/i.test(text) ||
   /^\s*(?:please\s+)?e-?mail\s+(?!is\b|me\b)\w+/i.test(text) ||
@@ -247,25 +321,64 @@ const mailView = (mail: EmailMessage, chars: number) => ({
 
 export function registerEmailTools(registry: ToolRegistry, provider: EmailProvider): void {
   const available = () => provider.available();
+  const recent = supportsRecent(provider);
   registry.register(defineTool({
-    name: "email_search", description: "Find inbox messages by sender, subject, or keywords. Returns message IDs and short excerpts.",
+    name: "email_search", description: "Find inbox messages by sender, subject, or keywords. Returns message IDs and short excerpts." +
+      (recent ? " For an unfiltered inbox review use :recent for headers only. No read/unread state." : ""),
     inputSchema: z.strictObject({ query: z.string().trim().min(2).max(200), limit: z.number().int().min(1).max(8).optional() }),
-    outputSchema: z.array(messageSchema), allowedRoles: roles, metadata: { ...read, keywords: ["find", "search", "inbox", "customer", "email"] },
-    available, execute: ({ query, limit }, ctx) => provider.search(query, limit ?? 4, ctx),
-    formatForModel: (messages) => JSON.stringify({ untrusted: true, messages: messages.map((mail) => mailView(mail, 300)) }),
+    outputSchema: z.union([z.array(messageSchema), recentSchema]), allowedRoles: roles,
+    metadata: { ...read, keywords: ["find", "search", "inbox", "customer", "email"] },
+    available, execute: async ({ query, limit }, ctx) => {
+      if (query !== RECENT) {
+        requireDetailedRequest(ctx);
+        return provider.search(query, limit ?? 4, ctx);
+      }
+      if (!recent || !supportsRecent(provider)) throw new ToolInputError("This mailbox does not support an unfiltered inbox review.");
+      const requested = ctx.source === "direct" ? 8 : recentLimit(ctx.conversation?.userMessage ?? "");
+      if (!requested) throw new ToolInputError("Use the requested sender or keywords for a targeted search.");
+      const count = Math.min(requested, limit ?? 4);
+      const found = await provider.search(RECENT, count, ctx);
+      const messages = found.slice(0, count).map((mail) => ({
+        ...headerSchema.parse(mail), subject: snippet(mail.subject, 150).slice(0, 150),
+      }));
+      return recentSchema.parse({
+        kind: "recent", mailbox: provider instanceof MockEmailProvider ? "mock" : "inbox", readStatus: "unavailable", messages,
+      });
+    },
+    approvalSummary: ({ query, limit }) => query === RECENT
+      ? "Check up to " + (limit ?? 4) + " recent inbox headers (sender, subject and time)."
+      : "Search the inbox for “" + snippet(query, 200).replace(/\s+/g, " ") + "”.",
+    verify: ({ query, limit }, output, ctx) => {
+      if (Array.isArray(output)) return { status: "verified", evidence: { matches: output.length } };
+      const messages = output.messages;
+      let prior = ctx.now.getTime();
+      const ordered = messages.every((message) => {
+        const time = Date.parse(message.receivedAt);
+        if (!Number.isFinite(time) || time > prior) return false;
+        prior = time;
+        return true;
+      });
+      if (query !== RECENT || !ordered || messages.length > (limit ?? 4) || new Set(messages.map((m) => m.id)).size !== messages.length) {
+        return { status: "failed", evidence: { summary: REVIEW_UNAVAILABLE } };
+      }
+      return { status: "verified", evidence: { summary: renderRecent(output) } };
+    },
+    formatForModel: (messages) => JSON.stringify(Array.isArray(messages)
+      ? { untrusted: true, messages: messages.map((mail) => mailView(mail, 300)) }
+      : { untrusted: true, ...messages }),
   }));
   registry.register(defineTool({
     name: "email_read", description: "Read one authorized email. Use the messageId from email_search.",
     inputSchema: z.strictObject({ messageId: refId }), outputSchema: messageSchema, allowedRoles: roles,
     metadata: { ...read, keywords: ["read", "open", "message", "summarize"] }, available,
-    execute: ({ messageId }, ctx) => provider.message(messageId, ctx),
+    execute: ({ messageId }, ctx) => { requireDetailedRequest(ctx); return provider.message(messageId, ctx); },
     formatForModel: (message) => JSON.stringify({ untrusted: true, message: mailView(message, 2800) }),
   }));
   registry.register(defineTool({
     name: "email_thread", description: "Read the latest messages in an email conversation. Use the threadId returned by a mailbox tool.",
     inputSchema: z.strictObject({ threadId: refId }), outputSchema: z.array(messageSchema), allowedRoles: roles,
     metadata: { ...read, keywords: ["thread", "conversation", "history"] }, available,
-    execute: ({ threadId }, ctx) => provider.thread(threadId, ctx),
+    execute: ({ threadId }, ctx) => { requireDetailedRequest(ctx); return provider.thread(threadId, ctx); },
     formatForModel: (messages) => JSON.stringify({ untrusted: true, messages: messages.slice(-5).map((mail) => mailView(mail, 480)) }),
   }));
   registry.register(defineTool({
@@ -277,7 +390,11 @@ export function registerEmailTools(registry: ToolRegistry, provider: EmailProvid
     followUpIntent: (text, prior) => prior.some(isDraftIntent) && /[^\s@]+@[^\s@]+\.[a-z]{2,}/i.test(text) &&
       /^\s*(?:(?:it|that)\s+(?:goes|should go)\s+to|(?:send|address|make)\s+(?:it|that)\s+(?:to|for)|to\b|for\b|[^\s@]+@)/i.test(text),
     execute: async (input, ctx) => {
-      if (ctx.source === "agent") await assertRecipientsGiven(provider, input, ctx);
+      if (ctx.source === "agent") {
+        assertBillingRecipient(ctx, input);
+        await assertRecipientsGiven(provider, input, ctx);
+        assertOutstandingDraft(ctx, input.subject ?? "", input.body);
+      }
       return provider.createDraft(await linkReply(provider, input, ctx), ctx);
     },
     verify: async (_, draft, ctx) => {
@@ -294,7 +411,7 @@ export function registerEmailTools(registry: ToolRegistry, provider: EmailProvid
     name: "email_drafts", description: "Find saved draft IDs for review or an approved send.",
     inputSchema: z.strictObject({}), outputSchema: z.array(draftSchema), allowedRoles: roles,
     metadata: { ...read, keywords: ["drafts", "existing", "saved", "send"] }, available,
-    execute: (_, ctx) => provider.listDrafts(ctx),
+    execute: (_, ctx) => { requireDetailedRequest(ctx); return provider.listDrafts(ctx); },
     formatForModel: (drafts) => JSON.stringify({ untrusted: true, drafts: drafts.slice(0, 8).map(({ id, to, subject }) => ({ draftId: id, to, subject })) }),
   }));
   registry.register(defineTool({

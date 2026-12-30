@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { SolverProblem } from "../../adapters/scheduling";
-import type { ScheduleDraft, ScheduleRequest, ScheduleResult, ServiceContext } from "../../contracts";
+import type { ScheduleDraft, ScheduleRequest, ScheduleResult, ServiceContext, ShiftSwapRequest } from "../../contracts";
 import { ServiceError } from "../../contracts/errors";
 import type { SolverAssignment } from "../../contracts/schedulingSchemas";
 import type { DB } from "../db";
@@ -9,6 +9,7 @@ export interface DraftSource {
   request: ScheduleRequest;
   problem: SolverProblem;
   assignments: SolverAssignment[];
+  swap?: { parentDraftId: number; requestedBy: string };
 }
 
 interface Row {
@@ -23,7 +24,7 @@ interface Row {
 
 interface DraftKey { key: string; hash: string }
 
-export function draftKey(ctx: ServiceContext, request: ScheduleRequest): DraftKey | undefined {
+export function draftKey(ctx: ServiceContext, request: ScheduleRequest | { swap: ShiftSwapRequest; requestedBy: string }): DraftKey | undefined {
   const hash = createHash("sha256").update(JSON.stringify(request)).digest("hex");
   if (ctx.idempotencyKey) return { key: `explicit:${ctx.idempotencyKey}`, hash };
   if (ctx.requestId) return { key: `request:${ctx.requestId}:${hash}`, hash };

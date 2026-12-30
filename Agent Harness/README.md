@@ -1,10 +1,8 @@
 # Agent Harness
 
-**A local, company-scoped assistant for small businesses, built around a 4B model that runs on a laptop.** Qwen 3.5 4B (via Ollama) chooses tools and writes replies. Everything that has to be right is done by deterministic code: who you are, what you may do, what the company's facts are, what was saved, and what the schedule is.
+Along supports staff messaging through [Photon](docs/imessage-channel.md), [Telegram](docs/telegram.md) and [GREEN-API](docs/whatsapp.md). Use Claude or local Qwen with Ollama. Start with the [small service business example](examples/service-business/README.md) and [pilot guide, costs and evaluation results](docs/agent-reliability.md).
 
-It ships with a React **Playground** for testing every part of the harness, an in-browser **iMessage studio**, a dedicated **Photon manager API** for texting it from a real iPhone, and a standalone **CP-SAT scheduling service** in Python.
-
-> **On this branch (`business_integrations`):** document generation, file understanding, spreadsheets, a mock mailbox and a restricted browser, all routed through a single validated, approval-gated tool pipeline. They're [off by default](#business-integrations).
+See [memory and visibility](docs/memory.md), [staff bookings](docs/staff-bookings.md), [availability](docs/staff-availability.md), [shift swaps](docs/shift-swaps.md) and [optional business tools](docs/business-integrations.md).
 
 ## Contents
 

@@ -45,6 +45,7 @@ export function registerExternalTools(
   services: Services,
   config: AppConfig,
   overrides: ExternalOverrides = {},
+  timezoneOf?: (companyId: string) => Promise<string>,
 ): { web: boolean; registered: string[] } {
   const ext = config.external;
   const tools: ToolDefinition[] = [createCalculatorTool()];
@@ -53,6 +54,8 @@ export function registerExternalTools(
     scheduling: services.scheduling,
     tickets: services.tickets,
     defaultTimezone: config.defaultTimezone,
+    timezoneOf,
+    canRead: (name, ctx) => registry.allowsWithoutApproval(name, ctx.actor, ctx.sessionId),
   }));
 
   const provider = overrides.searchProvider ??

@@ -1,6 +1,6 @@
 import { ServiceError } from "../../contracts/errors";
 import { MAX_INTAKE_CONSTRAINTS, MAX_INTAKE_MESSAGES } from "./limits";
-import { extractWithRules } from "./rules";
+import { exceedsIntakeLimit, extractWithRules } from "./rules";
 import { toScheduleRequest } from "./request";
 import { normalizeMessages, parseThread } from "./transcript";
 import type {
@@ -50,6 +50,9 @@ function forwardedSpeaker(name: string, ctx: IntakeContext): boolean {
 
 const PARSE_FAILURE_RE = /not before end|was not stated|no day was given|no time window|no day or time window/;
 
+const tooManyStatements = () => new ServiceError("invalid_input",
+  `Use a smaller date range or thread with at most ${MAX_INTAKE_CONSTRAINTS} scheduling statements.`);
+
 const candidateKey = (c: RawCandidate) =>
   [c.messageIndex, c.kind, c.employeeRef.trim().toLowerCase(), c.date ?? "", c.weekday ?? "", c.relativeDay ?? "", c.start ?? "", c.end ?? ""].join("|");
 
@@ -58,11 +61,18 @@ export async function runIntake(
   ctx: IntakeContext,
   modelExtractor?: ModelExtractor,
 ): Promise<IntakeResult> {
+  return (await readIntake(input, ctx, modelExtractor)).result;
+}
+
+/** A firm "I can work Fridays" can withdraw a prior absence without adding a new
+ * solver constraint. Let staff acknowledgements and memory see that same reading. */
+export async function readIntake(input: IntakeInput, ctx: IntakeContext, modelExtractor?: ModelExtractor) {
   const messages = intakeMessages(input, ctx);
   if (messages.length > MAX_INTAKE_MESSAGES) {
     throw new ServiceError("invalid_input", `Use at most ${MAX_INTAKE_MESSAGES} messages per schedule analysis.`);
   }
   const rules = extractWithRules(messages, ctx);
+  if (exceedsIntakeLimit(rules)) throw tooManyStatements();
   const model: IntakeResult["model"] = { used: false, messagesSent: 0 };
   let modelCandidates: RawCandidate[] = [];
 
@@ -93,15 +103,14 @@ export async function runIntake(
   // Reconcile both rule and model proposals in message order. A correction near
   // the end of a thread must be able to withdraw an absence found by the model.
   const reconciled = modelCandidates.length ? extractWithRules(messages, ctx, modelCandidates) : rules;
+  if (reconciled !== rules && exceedsIntakeLimit(reconciled)) throw tooManyStatements();
   const candidates = reconciled.candidates;
   const constraints = validateCandidates(candidates, messages, ctx);
-  if (constraints.length > MAX_INTAKE_CONSTRAINTS) {
-    throw new ServiceError("invalid_input", `Use a smaller date range or thread with at most ${MAX_INTAKE_CONSTRAINTS} scheduling statements.`);
-  }
+  if (constraints.length > MAX_INTAKE_CONSTRAINTS) throw tooManyStatements();
   const withCandidates = new Set([...candidates.map((c) => c.messageIndex), ...reconciled.cancelledMessageIndexes]);
   const uncovered = new Set(uncoveredMessages.map((m) => m.index));
 
-  return {
+  const result: IntakeResult = {
     mode: input.mode,
     messages,
     period: ctx.period,
@@ -111,4 +120,5 @@ export async function runIntake(
     request: toScheduleRequest(constraints, ctx.period),
     model,
   };
+  return { result, releases: reconciled.releases };
 }

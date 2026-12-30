@@ -1,0 +1,308 @@
+import { setTimeout as wait } from "node:timers/promises";
+import type { HarnessOutbox, OutboxMessage, OutboxResult } from "./harness.ts";
+import { addressedText, SendRateLimitError, type IncomingMessage, type Log, type MessagingProvider, type SendResult } from "./messaging.ts";
+import { runOutbox } from "./outbox.ts";
+import { TELEGRAM_BATCH_SIZE, TelegramError, type TelegramAccount, type TelegramTarget, type TelegramTransport } from "./telegramApi.ts";
+import type { TelegramInbound, TelegramMembership, TelegramStore } from "./telegramStore.ts";
+
+interface TelegramOptions {
+  contacts: ReadonlyMap<string, string>;
+  groupIds: ReadonlySet<string>;
+  wakeWord: string;
+  outbox?: HarnessOutbox;
+  outboxEveryMs?: number;
+}
+
+const object = (v: unknown): Record<string, unknown> => v && typeof v === "object" ? v as Record<string, unknown> : {};
+const positive = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) > 0;
+
+function memberState(member: Record<string, unknown>): boolean | undefined {
+  switch (member.status) {
+    case "left": case "kicked": return false;
+    case "creator": case "administrator": case "member": return true;
+    case "restricted": return typeof member.is_member === "boolean" ? member.is_member : undefined;
+  }
+}
+
+/** Only changes to this bot's membership can revoke the bot's own access. */
+function membership(raw: unknown, bot: TelegramAccount, opts: TelegramOptions): TelegramMembership {
+  if (!raw) return {};
+  const change = object(raw), chat = object(change.chat), member = object(change.new_chat_member);
+  const user = object(member.user);
+  const active = memberState(member);
+  if (user.is_bot !== true || String(user.id) !== bot.id || active === undefined) return {};
+  const chatId = String(chat.id);
+  if (chat.type === "private" && positive(chat.id) && !active) {
+    const account = opts.contacts.get(chatId);
+    if (!account) return {};
+    return { blocked: { userId: chatId, account, date: positive(change.date) ? change.date * 1000 : undefined } };
+  }
+  if ((chat.type === "group" || chat.type === "supergroup") && !chat.is_direct_messages &&
+      opts.groupIds.has(chatId) && positive(change.date)) {
+    return { group: { chatId, member: active, wasMember: memberState(object(change.old_chat_member)), date: change.date * 1000 } };
+  }
+  return {};
+}
+
+function commandOrText(raw: string, bot: TelegramAccount, wake: string, group: boolean, reply: boolean) {
+  const names = [bot.username, ...(bot.aliases ?? [])];
+  const command = /^\/(\w+)(?:@(\w+))?(?:\s+([\s\S]*))?$/i.exec(raw);
+  if (command) {
+    if (command[2] && !names.some(name => command[2].toLowerCase() === name.toLowerCase())) return;
+    const args = command[3] ?? "";
+    switch (command[1].toLowerCase()) {
+      case "start": return group ? addressedText("/help", wake) : "/start";
+      case "stop": return group ? undefined : "/stop";
+      case "help": return group ? addressedText("/help", wake) : "/help";
+      case "along": case "ask": return group ? addressedText(args || "/help", wake) : args || "/help";
+      case "remind": return group ? addressedText("remind " + args, wake) : "remind " + args;
+      case "tasks": return group ? addressedText("show my tasks", wake) : "show my tasks";
+      default: return;
+    }
+  }
+  if (!group) return raw;
+  // Telegram usernames consist of ASCII letters, digits and underscores. Match the full name.
+  const mention = new RegExp("(?<![\\p{L}\\p{N}_@.])@(?:" + names.join("|") + ")(?![\\p{L}\\p{N}_])", "giu");
+  const text = raw.replace(mention, () => "@" + wake);
+  return reply ? addressedText(text, wake) : text;
+}
+
+/** Apply the same sender and chat checks to onboarding commands and staff traffic. */
+function telegramSource(raw: unknown, bot: TelegramAccount) {
+  const m = object(raw), from = object(m.from), chat = object(m.chat);
+  if (!positive(from.id) || from.is_bot !== false || String(from.id) === bot.id || !positive(m.message_id) ||
+      !positive(m.date) || m.sender_chat || m.forward_origin || m.is_automatic_forward || m.via_bot ||
+      m.guest_query_id || m.sender_business_bot || m.is_from_offline || m.ephemeral_message_id ||
+      m.edit_date || m.business_connection_id || typeof m.text !== "string" || !m.text.trim()) return;
+  const userId = String(from.id);
+  if (!Number.isSafeInteger(chat.id)) return;
+  const chatId = String(chat.id);
+  const group = chat.type === "group" || chat.type === "supergroup";
+  if (chat.is_direct_messages || m.direct_messages_topic) return;
+  if (group ? Number(chat.id) >= 0 : chat.type !== "private" || chatId !== userId) return;
+  const topicId = m.is_topic_message ? m.message_thread_id : undefined;
+  if (m.is_topic_message && !positive(topicId)) return;
+  const date = new Date(m.date * 1000);
+  if (!Number.isFinite(date.getTime())) return;
+  return { m, group, chatId, userId, topicId, date, text: m.text.trim() };
+}
+
+/** Operator lookup only. Never links an account or grants group access. */
+export function readTelegramSetupId(raw: unknown, bot: TelegramAccount) {
+  const src = telegramSource(raw, bot);
+  if (!src) return;
+  const text = src.text.toLowerCase();
+  if (text !== "/id" && ![bot.username, ...(bot.aliases ?? [])].some(name => text === "/id@" + name.toLowerCase())) return;
+  return { userId: src.userId, groupId: src.group ? src.chatId : undefined };
+}
+
+/** Only new text messages written by known people. Never act as the author of a forwarded post. */
+export function readTelegramMessage(raw: unknown, bot: TelegramAccount, opts: TelegramOptions): TelegramInbound | undefined {
+  const src = telegramSource(raw, bot);
+  if (!src) return;
+  const { m, group, chatId, userId, topicId, date } = src;
+  const account = opts.contacts.get(userId);
+  if (!account || (group && !opts.groupIds.has(chatId))) return;
+  const reply = String(object(object(m.reply_to_message).from).id) === bot.id;
+  const text = commandOrText(src.text, bot, opts.wakeWord, group, reply);
+  if (!text || text.length > 4096) return;
+  const topic = positive(topicId) ? topicId : undefined;
+  const conversationId = `telegram:${bot.id}:${chatId}${topic ? ":topic:" + topic : ""}`;
+  return {
+    chatId, userId, account, ...(topic ? { topicId: topic } : {}),
+    message: {
+      provider: "telegram", senderId: "tg:" + userId, text, conversationId, messageId: chatId + ":" + m.message_id,
+      timestamp: date.toISOString(), direction: "inbound", chatType: group ? "group" : "dm",
+    },
+  };
+}
+
+function failure(error: unknown): Exclude<OutboxResult, "accepted"> {
+  if (error instanceof TelegramError) {
+    if (error.code === 429) return "retry";
+    if (error.code >= 400 && error.code < 500 && error.code !== 408) return "failed";
+  }
+  // A lost HTTP response can mean the message reached Telegram. Do not blindly send it again.
+  return "uncertain";
+}
+
+export class TelegramMessagingProvider implements MessagingProvider {
+  private readonly api: TelegramTransport;
+  private readonly store: TelegramStore;
+  private readonly options: TelegramOptions;
+  private readonly log: Log;
+  private handler?: (incoming: IncomingMessage) => void;
+
+  constructor(api: TelegramTransport, store: TelegramStore, options: TelegramOptions, log: Log) {
+    this.api = api;
+    this.store = store;
+    this.options = options;
+    this.log = log;
+  }
+
+  onMessage(handler: (incoming: IncomingMessage) => void): void {
+    this.handler = handler;
+  }
+
+  async start(signal: AbortSignal) {
+    if (!this.handler) throw new Error("Register a handler before starting Telegram.");
+    let bot: TelegramAccount | undefined;
+    let retryMs = 1000;
+    let caughtUp = false, started = false;
+    const available = () => caughtUp && !signal.aborted;
+    const pending = this.store.unfinished();
+    let stopOutbox: (() => Promise<void>) | undefined;
+    try {
+      while (!signal.aborted) {
+        try {
+          if (!bot) {
+            const connected = await this.api.connect(signal);
+            this.store.bindContacts(this.options.contacts, connected.connectedAt, {
+              botId: connected.id, groupIds: this.options.groupIds,
+            });
+            bot = connected;
+          }
+          const start = Date.now();
+          const updates = await this.api.updates(this.store.offset(), signal, !caughtUp);
+          // Apply subscriptions for the whole backlog before replaying pending DMs
+          // or sending proactive messages. The user could have stopped while offline.
+          for (const update of updates.sort((a, b) => a.update_id - b.update_id)) {
+            if (signal.aborted) return;
+            const item = this.store.inCurrentRoom(readTelegramMessage(update.message, bot, this.options));
+            const change = membership(update.my_chat_member, bot, this.options);
+            if (this.store.accept(bot.id, update.update_id, item, change) && item) pending.push(item);
+          }
+          retryMs = 1000;
+          caughtUp = updates.length < TELEGRAM_BATCH_SIZE;
+          if (!caughtUp) continue;
+          if (signal.aborted) return;
+          if (pending.length) {
+            const ready = this.store.readyUsers(this.options.contacts);
+            for (const item of pending) this.deliver(item, bot, signal, ready);
+            pending.length = 0;
+          }
+          if (!started) {
+            started = true;
+            this.log("Telegram connected. Listening for staff texts.");
+            if (this.options.groupIds.size && !bot.seesGroups) {
+              this.log("Group privacy is enabled. Use /along@" + bot.username + " or reply to the bot. Passive questions may be hidden.");
+            }
+            if (this.options.groupIds.size && bot.canJoinGroups === false) {
+              this.log("Telegram group joins are disabled. Enable groups in BotFather before adding the bot to staff chats.");
+            }
+            if (bot.privateTopics) {
+              this.log("Private topic replies stay in their thread. /stop covers all private topics for this bot.");
+            }
+            if (this.options.outbox) {
+              const connected = bot;
+              stopOutbox = runOutbox({
+                outbox: this.options.outbox, receipts: this.store.receipts, everyMs: this.options.outboxEveryMs,
+                ready: available, send: (m, s) => this.sendOutbox(m, connected, s, available),
+              }, signal, this.log);
+            }
+          }
+          if (!updates.length && Date.now() - start < 1000) await wait(1000, undefined, { signal });
+        } catch (error) {
+          caughtUp = false;
+          if (signal.aborted) return;
+          if (error instanceof TelegramError && [401, 404, 409].includes(error.code)) throw error;
+          const delay = Math.max(retryMs, error instanceof TelegramError ? error.retryAfterMs : 0);
+          this.log("Telegram polling interrupted. Retrying in " + Math.ceil(delay / 1000) + " seconds.");
+          await wait(delay, undefined, { signal }).catch(() => {});
+          retryMs = Math.min(30_000, retryMs * 2);
+        }
+      }
+    } finally {
+      await stopOutbox?.();
+    }
+  }
+
+  private deliver(item: TelegramInbound, bot: TelegramAccount, signal: AbortSignal, ready: readonly string[]) {
+    const { message, account, userId, chatId, topicId } = item;
+    const group = message.chatType === "group";
+    const inRoom = () => this.options.groupIds.has(chatId) && this.store.receipts.groupLine(message.conversationId) === bot.id;
+    const isCurrent = () => this.store.currentBinding(item) && account === this.options.contacts.get(userId) &&
+      message.conversationId.startsWith("telegram:" + bot.id + ":") && (group ? inRoom() : chatId === userId);
+    if (!isCurrent()) {
+      this.store.finished(message);
+      return;
+    }
+    const target = { chatId, topicId };
+    const noteBlock = (error: unknown, subscription: string | undefined) => {
+      // A delayed failure from the old subscription cannot revoke a later /start.
+      if (subscription !== undefined && error instanceof TelegramError && error.code === 403 &&
+          isCurrent() && this.store.subscription(userId, account) === subscription) this.store.revoke(userId);
+    };
+    this.handler!({
+      message: { ...message, telegramReady: ready },
+      isCurrent,
+      retryPending: true,
+      canSend: () => !signal.aborted,
+      done: () => { if (!signal.aborted) this.store.finished(message); },
+      send: async (text): Promise<SendResult> => {
+        const subscription = group ? undefined : this.store.subscription(userId, account);
+        try {
+          // One reply receipt covers one Bot API send. Use a file for long private answers.
+          const long = text.length > 4096;
+          const content = !long ? text : group ? text.slice(0, 3950) + "\n… Ask in a DM for the full answer."
+            : { name: "along-reply.txt", mimeType: "text/plain", bytes: Buffer.from(text) };
+          if (!isCurrent()) return { status: "failed" };
+          const sent = await this.api.send(target, content, signal, isCurrent);
+          return { status: "accepted", message: {
+            ...message, direction: "outbound", senderId: "tg:" + bot.id, text,
+            timestamp: sent.date, messageId: chatId + ":" + sent.id,
+          } };
+        } catch (error) {
+          if (error instanceof TelegramError && error.code === 429) throw new SendRateLimitError(error.retryAfterMs);
+          noteBlock(error, subscription);
+          return { status: failure(error) === "uncertain" ? "uncertain" : "failed" };
+        }
+      },
+      ...(!group ? { sendFile: async (file) => {
+        const subscription = this.store.subscription(userId, account);
+        try {
+          await this.api.send(target, file, signal, () => !signal.aborted && isCurrent());
+          return "accepted";
+        } catch (error) {
+          noteBlock(error, subscription);
+          return failure(error) === "uncertain" ? "uncertain" : "failed";
+        }
+      } } : {}),
+    });
+  }
+
+  private async sendOutbox(m: OutboxMessage, bot: TelegramAccount, signal: AbortSignal, available: () => boolean): Promise<OutboxResult> {
+    let target: TelegramTarget;
+    let permitted: (() => boolean) | undefined;
+    if (m.toTelegramUserId) {
+      const id = m.toTelegramUserId;
+      const account = this.options.contacts.get(id);
+      if (!account) return "failed";
+      const subscription = this.store.subscription(id, account);
+      if (subscription === undefined) return "failed";
+      permitted = () => account === this.options.contacts.get(id) && this.store.subscription(id, account) === subscription;
+      target = { chatId: id };
+    } else {
+      const room = m.toConversation ?? "";
+      const dest = /^telegram:(\d+):(-[1-9]\d*)(?::membership:\d+)?(?::topic:([1-9]\d*))?$/.exec(room);
+      if (!dest || dest[1] !== bot.id || !this.options.groupIds.has(dest[2]) || this.store.receipts.groupLine(room) !== bot.id) return "failed";
+      permitted = () => this.options.groupIds.has(dest[2]) && this.store.receipts.groupLine(room) === bot.id;
+      target = { chatId: dest[2], ...(dest[3] ? { topicId: Number(dest[3]) } : {}) };
+    }
+    let paused = false;
+    try {
+      await this.api.send(target, m.text, signal, () => {
+        // A connection loss while waiting for a rate limit may hide a new /stop.
+        if (!available()) { paused = true; return false; }
+        return !permitted || permitted();
+      });
+      return "accepted";
+    } catch (error) {
+      if (paused) return "retry";
+      if (m.toTelegramUserId && error instanceof TelegramError && error.code === 403 && permitted?.()) {
+        this.store.revoke(m.toTelegramUserId);
+      }
+      return failure(error);
+    }
+  }
+}

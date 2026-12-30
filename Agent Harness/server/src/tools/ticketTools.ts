@@ -1,10 +1,13 @@
 import { z } from "zod";
-import type { CompanyProfileService, EmployeeDirectory, ServiceContext, Ticket, TicketService } from "../contracts";
+import type { CompanyProfileService, Employee, EmployeeDirectory, ServiceContext, Ticket, TicketService } from "../contracts";
 import { createTicketResultSchema, createTicketSchema, listTicketsSchema, ticketSchema, updateTicketSchema } from "../contracts/schemas";
 import { can } from "../access/levels";
+import type { GroupStore } from "../channels/groups";
+import type { HarnessActor } from "../harness/types";
 import { defineTool, ToolError, ToolInputError, ToolPermissionError } from "../harness/toolRegistry";
 import type { ToolContext, ToolVerification } from "../harness/types";
 import { MANAGER_ROLE } from "../channels/classifyStaffText";
+import { assertStaffAssignee, assertStaffDetails, assertStaffUpdate, staffTicketRequest } from "../understanding/ticketIntent";
 import { addDays, dateInTimezone, fromMinutes, toMinutes, weekdayOf } from "../util/dates";
 import { resolveRelativeDate } from "../utility/dateTime";
 import { assertDueDateGrounded, assertTitleGrounded, serviceCtx } from "./common";
@@ -12,6 +15,8 @@ import { assertDueDateGrounded, assertTitleGrounded, serviceCtx } from "./common
 export { assertTitleGrounded } from "./common";
 
 export interface TicketToolDeps {
+  groups?: GroupStore;
+  canReadProfile?: (ctx: ToolContext) => boolean;
   tickets: TicketService;
   employees: EmployeeDirectory;
   companyProfile: CompanyProfileService;
@@ -19,10 +24,34 @@ export interface TicketToolDeps {
   timezoneOf: (companyId: string) => Promise<string>;
 }
 
+/** Consistent visibility across lists, duplicate receipts and due-date lookups. */
+export function canReadTicket(actor: HarnessActor, ticket: Ticket, groups?: GroupStore): boolean {
+  if (actor.companyId !== ticket.companyId) return false;
+  if (actor.group && !groups?.contains(actor, ticket)) return false;
+  return can(actor, "tasks.view_team") || ticket.assigneeEmployeeId === null ||
+    ticket.assigneeEmployeeId === actor.employeeId || ticket.createdBy === actor.userId;
+}
+
 const ticketPreview = ticketSchema.pick({ id: true, title: true, assignee: true, dueDate: true, dueTime: true, status: true, description: true })
   .partial({ description: true });
 
 export function createTicketTools(deps: TicketToolDeps) {
+  async function assignment(ctx: ToolContext, sctx: ServiceContext, text: string | undefined, name: string,
+    options: { update: boolean; problem: boolean }) {
+    const roster = await deps.employees.listEmployees(sctx);
+    const raw = text && ctx.actor.employeeId && /^(?:me|myself)$/i.test(name) ? ctx.actor.employeeId : name;
+    const group = !!ctx.actor.group || ctx.sessionId.startsWith("imessage:group:");
+    const who = await resolveAssignee(deps.employees, sctx, raw, roster, group);
+    if (text) assertStaffAssignee(text, who, roster, ctx, options);
+    if (!options.update && !can(ctx.actor, "tasks.assign_others") && who.assigneeEmployeeId && who.assigneeEmployeeId !== ctx.actor.employeeId) {
+      // Staff can add their own tasks or report a problem to a manager. Handing a coworker work needs a lead.
+      const manager = roster.find((e) => e.id === who.assigneeEmployeeId && MANAGER_ROLE.test(e.role ?? ""));
+      if (!manager && group) throw new ToolPermissionError("Only a lead or manager can assign a coworker a task.");
+      if (!manager) throw new ToolPermissionError(`Only a lead or manager can give ${who.assignee} a task. Offer to pass ${who.assignee} a message instead.`);
+    }
+    return who;
+  }
+
   const createTicket = defineTool({
     name: "create_ticket",
     description:
@@ -43,23 +72,26 @@ export function createTicketTools(deps: TicketToolDeps) {
       { label: "Unknown employee", input: { title: "Count register", assignee: "Zed" } },
     ],
     execute: async (input, ctx) => {
-      assertTitleGrounded(input.title, ctx);
+      const problem = PROBLEM_REPORT.test(ctx.conversation?.userMessage ?? "");
+      const text = staffTicketRequest(ctx, problem);
+      if (text && input.status && input.status !== "open") throw new ToolInputError("New tasks start open. Please confirm the task separately before changing its status.");
+      if (!text) assertTitleGrounded(input.title, ctx);
       assertDueDateGrounded(input.dueDate, ctx);
       const sctx = serviceCtx(ctx);
       const relative = await relativeToOperatingHours(deps, input.dueDate, ctx);
-      await assertNotPast(deps, ctx, relative?.dueDate ?? input.dueDate);
-      const who = await resolveAssignee(deps.employees, sctx, input.assignee);
-      // Staff can add their own tasks and report things to a role ("manager"); handing a coworker work needs a lead.
-      if (!can(ctx.actor, "tasks.assign_others") && who.assigneeEmployeeId && who.assigneeEmployeeId !== ctx.actor.employeeId) {
-        const manager = (await deps.employees.listEmployees(sctx)).find((e) => e.id === who.assigneeEmployeeId && MANAGER_ROLE.test(e.role ?? ""));
-        if (!manager) throw new ToolPermissionError(`Only a lead or manager can give ${who.assignee} a task. Offer to pass ${who.assignee} a message instead.`);
-      }
+      const today = await assertNotPast(deps, ctx, relative?.dueDate ?? input.dueDate);
+      if (text) assertStaffDetails(text, input, ctx, today, { problem, relativeHours: !!relative });
+      const who = await assignment(ctx, sctx, text, input.assignee, { update: false, problem });
       const result = await deps.tickets.createTicket(sctx, {
         ...input,
         ...relative,
         assignee: who.assignee,
         assigneeEmployeeId: who.assigneeEmployeeId,
       });
+      if (ctx.actor.group && !result.deduplicated) deps.groups?.share(ctx.actor.companyId, ctx.actor.group, result.ticket.id);
+      if (!canReadTicket(ctx.actor, result.ticket, deps.groups)) {
+        throw new ToolPermissionError("That task isn't visible in this conversation. Ask a manager privately.");
+      }
       return { ...result, assigneeResolution: who.resolution };
     },
     verify: (_input, result, ctx) => verifyTicket(deps.tickets, result.ticket, ctx,
@@ -87,13 +119,13 @@ export function createTicketTools(deps: TicketToolDeps) {
       { label: "Open tickets for manager", input: { status: "open", assignee: "manager" } },
     ],
     execute: async (input, ctx) => {
-      if (can(ctx.actor, "tasks.view_team")) {
+      if (!ctx.actor.group && can(ctx.actor, "tasks.view_team")) {
         const all = await deps.tickets.listTickets(serviceCtx(ctx), input);
         return { count: all.length, tickets: all };
       }
       // Staff see what is theirs, what they reported, and what is assigned to a role rather than a coworker.
       const tickets = (await deps.tickets.listTickets(serviceCtx(ctx), { ...input, limit: 100 }))
-        .filter((t) => t.assigneeEmployeeId === null || t.assigneeEmployeeId === ctx.actor.employeeId || t.createdBy === ctx.actor.userId)
+        .filter((t) => canReadTicket(ctx.actor, t, deps.groups))
         .slice(0, input.limit ?? 20);
       return { count: tickets.length, tickets };
     },
@@ -117,7 +149,9 @@ export function createTicketTools(deps: TicketToolDeps) {
       const sctx = serviceCtx(ctx);
       const current = await deps.tickets.getTicket(sctx, input.ticketId);
       // Tickets of other companies are indistinguishable from non-existent ones.
-      if (!current) throw new ToolError("not_found", `Ticket #${input.ticketId} does not exist for this company.`);
+      if (!current || (ctx.actor.group && !canReadTicket(ctx.actor, current, deps.groups))) {
+        throw new ToolError("not_found", `Ticket #${input.ticketId} was not found in this conversation.`);
+      }
       if (!can(ctx.actor, "tasks.edit_team")) {
         // Someone's own task for themselves is theirs to rename and re-date.
         const theirOwn = !!ctx.actor.employeeId && current.assigneeEmployeeId === ctx.actor.employeeId && current.createdBy === ctx.actor.userId;
@@ -134,12 +168,19 @@ export function createTicketTools(deps: TicketToolDeps) {
           );
         }
       }
-      if (input.title !== undefined && ctx.source === "agent") assertTitleGrounded(input.title, ctx);
+      const text = staffTicketRequest(ctx);
+      if (text) await assertStaffUpdate(text, input, current, async () => {
+        const tickets = await deps.tickets.listTickets(sctx, { limit: 100 });
+        if (tickets.length >= 100) throw new ToolInputError("Please include the task number.");
+        return tickets.filter((t) => canReadTicket(ctx.actor, t, deps.groups));
+      });
+      if (!text && input.title !== undefined && ctx.source === "agent") assertTitleGrounded(input.title, ctx);
       if (input.dueDate !== current.dueDate) assertDueDateGrounded(input.dueDate, ctx);
-      await assertNotPast(deps, ctx, input.dueDate);
+      const today = await assertNotPast(deps, ctx, input.dueDate);
+      if (text) assertStaffDetails(text, input, ctx, today, { current });
       let assignee: { assignee?: string; assigneeEmployeeId?: string | null } = {};
       if (input.assignee !== undefined) {
-        const who = await resolveAssignee(deps.employees, sctx, input.assignee);
+        const who = await assignment(ctx, sctx, text, input.assignee, { update: true, problem: false });
         assignee = { assignee: who.assignee, assigneeEmployeeId: who.assigneeEmployeeId };
       }
       const updated = await deps.tickets.updateTicket(sctx, { ...input, ...assignee });
@@ -177,6 +218,9 @@ async function relativeToOperatingHours(deps: TicketToolDeps, suggestedDate: str
   const text = ctx.conversation.userMessage;
   const offsets = [...text.matchAll(OPENING_OFFSET)];
   if (offsets.length === 0) return undefined;
+  if ((ctx.allowedTools && !ctx.allowedTools.includes("get_company_profile")) || deps.canReadProfile?.(ctx) === false) {
+    throw new ToolPermissionError("I can't look up opening hours here. Please give an exact deadline.");
+  }
   if (offsets.length > 1) throw new ToolInputError("Which opening or closing time should this task be due relative to?");
   const [, amount, unit, direction, event, shortEvent] = offsets[0];
   const count = /^half/i.test(amount) ? 0.5 : /^(?:an?|one)$/i.test(amount) ? 1 : Number(amount);
@@ -226,6 +270,7 @@ async function assertNotPast(deps: TicketToolDeps, ctx: ToolContext, dueDate: st
   if (dueDate < today) {
     throw new ToolInputError(`Due date ${dueDate} is in the past (today is ${today}). Ask the user for the correct date.`);
   }
+  return today;
 }
 
 /**
@@ -233,8 +278,8 @@ async function assertNotPast(deps: TicketToolDeps, ctx: ToolContext, dueDate: st
  * canonical name; a role -> the role; ambiguous / unknown -> error so the model
  * asks instead of guessing. Companies with no roster on file accept free text.
  */
-export async function resolveAssignee(directory: EmployeeDirectory, sctx: ServiceContext, raw: string) {
-  const roster = await directory.listEmployees(sctx);
+export async function resolveAssignee(directory: EmployeeDirectory, sctx: ServiceContext, raw: string, knownRoster?: Employee[], group = false) {
+  const roster = knownRoster ?? await directory.listEmployees(sctx);
   if (roster.length === 0) {
     return { assignee: raw, assigneeEmployeeId: null, resolution: "unresolved" as const };
   }
@@ -245,10 +290,12 @@ export async function resolveAssignee(directory: EmployeeDirectory, sctx: Servic
     case "role":
       return { assignee: match.role, assigneeEmployeeId: null, resolution: "role" as const };
     case "ambiguous":
+      if (group) throw new ToolInputError("More than one person matches. Please give the intended teammate's full name.");
       throw new ToolInputError(
         `"${raw}" matches more than one employee: ${match.candidates.map((c) => `${c.name} (${c.role ?? "staff"})`).join(", ")}. Ask the user which one.`,
       );
     case "not_found":
+      if (group) throw new ToolInputError("I couldn't match that assignee. Which teammate should do the task?");
       throw new ToolInputError(
         `Nobody named "${raw}" works at this company, and it is not a known role. ` +
           `Staff: ${roster.map((e) => `${e.name} (${e.role ?? "staff"})`).join(", ")}. Ask the user who should do it.`,
@@ -258,7 +305,7 @@ export async function resolveAssignee(directory: EmployeeDirectory, sctx: Servic
 
 /** A problem report ("the espresso machine is broken again"). */
 export const PROBLEM_REPORT =
-  /\b(broken|broke|leak(?:s|ing|y)?|jammed|not working|stopped working|won'?t (?:start|turn on|work)|ran out of|run out of|out of stock|we(?:'re| are) out of|spill(?:ed)?)\b/i;
+  /\b(broken|broke|leak(?:s|ing|y)?|jammed|not working|isn['’]?t working|doesn['’]?t work|stopped working|won['’]?t (?:start|turn on|work)|ran out of|run out of|out of stock|we(?:['’]re| are) out of|spill(?:ed)?)\b/i;
 /** A task finished ("fixed the espresso machine", "restocked the lids"). */
 export const TASK_RESOLVED = /\b(fixed|repaired|restocked|replaced|working again|took care of|all done|finished (?:the|cleaning|restocking|fixing))\b/i;
 

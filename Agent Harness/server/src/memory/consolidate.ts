@@ -13,15 +13,16 @@
  * rather than once a day like Instinct. Runs for one company never overlap.
  */
 import type { Actor, CompanyProfileService, EmployeeDirectory, ServiceContext } from "../contracts";
-import { classifyStaffText, MANAGER_ROLE } from "../channels/classifyStaffText";
-import { dateInTimezone, timeInTimezone, WEEKDAYS } from "../util/dates";
+import { classifyStaffText } from "../channels/classifyStaffText";
+import { addDays, dateInTimezone, timeInTimezone, WEEKDAYS, zonedToUtc } from "../util/dates";
 import {
   clip, extractFacts, extractManagerPreference, MANAGER_PREFERENCE_RECORD_PREFIX, managerPreferenceRecordId,
   PHOTON_MANAGER_CHANNEL, type FactCandidate,
 } from "./extract";
 import type { MemoryStore } from "./store";
 import type { TranscriptStore } from "./transcript";
-import { factSequence, type ConsolidationReport, type MemoryFact, type MemoryRecord, type TranscriptMessage } from "./types";
+import { factSequence, type ConsolidationReport, type Digest, type MemoryFact, type MemoryRecord, type TranscriptMessage } from "./types";
+import { bareRetraction, correctedBy, reconcile, supersede } from "./updates";
 
 const BATCH_SIZE = 5_000;
 
@@ -42,9 +43,9 @@ export class MemoryConsolidator {
   constructor(private readonly deps: ConsolidatorDeps) {}
 
   /** Run now. Concurrent calls for the same company wait for the current run, then run again. */
-  run(companyId: string): Promise<ConsolidationReport> {
+  run(companyId: string, opts: { rebuild?: boolean } = {}): Promise<ConsolidationReport> {
     const previous = this.running.get(companyId) ?? Promise.resolve(null);
-    const next = previous.catch(() => null).then(() => this.consolidate(companyId));
+    const next = previous.catch(() => null).then(() => this.consolidate(companyId, opts.rebuild ?? false));
     this.running.set(companyId, next);
     void next.finally(() => { if (this.running.get(companyId) === next) this.running.delete(companyId); }).catch(() => {});
     return next;
@@ -71,7 +72,7 @@ export class MemoryConsolidator {
     await this.running.get(companyId)?.catch(() => null);
   }
 
-  private async consolidate(companyId: string): Promise<ConsolidationReport> {
+  private async consolidate(companyId: string, rebuild: boolean): Promise<ConsolidationReport> {
     const { transcript, store } = this.deps;
     const now = this.deps.clock();
     const system: ServiceContext = { companyId, actor: { userId: "system:memory", role: "manager" } };
@@ -83,17 +84,26 @@ export class MemoryConsolidator {
       companyId, conversations: 0, messages: 0, recordsTouched: [], factsAdded: 0, factsSuperseded: 0,
       factsExpired: 0, factsRejected: 0, digestsWritten: 0, modelErrors: [],
     };
-    const records = new Map(store.listRecords(companyId).map((r) => [r.id, r]));
+    const records = new Map((rebuild ? [] : store.listRecords(companyId)).map((r) => [r.id, r]));
     const touched = new Set<string>();
+    const digests = new Map<string, Digest>();
+    const cursors = new Map<string, number>();
+    const localDay = new Intl.DateTimeFormat("en-CA", {
+      timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+    });
     const stamp = now.toISOString();
 
-    for (const { conv, fresh, firstBatch } of this.pendingBatches(companyId)) {
+    for (const { conv, fresh, firstBatch, afterSeq } of this.pendingBatches(companyId, rebuild)) {
       if (firstBatch) report.conversations++;
       report.messages += fresh.length;
 
+      const byDay = new Map<string, TranscriptMessage[]>();
       for (const m of fresh) {
+        const statedOn = localDay.format(new Date(m.sentAt));
+        const day = byDay.get(statedOn);
+        if (day) day.push(m);
+        else byDay.set(statedOn, [m]);
         if (m.senderKind !== "person") continue;
-        const statedOn = dateInTimezone(new Date(m.sentAt), timezone);
         if (m.channel === PHOTON_MANAGER_CHANNEL) {
           if (m.senderRole !== "manager" || m.chatType !== "dm" || m.audience !== "managers" || !m.senderUserId) continue;
           const preference = extractManagerPreference(m.text);
@@ -109,9 +119,9 @@ export class MemoryConsolidator {
           continue;
         }
         const speaker = roster.find((e) => e.id === m.employeeId);
-        const isManager = m.senderRole === "manager" || MANAGER_ROLE.test(speaker?.role ?? "");
-        const constraints = speaker
-          ? (await classifyStaffText({
+        const isManager = m.senderRole === "manager";
+        const reading = speaker
+          ? await classifyStaffText({
               text: m.text,
               sentAt: m.sentAt,
               actor: actorFor(m, companyId, isManager),
@@ -119,16 +129,17 @@ export class MemoryConsolidator {
               roster,
               timezone,
               now: new Date(m.sentAt),
-            })).constraints
-          : [];
+            })
+          : undefined;
+        // An oversized statement stays searchable, but cannot pin this company's cursor forever.
+        if (reading?.reviewOnly) { report.factsRejected++; continue; }
         const extraction = extractFacts({
-          text: m.text, speaker, speakerIsManager: isManager, constraints, roster,
-          today: statedOn,
+          text: m.text, speaker, speakerIsManager: isManager, roster, today: statedOn,
+          constraints: reading?.constraints.filter((c) => c.kind !== "available") ?? [],
+          releases: reading?.releases ?? [],
         });
-        const added: MemoryFact[] = [];
         extraction.facts.forEach((c, i) => {
           const record = upsertRecord(records, companyId, c, stamp);
-          if (record.facts.some((f) => f.status === "current" && norm(f.text) === norm(c.text) && f.audience === m.audience)) return;
           const fact: MemoryFact = {
             id: `f${m.seq}-${i}`,
             kind: c.kind,
@@ -138,63 +149,41 @@ export class MemoryConsolidator {
             audience: m.audience,
             status: "current",
             ...(c.validUntil ? { validUntil: c.validUntil } : {}),
-            source: { conversationId: m.conversationId, messageId: m.messageId, speaker: m.senderName, quote: clip(m.text, 220), seq: m.seq },
+            source: sourceOf(m),
           };
-          // A newer fact replaces an older one on the same subject and topic (same day/date or topic word).
-          for (const old of record.facts) {
-            // A correction is about the same topic as what it corrected, so a later statement replaces it too.
-            const sameTopic = old.kind === fact.kind || old.kind === "correction";
-            if (old.status !== "current" || !sameTopic || old.source.messageId === m.messageId) continue;
-            if (!overlaps(old.keys, fact.keys) || !sameScope(old, fact)) continue;
-            // Equipment: "fixed" replaces "broken" and a new "broken" replaces "fixed"; two reports both stand.
-            if (fact.kind === "operations" && resolves(old.text) === resolves(fact.text)) continue;
-            supersede(old, fact.id);
-            report.factsSuperseded++;
-          }
-          record.facts.push(fact);
+          const change = reconcile(record.facts, fact, extraction.correction, c.release);
+          if (!change) { report.factsRejected++; return; }
+          report.factsAdded += change.added;
+          report.factsSuperseded += change.superseded;
           record.updatedAt = stamp;
           if (speaker && record.id !== `person-${speaker.id}`) linkRecords(records, record.id, `person-${speaker.id}`);
           touched.add(record.id);
-          added.push(fact);
-          report.factsAdded++;
         });
 
-        if (extraction.correction) {
-          report.factsSuperseded += this.applyCorrection(records, m, extraction.correctionKeys, added, statedOn, stamp, touched);
+        if (extraction.correction && !extraction.facts.length) {
+          const corrected = this.applyCorrection(records, m, extraction.correctionKeys, statedOn, stamp, touched);
+          report.factsAdded += corrected;
+          report.factsSuperseded += corrected;
         }
       }
 
-      // Rewrite the digest for every day this batch touched (compaction of the raw transcript).
-      const throughSeq = fresh[fresh.length - 1].seq;
-      const days = new Set(fresh.map((m) => dateInTimezone(new Date(m.sentAt), timezone)));
-      if (days.size) {
-        const messagesByDay = new Map<string, TranscriptMessage[]>();
-        for (const message of transcript.list(companyId, conv.conversationId, { throughSeq, limit: BATCH_SIZE })) {
-          const day = dateInTimezone(new Date(message.sentAt), timezone);
-          if (!days.has(day)) continue;
-          const messages = messagesByDay.get(day);
-          if (messages) messages.push(message);
-          else messagesByDay.set(day, [message]);
-        }
-        const notable = new Set<string>();
-        for (const r of records.values()) for (const f of r.facts) if (f.source.conversationId === conv.conversationId) notable.add(f.source.messageId);
-        for (const [day, msgs] of messagesByDay) {
-          store.putDigest({
-            companyId,
-            conversationId: conv.conversationId,
-            date: day,
-            audience: conv.audience,
-            summary: digestOf(msgs, notable, timezone),
-            messageCount: msgs.length,
-            updatedAt: stamp,
-          });
-          report.digestsWritten++;
-        }
+      // A late arrival may touch a day a year back. Read only that local day before the cursor,
+      // including earlier pages of a busy day. The cursor batch size is not a transcript limit.
+      const notable = new Set<number>();
+      for (const r of records.values()) for (const f of r.facts) if (f.source.conversationId === conv.conversationId) notable.add(factSequence(f));
+      for (const [day, messages] of byDay) {
+        const prior = !afterSeq ? [] : transcript.list(companyId, conv.conversationId, {
+          throughSeq: afterSeq, limit: Number.MAX_SAFE_INTEGER,
+          from: zonedToUtc(day, "00:00", timezone).toISOString(),
+          before: zonedToUtc(addDays(day, 1), "00:00", timezone).toISOString(),
+        });
+        const all = [...prior, ...messages].sort((a, b) => a.sentAt.localeCompare(b.sentAt) || a.seq - b.seq);
+        digests.set(JSON.stringify([conv.conversationId, day]), {
+          companyId, conversationId: conv.conversationId, date: day, audience: conv.audience,
+          summary: digestOf(all, notable, timezone), messageCount: all.length, updatedAt: stamp,
+        });
       }
-      store.transaction(() => {
-        for (const id of touched) store.putRecord(records.get(id)!);
-        store.setCursor(companyId, conv.conversationId, throughSeq);
-      });
+      cursors.set(conv.conversationId, fresh[fresh.length - 1].seq);
     }
 
     // Forgetting: dated facts expire once their day has passed (they stay on the record as expired).
@@ -209,11 +198,19 @@ export class MemoryConsolidator {
       }
       if (changed) {
         r.updatedAt = stamp;
-        store.putRecord(r);
         touched.add(r.id);
       }
     }
+    // Never expose a half-written digest or wipe a good snapshot if extraction or a write fails.
+    // All awaits are above. Only synchronous SQLite writes happen inside the transaction.
+    store.transaction(() => {
+      if (rebuild) store.reset(companyId);
+      for (const id of touched) store.putRecord(records.get(id)!);
+      for (const digest of digests.values()) store.putDigest(digest);
+      for (const [conversationId, seq] of cursors) store.setCursor(companyId, conversationId, seq);
+    });
     report.recordsTouched = [...touched];
+    report.digestsWritten = digests.size;
     if (report.messages || report.factsExpired) {
       this.deps.log?.(`memory ${companyId}: ${report.messages} msgs → +${report.factsAdded} facts, ${report.factsSuperseded} superseded, ${report.factsExpired} expired, ${report.digestsWritten} digests`);
     }
@@ -221,15 +218,15 @@ export class MemoryConsolidator {
   }
 
   /** Page from oldest to newest through the snapshot taken when this run started. */
-  private *pendingBatches(companyId: string) {
+  private *pendingBatches(companyId: string, rebuild: boolean) {
     const { transcript, store } = this.deps;
     for (const conv of transcript.conversations(companyId)) {
-      let afterSeq = store.cursor(companyId, conv.conversationId);
+      let afterSeq = rebuild ? 0 : store.cursor(companyId, conv.conversationId);
       let firstBatch = true;
       while (afterSeq < conv.lastSeq) {
         const fresh = transcript.list(companyId, conv.conversationId, { afterSeq, throughSeq: conv.lastSeq, limit: BATCH_SIZE });
         if (!fresh.length) break;
-        yield { conv, fresh, firstBatch };
+        yield { conv, fresh, firstBatch, afterSeq };
         afterSeq = fresh[fresh.length - 1].seq;
         firstBatch = false;
       }
@@ -237,33 +234,29 @@ export class MemoryConsolidator {
   }
 
   /**
-   * "Actually I can do Saturday", "never mind": supersede what the speaker said before on that topic
-   * with a dated correction fact. With no topic words, the speaker's most recent fact is corrected.
+   * Bare retractions and topic-specific corrections without a new structured fact.
+   * Availability changes are reconciled separately using the intake parser's day and scope.
    */
   private applyCorrection(
-    records: Map<string, MemoryRecord>, m: TranscriptMessage, keys: string[], added: MemoryFact[],
+    records: Map<string, MemoryRecord>, m: TranscriptMessage, keys: string[],
     statedOn: string, stamp: string, touched: Set<string>,
   ): number {
-    const own = [...records.values()]
+    const previous = bareRetraction(m.text) ? this.deps.transcript.previousStatement(m) ?? -1 : undefined;
+    const targets = [...records.values()]
       .filter((r) => !r.id.startsWith(MANAGER_PREFERENCE_RECORD_PREFIX))
-      .flatMap((r) => r.facts.filter((f) => f.status === "current" && f.source.speaker === m.senderName && f.source.messageId !== m.messageId
-        && f.audience === m.audience).map((f) => ({ r, f })));
-    if (!own.length) return 0;
-    let targets = own.filter(({ f }) => overlaps(f.keys, keys));
-    if (!targets.length && !added.length) {
-      const latest = own.reduce((a, b) => (factSequence(b.f) > factSequence(a.f) ? b : a));
-      targets = [latest];
-    }
+      .flatMap((r) => r.facts.filter((f) => correctedBy(f, m, keys, statedOn, previous)).map((f) => ({ r, f })));
     for (const [i, { r, f }] of targets.entries()) {
       const correction: MemoryFact = {
         id: `f${m.seq}-c${i}`,
         kind: "correction",
+        correctedKind: f.correctedKind ?? f.kind,
+        ...(f.validUntil ? { validUntil: f.validUntil } : {}),
         text: `${m.senderName} corrected: ${clip(m.text, 200)}`,
         keys: unique([...f.keys, ...keys]),
         statedOn,
         audience: m.audience,
         status: "current",
-        source: { conversationId: m.conversationId, messageId: m.messageId, speaker: m.senderName, quote: clip(m.text, 220), seq: m.seq },
+        source: sourceOf(m),
       };
       supersede(f, correction.id);
       r.facts.push(correction);
@@ -282,9 +275,7 @@ function saveManagerPreference(
   const record = records.get(recordId);
   const active = record?.facts.filter((fact) => fact.status === "current" && fact.kind === "preference" &&
     fact.audience === "managers" && fact.source.userId === userId && fact.source.conversationId === m.conversationId) ?? [];
-  const source = {
-    conversationId: m.conversationId, messageId: m.messageId, speaker: m.senderName, quote: clip(m.text, 220), userId, seq: m.seq,
-  };
+  const source = { ...sourceOf(m), userId };
   const arrivedLate = (fact: MemoryFact) => {
     const savedAt = transcript.sentAt(m.companyId, m.channel, fact.source.conversationId, fact.source.messageId);
     // Transcript writes normalize both timestamps to UTC. Ties use arrival order,
@@ -295,6 +286,7 @@ function saveManagerPreference(
   if (record && duplicate) {
     if (arrivedLate(duplicate)) return null;
     // Keep one active fact and point to the latest statement. The prior statements stay in the transcript.
+    if (!duplicate.source.channel) delete duplicate.aliases;
     duplicate.source = source;
     duplicate.statedOn = statedOn;
     record.updatedAt = stamp;
@@ -337,6 +329,13 @@ function actorFor(m: TranscriptMessage, companyId: string, isManager: boolean): 
   } as Actor;
 }
 
+function sourceOf(m: TranscriptMessage): MemoryFact["source"] {
+  return {
+    channel: m.channel, conversationId: m.conversationId, messageId: m.messageId, speaker: m.senderName,
+    userId: m.senderUserId, employeeId: m.employeeId, sentAt: m.sentAt, quote: clip(m.text, 220), seq: m.seq,
+  };
+}
+
 function upsertRecord(records: Map<string, MemoryRecord>, companyId: string, c: FactCandidate, stamp: string): MemoryRecord {
   let r = records.get(c.recordId);
   if (!r) {
@@ -357,14 +356,6 @@ function linkRecords(records: Map<string, MemoryRecord>, a: string, b: string) {
   if (rb && !rb.links.includes(a)) rb.links.push(a);
 }
 
-function supersede(f: MemoryFact, by: string) {
-  f.status = "superseded";
-  f.supersededBy = by;
-}
-
-const overlaps = (a: string[], b: string[]) => a.some((k) => b.includes(k));
-const sameScope = (a: MemoryFact, b: MemoryFact) => a.audience === b.audience || a.source.speaker === b.source.speaker || b.audience === "company";
-const resolves = (text: string) => /\b(fixed|repaired|restocked|replaced|working again|back up|sorted|resolved)\b/i.test(text);
 const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
 const unique = (xs: string[]) => [...new Set(xs)];
 const PREFERENCE_TIME_WORDS = new Set<string>([
@@ -373,16 +364,15 @@ const PREFERENCE_TIME_WORDS = new Set<string>([
 ]);
 
 /** One day of one conversation, compacted: who talked, how much, and the lines that mattered. */
-function digestOf(msgs: TranscriptMessage[], notable: Set<string>, timezone: string): string {
+function digestOf(msgs: TranscriptMessage[], notable: Set<number>, timezone: string): string {
   const people = unique(msgs.map((m) => m.senderName));
   const keep = msgs.filter((m) =>
-    notable.has(m.messageId) ||
+    notable.has(m.seq) ||
     (m.senderKind === "assistant" && /\b(ticket|task|draft|schedule|#\d+)\b/i.test(m.text)));
-  const lines = (keep.length >= 2 ? keep : unique([msgs[0], ...keep, msgs[msgs.length - 1]].map((m) => m.messageId))
-    .map((id) => msgs.find((m) => m.messageId === id)!)).slice(-10);
-  const shown = new Set<string>();
+  const lines = (keep.length >= 2 ? keep : [msgs[0], ...keep, msgs[msgs.length - 1]]).slice(-10);
+  const shown = new Set<number>();
   const body = lines
-    .filter((m) => !shown.has(m.messageId) && shown.add(m.messageId))
+    .filter((m) => !shown.has(m.seq) && shown.add(m.seq))
     .map((m) => `- ${timeInTimezone(new Date(m.sentAt), timezone)} ${m.senderName}: ${clip(m.text, 160)}`);
   return [`${msgs.length} message(s) from ${people.join(", ")}.`, ...body].join("\n");
 }

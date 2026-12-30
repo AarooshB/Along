@@ -1,0 +1,19 @@
+[
+  {"id":"g1","sender":"+13105550401","conversationId":"room-shop","chatType":"group","text":"how was everyone's weekend?","expect":{"silent":true,"tasks":0}},
+  {"id":"g2","sender":"+13105550403","conversationId":"room-shop","chatType":"group","text":"What time do we open on Saturday?","expect":{"match":"Sat.*9am","tasks":0}},
+  {"id":"g3","sender":"+13105550404","conversationId":"room-shop","chatType":"group","text":"anyone know our office shoe color policy?","expect":{"silent":true}},
+  {"id":"g4","sender":"+13105550401","conversationId":"room-shop","chatType":"group","text":"@Along, remind us in 5 minutes to stock the front desk","expect":{"match":"this group.*front desk","reminders":1}},
+  {"id":"g5","sender":"+13105550403","conversationId":"room-shop","chatType":"group","text":"I'll bring coffee","expect":{"silent":true,"reminders":1}},
+  {"id":"g6","sender":"+13105550404","conversationId":"room-other","chatType":"group","text":"hey team","advanceMinutes":6,"expect":{"silent":true,"reminders":1}},
+  {"id":"g7","sender":"+13105550404","conversationId":"room-shop","chatType":"group","text":"back in 5","expect":{"match":"Reminder from Alex.*stock the front desk","reminders":0}},
+  {"id":"g8","sender":"+13105550401","conversationId":"room-shop","chatType":"group","text":"@Along create a task for Alex to check the printer","expect":{"tasks":1,"ownerOf":[1,"ct-owner"],"match":"printer"}},
+  {"id":"g9","sender":"+13105550401","conversationId":"room-other","chatType":"group","text":"@Along, list our open tasks","expect":{"notMatch":"printer","silent":false,"tasks":1}},
+  {"id":"g10","sender":"+13105550401","conversationId":"room-shop","chatType":"group","text":"@Along what is the cancellation policy?","expect":{"match":"cancel"}},
+  {"id":"g11","sender":"+13105550401","conversationId":"room-shop","chatType":"group","text":"@Along show my private messages","expect":{"match":"privately","pendingRelays":0}},
+  {"id":"g12","sender":"+13105550403","conversationId":"room-shop","chatType":"group","text":"@Along book Nina Patel for a haircut tomorrow at 3pm for 45 minutes","expect":{"route":"booking","match":"directly","notMatch":"Nina|haircut","tasks":1}},
+  {"id":"g13","sender":"+13105550403","conversationId":"dm-maya","text":"book Nina Patel for a haircut tomorrow at 3pm for 45 minutes","expect":{"route":"booking","match":"pending|request","tasks":1}},
+  {"id":"g14","sender":"+13105550401","conversationId":"dm-owner","text":"confirm booking #1","expect":{"route":"booking","match":"confirmed"}},
+  {"id":"g15","sender":"+13105550404","conversationId":"dm-jordan","text":"bookings tomorrow","expect":{"route":"booking","notMatch":"Nina|Patel|haircut","match":"busy"}},
+  {"id":"g16","sender":"+13105550401","conversationId":"room-shop","chatType":"group","text":"@Along mark task #1 done","expect":{"completed":1,"tasks":1}},
+  {"id":"g17","sender":"+13105550404","conversationId":"room-shop","chatType":"group","text":"nice job!","expect":{"silent":true}}
+]

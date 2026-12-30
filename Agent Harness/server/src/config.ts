@@ -1,16 +1,20 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import type { TelegramGroupMemory } from "./memory/visibility";
 
 // Optional .env support without extra dependencies (Node >= 20.12).
 // Tests stay hermetic: a developer's local .env (business mode, ports, keys) must not change them.
 if (!process.env.VITEST && existsSync(".env")) process.loadEnvFile(".env");
 
 const env = process.env;
+const telegramGroupMemory = env.TELEGRAM_GROUP_MEMORY?.trim().toLowerCase();
 const bool = (v: string | undefined, d: boolean) => (v === undefined ? d : /^(1|true|yes)$/i.test(v));
 const num = (v: string | undefined, d: number) => (v === undefined || v === "" ? d : Number(v));
 
 export const config = {
   port: num(env.PORT, 3001),
+  /** Set only by a dedicated staff listener. Disable every playground and testing-identity route. */
+  staffChannel: env.STAFF_CHANNEL?.trim() || undefined,
   host: env.HARNESS_HOST || "127.0.0.1",
   /** Which model answers: the local one (ollama) or Claude (anthropic). */
   llm: {
@@ -50,7 +54,7 @@ export const config = {
    */
   imessage: {
     contacts: env.IMESSAGE_CONTACTS ?? "",
-    /** Forget every number that isn't in IMESSAGE_CONTACTS (the seeds hold made-up ones). Needed on a channel that can text first. */
+    /** Use only the current roster and IMESSAGE_CONTACTS on this connection. Never text saved or demo contacts. */
     contactsOnly: bool(env.IMESSAGE_CONTACTS_ONLY, false),
     apiKey: env.CHANNEL_API_KEY || undefined,
     wakeWord: env.IMESSAGE_WAKE_WORD?.trim() || "along",
@@ -64,8 +68,8 @@ export const config = {
   /** Read each direct text with the model before acting on it (docs/understanding.md). UNDERSTANDING=off uses keyword routing only. */
   understanding: {
     enabled: bool(env.UNDERSTANDING, true),
-    /** Let the background memory job ask the model for other search words for each fact (never for facts). */
-    enrichMemory: bool(env.MEMORY_ENRICH, true),
+    /** Alias suggestions are optional. Avoid unattended cloud model spend unless explicitly enabled. */
+    enrichMemory: bool(env.MEMORY_ENRICH, (env.LLM_PROVIDER || "ollama") === "ollama"),
   },
   /** Hierarchy overrides: ACCESS_LEVELS="companyId/employeeId=owner|manager|lead|staff, …" (access/levels.ts). */
   accessLevels: env.ACCESS_LEVELS ?? "",
@@ -77,6 +81,9 @@ export const config = {
   memory: {
     enabled: (env.MEMORY ?? "on").toLowerCase() !== "off",
     consolidateEveryMinutes: num(env.MEMORY_CONSOLIDATE_MINUTES, 10),
+    // A misspelling must never widen the audience of an existing conversation.
+    ...((telegramGroupMemory === "managers" || telegramGroupMemory === "company")
+      ? { telegramGroupMemory: telegramGroupMemory as TelegramGroupMemory } : {}),
   },
   /**
    * Optional external knowledge and utility tools (docs/external-tools.md). Everything here is

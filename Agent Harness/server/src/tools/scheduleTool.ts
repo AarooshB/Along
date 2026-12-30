@@ -45,11 +45,15 @@ export function createScheduleTools(service: SchedulingService) {
       outputSchema: scheduleDraftSchema,
       resultKind: "schedule_draft",
       execute: async ({ scheduleId }, ctx) => {
+        if (ctx.actor.group && ctx.source === "agent") {
+          throw new ServiceError("permission_denied", "Please ask about one day in the group or request the draft privately.");
+        }
         const draft = await service.getDraft(serviceCtx(ctx), scheduleId);
         if (!draft) throw new ServiceError("not_found", scheduleId === undefined
           ? "No schedule draft is saved for this company."
           : `Schedule draft #${scheduleId} was not found for this company.`);
-        return draft;
+        // Notes can include the source of a staffing constraint from a private text.
+        return ctx.actor.group ? { ...draft, result: { ...draft.result, notes: [] } } : draft;
       },
       formatForModel: (draft) => summarizeSchedule(draft.result),
     }),
@@ -162,7 +166,7 @@ export function checkSchedulingReply(reply: string, results: ToolResultSummary[]
     }
     if (rejected) lines.push(`${rejected} statement(s) were not used.`);
     if (out.intake.model?.error) lines.push(`The model could not review all the ${source}. Check the draft against them.`);
-    if (out.staffTexts?.omitted) lines.push(`${out.staffTexts.omitted} older staff text(s) were left out to stay within the size limit; the newest ones were used.`);
+    if (out.staffTexts?.omitted) lines.push(`${out.staffTexts.omitted} older staff text(s) omitted for space. Active restrictions and open questions are included.`);
     r = scheduleResultSchema.parse(out.schedule);
   } else {
     r = last.tool === "get_schedule" ? scheduleDraftSchema.parse(last.output).result : scheduleResultSchema.parse(last.output);

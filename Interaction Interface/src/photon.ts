@@ -1,7 +1,9 @@
 import { setTimeout as wait } from "node:timers/promises";
 import { attachment, Spectrum, SpectrumCloudError } from "spectrum-ts";
 import { imessage } from "spectrum-ts/providers/imessage";
-import type { IncomingMessage, Log, MessagingProvider, NormalizedMessage, OutboundFile, SendResult } from "./messaging.ts";
+import type { HarnessOutbox, OutboxMessage, OutboxResult } from "./harness.ts";
+import { type OutboxReceipts, runOutbox } from "./outbox.ts";
+import { addressedText, type IncomingMessage, type Log, type MessagingProvider, type NormalizedMessage, type OutboundFile, type SendResult } from "./messaging.ts";
 
 const STARTUP_TIMEOUT_MS = 10_000;
 const INITIAL_RETRY_MS = 1_000;
@@ -20,7 +22,18 @@ interface PhotonMessage {
   platform: string;
   direction: "inbound" | "outbound";
   sender: { id: string } | undefined;
-  content: { type: string; text?: unknown };
+  content: {
+    type: string;
+    text?: unknown;
+    content?: unknown;
+    target?: { direction?: string; space?: { id: string }; content?: unknown };
+  };
+  mentions?: readonly { address: string; start: number; length: number }[];
+  isAutoReply?: boolean;
+  isServiceMessage?: boolean;
+  isSystemMessage?: boolean;
+  isSpam?: boolean;
+  isCorrupt?: boolean;
   timestamp: Date;
 }
 
@@ -34,6 +47,7 @@ interface PhotonSentMessage {
 interface PhotonSpace {
   id: string;
   type: "dm" | "group";
+  phone?: string;
   send(text: string): Promise<PhotonSentMessage | undefined>;
   sendFile?(file: OutboundFile): Promise<PhotonSentMessage | undefined>;
 }
@@ -43,8 +57,10 @@ export type PhotonEvent = readonly [space: PhotonSpace, message: PhotonMessage];
 interface PhotonConnection {
   messages: AsyncIterable<PhotonEvent>;
   stop(): Promise<void>;
-  /** Send a message to another person by E.164 handle, opening a 1:1 if needed. */
-  sendTo?(handle: string, text: string): Promise<SendResult["status"]>;
+  /** Resolve a direct chat by E.164 handle, opening a 1:1 if needed. */
+  direct?(handle: string): Promise<PhotonSpace>;
+  /** Resolve an existing group on its original line after reconnecting. Never create a new group. */
+  group?(id: string, line: string): Promise<PhotonSpace>;
 }
 
 type Connect = (credentials: PhotonCredentials, signal: AbortSignal) => Promise<PhotonConnection>;
@@ -61,54 +77,72 @@ async function connectSpectrum({ projectId, projectSecret }: PhotonCredentials, 
     options: { logLevel: "silent" },
   });
 
-  // The live space object a person last texted from. Sending through it (the same object replies use)
-  // is reliable; a space fabricated by space.create/get is the fallback for someone not seen this session.
-  const liveSpaces = new Map<string, { send(text: string): Promise<unknown> }>();
-
+  const client = imessage(app);
+  const bind = (space: Awaited<ReturnType<typeof client.space.create>>): PhotonSpace => ({
+    id: space.id, type: space.type, phone: space.phone,
+    async send(text) {
+      const sent = await space.send(text);
+      return sent ? imessage(sent) : undefined;
+    },
+    async sendFile({ bytes, name, mimeType }) {
+      const sent = await space.send(attachment(bytes, { name, mimeType }));
+      return sent ? imessage(sent) : undefined;
+    },
+  });
   async function* messages(): AsyncIterable<PhotonEvent> {
     for await (const [space, message] of app.messages) {
-      if (message.platform !== "imessage") continue;
-      if (message.direction === "inbound" && message.sender?.id) liveSpaces.set(message.sender.id, space);
-      yield [{
-        id: space.id,
-        type: imessage(space).type,
-        send: async (text) => {
-          const sent = await space.send(text);
-          return sent ? imessage(sent) : undefined;
-        },
-        sendFile: async ({ bytes, name, mimeType }) => {
-          const sent = await space.send(attachment(bytes, { name, mimeType }));
-          return sent ? imessage(sent) : undefined;
-        },
-      }, message];
+      if (message.platform === "imessage") yield [bind(imessage(space)), imessage(message)];
     }
   }
-
-  const sendTo = async (handle: string, text: string): Promise<SendResult["status"]> => {
-    // Prefer the live space from this person's own thread; fall back to resolving one by handle.
-    const space = liveSpaces.get(handle) ?? (await imessage(app).space.create(handle));
-    const sent = (await space.send(text)) as { id?: string; isSent?: boolean; sendErrorCode?: number } | undefined;
-    if (sent?.sendErrorCode) return "failed";
-    return sent?.id && sent.isSent !== false ? "accepted" : "uncertain";
+  return {
+    messages: messages(),
+    stop: () => app.stop(),
+    direct: async (handle) => bind(await client.space.create(handle)),
+    group: async (id, line) => bind(await client.space.get(id, line ? { phone: line } : undefined)),
   };
+}
 
-  return { messages: messages(), stop: () => app.stop(), sendTo };
+interface PhotonOptions {
+  allowGroups?: boolean;
+  wakeWord?: string;
+  outbox?: { harness: HarnessOutbox; receipts: OutboxReceipts; everyMs?: number };
+}
+
+function messageText({ content, mentions }: PhotonMessage, space: PhotonSpace, wakeWord?: string): string | undefined {
+  // A threaded reply wraps the *new* message in content.content. Its target might be another person's
+  // instructions or a sensitive previous reply. Never forward that quotation as the sender's own text.
+  const inner = content.type === "reply" ? content.content : content;
+  if (!inner || typeof inner !== "object" || !("type" in inner) || inner.type !== "text" ||
+      !("text" in inner) || typeof inner.text !== "string" || !inner.text.trim()) return;
+  let text = inner.text;
+  if (space.type === "dm") return text;
+  let addressed = content.type === "reply" && content.target?.direction === "outbound" && content.target.space?.id === space.id;
+  // Spectrum reports UTF-16 ranges and the handle behind the displayed contact name.
+  if (space.phone && /^\+[1-9]\d{6,14}$/.test(space.phone)) {
+    for (const { address, start, length } of [...(mentions ?? [])].sort((a, b) => b.start - a.start)) {
+      if (address !== space.phone || start < 0 || length <= 0 || start + length > text.length) continue;
+      text = [text.slice(0, start).trimEnd(), text.slice(start + length).trimStart()].filter(Boolean).join(" ");
+      addressed = true;
+    }
+  }
+  return addressed ? addressedText(text, wakeWord) : text;
 }
 
 export function normalizePhotonMessage(
   [space, message]: PhotonEvent,
   allowedPhoneNumbers: ReadonlySet<string>,
-  options: { allowGroups?: boolean } = {},
+  options: PhotonOptions = {},
 ): NormalizedMessage | undefined {
   if (message.platform !== "imessage" || message.direction !== "inbound") return;
+  if (message.isAutoReply || message.isServiceMessage || message.isSystemMessage || message.isSpam || message.isCorrupt) return;
   if (space.type !== "dm" && !(options.allowGroups && space.type === "group")) return;
 
   const senderId = message.sender?.id;
-  if (!senderId || !allowedPhoneNumbers.has(senderId)) return;
+  if (!senderId || senderId === space.phone || !allowedPhoneNumbers.has(senderId)) return;
 
-  const { text } = message.content;
-  if (message.content.type !== "text" || typeof text !== "string" || !text.trim()) return;
-  if (!space.id || !message.id || !Number.isFinite(message.timestamp.getTime())) return;
+  const text = messageText(message, space, options.wakeWord);
+  if (!text) return;
+  if (!space.id.trim() || !message.id.trim() || !(message.timestamp instanceof Date) || !Number.isFinite(message.timestamp.getTime())) return;
 
   return {
     provider: "imessage",
@@ -122,23 +156,28 @@ export function normalizePhotonMessage(
   };
 }
 
+function sendStatus(sent: PhotonSentMessage | undefined): SendResult["status"] {
+  if (sent?.sendErrorCode) return "failed";
+  return sent?.id && sent.isSent !== false && sent.timestamp instanceof Date && Number.isFinite(sent.timestamp.getTime()) ? "accepted" : "uncertain";
+}
+
+function sendError(error: unknown): "failed" | "uncertain" {
+  return error && typeof error === "object" && "grpcCode" in error &&
+    typeof error.grpcCode === "number" && REJECTED_GRPC_CODES.has(error.grpcCode) &&
+    !("source" in error && error.source === "intermediary") ? "failed" : "uncertain";
+}
+
 async function sendReply(space: PhotonSpace, message: NormalizedMessage, text: string): Promise<SendResult> {
   let sent: PhotonSentMessage | undefined;
   try {
     sent = await space.send(text);
   } catch (error) {
-    if (error && typeof error === "object" && "grpcCode" in error &&
-      typeof error.grpcCode === "number" && REJECTED_GRPC_CODES.has(error.grpcCode) &&
-      !("source" in error && error.source === "intermediary")) {
-      return { status: "failed" };
-    }
-    return { status: "uncertain" };
+    return { status: sendError(error) };
   }
 
-  if (sent?.sendErrorCode) return { status: "failed", providerMessageId: sent.id };
-  if (!sent?.id || sent.isSent === false || !Number.isFinite(sent.timestamp.getTime())) {
-    return { status: "uncertain", providerMessageId: sent?.id };
-  }
+  if (!sent) return { status: "uncertain" };
+  const status = sendStatus(sent);
+  if (status !== "accepted") return { status, providerMessageId: sent.id };
 
   return {
     status: "accepted",
@@ -156,11 +195,9 @@ async function sendReply(space: PhotonSpace, message: NormalizedMessage, text: s
 
 async function sendFileReply(space: PhotonSpace, file: OutboundFile): Promise<SendResult["status"]> {
   try {
-    const sent = await space.sendFile?.(file);
-    if (sent?.sendErrorCode) return "failed";
-    return sent?.id && sent.isSent !== false ? "accepted" : "uncertain";
-  } catch {
-    return "failed";
+    return sendStatus(await space.sendFile?.(file));
+  } catch (error) {
+    return sendError(error);
   }
 }
 
@@ -169,7 +206,7 @@ export class PhotonMessagingProvider implements MessagingProvider {
   private readonly allowedPhoneNumbers: ReadonlySet<string>;
   private readonly log: Log;
   private readonly connect: Connect;
-  private readonly allowGroups: boolean;
+  private readonly options: PhotonOptions;
   private handler?: (incoming: IncomingMessage) => void;
 
   constructor(
@@ -177,9 +214,9 @@ export class PhotonMessagingProvider implements MessagingProvider {
     allowedPhoneNumbers: ReadonlySet<string>,
     log: Log,
     connect: Connect = connectSpectrum,
-    options: { allowGroups?: boolean } = {},
+    options: PhotonOptions = {},
   ) {
-    this.allowGroups = options.allowGroups ?? false;
+    this.options = options;
     this.credentials = credentials;
     this.allowedPhoneNumbers = allowedPhoneNumbers;
     this.log = log;
@@ -201,7 +238,7 @@ export class PhotonMessagingProvider implements MessagingProvider {
           this.credentials,
           AbortSignal.any([signal, AbortSignal.timeout(STARTUP_TIMEOUT_MS)]),
         );
-        if (!signal.aborted) this.log("Spectrum project authenticated. Listening for direct texts.");
+        if (!signal.aborted) this.log(`Spectrum project authenticated. Listening for direct texts${this.options.allowGroups ? " and groups" : ""}.`);
         await this.listen(connection, signal);
       } catch (error) {
         if (error instanceof PhotonConnectionError) throw error;
@@ -228,6 +265,38 @@ export class PhotonMessagingProvider implements MessagingProvider {
 
   private async listen(connection: PhotonConnection, signal: AbortSignal): Promise<void> {
     let connected = true;
+    const { outbox, allowGroups } = this.options;
+    // Relays are private. Only a normalized direct text can select the recipient's live space.
+    const liveDMs = new Map<string, PhotonSpace>();
+    const liveGroups = new Map<string, PhotonSpace>();
+    const deliver = async ({ toPhone, toConversation, text }: Pick<OutboxMessage, "toPhone" | "toConversation" | "text">,
+      signal: AbortSignal): Promise<OutboxResult> => {
+      let space: PhotonSpace | undefined;
+      try {
+        if (toPhone && this.allowedPhoneNumbers.has(toPhone)) {
+          space = liveDMs.get(toPhone) ?? await connection.direct?.(toPhone);
+          if (space?.type !== "dm") return "failed";
+        } else if (toConversation && outbox && allowGroups) {
+          const line = outbox.receipts.groupLine(toConversation);
+          if (line === undefined) return "failed";
+          space = liveGroups.get(toConversation) ?? await connection.group?.(toConversation, line);
+          if (space?.type !== "group" || space.id !== toConversation || (space.phone ?? "") !== line) return "failed";
+        } else return "failed";
+      } catch (error) {
+        // Only resolving the destination failed. No message has been sent yet.
+        return sendError(error) === "failed" ? "failed" : "retry";
+      }
+      if (!connected || signal.aborted) return "retry";
+      try {
+        return sendStatus(await space.send(text));
+      } catch (error) {
+        return sendError(error);
+      }
+    };
+    const sendTo = async (toPhone: string, text: string): Promise<SendResult["status"]> => {
+      const status = await deliver({ toPhone, text }, signal);
+      return status === "retry" ? "failed" : status;
+    };
     let closing: Promise<void> | undefined;
     const close = () => {
       connected = false;
@@ -235,26 +304,38 @@ export class PhotonMessagingProvider implements MessagingProvider {
     };
     const onAbort = () => { void close().catch(() => {}); };
     signal.addEventListener("abort", onAbort, { once: true });
+    let stopOutbox: (() => Promise<void>) | undefined;
     try {
       if (signal.aborted) return;
+      if (outbox && allowGroups) {
+        stopOutbox = runOutbox({
+          outbox: outbox.harness, receipts: outbox.receipts, everyMs: outbox.everyMs,
+          ready: () => connected, send: deliver,
+        }, signal, this.log);
+      }
       for await (const event of connection.messages) {
         if (signal.aborted) break;
-        const message = normalizePhotonMessage(event, this.allowedPhoneNumbers, { allowGroups: this.allowGroups });
+        const message = normalizePhotonMessage(event, this.allowedPhoneNumbers, this.options);
         if (message) {
           const space = event[0];
+          if (space.type === "dm") liveDMs.set(message.senderId, space);
+          else if (outbox) {
+            outbox.receipts.rememberGroup(space.id, space.phone ?? "");
+            liveGroups.set(space.id, space);
+          }
           this.handler?.({
             message,
             canSend: () => connected,
             send: (text) => sendReply(space, message, text),
             ...(space.sendFile ? { sendFile: (file: OutboundFile) => sendFileReply(space, file) } : {}),
-            ...(connection.sendTo ? { sendTo: (handle: string, text: string) => connection.sendTo!(handle, text) } : {}),
+            sendTo,
           });
         }
       }
     } finally {
       signal.removeEventListener("abort", onAbort);
       try {
-        await close();
+        await Promise.all([close(), stopOutbox?.()]);
       } catch {
         throw new PhotonConnectionError("Spectrum could not close the connection cleanly. Restart the service.");
       }

@@ -112,7 +112,8 @@
   "conversationId": "dm-403",
   "text": "remind me to email the lopez family tomorrow at 4pm",
   "expect": {
-   "match": "lopez family.*(Dec 28|tomorrow).*4"
+   "match": "lopez family.*(Dec 28|tomorrow).*4",
+   "reminders": 1, "tasks": 1
   }
  },
  {
@@ -121,7 +122,8 @@
   "conversationId": "dm-403",
   "text": "actually make that wednesday",
   "expect": {
-   "match": "Wed Dec 30"
+   "match": "Updated reminder 1.*Wed Dec 30.*4pm.*lopez family",
+   "reminders": 1, "tasks": 1
   }
  },
  {
@@ -130,7 +132,8 @@
   "conversationId": "dm-403",
   "text": "call it email lopez parents instead",
   "expect": {
-   "match": ": #\\d+ email lopez parents,"
+   "match": "Updated reminder 1.*Wed Dec 30.*4pm.*email lopez parents",
+   "reminders": 1, "tasks": 1
   }
  },
  {

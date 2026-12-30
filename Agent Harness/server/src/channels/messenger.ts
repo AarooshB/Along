@@ -2,11 +2,13 @@
  * Carries words between people: who is meant, how it reaches them, and what happens to the answer.
  * Used by the understanding layer and by the message_person tool, so both follow the same rules.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { can, rankOf } from "../access/levels";
 import type { Actor, Employee, EmployeeDirectory, IdentityService, ServiceContext } from "../contracts";
 import type { HarnessActor } from "../harness/types";
 import { shortDate } from "./classifyStaffText";
-import type { HeldRelay, PendingRelay, PendingRelayStore } from "./pendingRelays";
+import { telegramUserId } from "./phone";
+import type { HeldRelay, PendingRelay, PendingRelayStore, QueuedRelay } from "./pendingRelays";
 import type { Outbound } from "./relays";
 import type { Decision, Handoff, PersonRequest, RequestStore } from "./requests";
 import { fullDaysOff } from "../understanding/grounding";
@@ -44,17 +46,32 @@ const MANAGER_WORD = /^(?:the|my|our|a)?\s*(?:manager|boss|owner|management|supe
 const YES_NO_QUESTION = /^\W*(?:if|whether|can|could|may|is|are|am|do|does|did|will|would|should|has|have)\b/i;
 
 export class PeopleMessenger {
+  // Both the interpreter and the tool loop can act on the same request. Share the delivery guard
+  // across those async paths, but never between two different texts or companies.
+  private readonly turn = new AsyncLocalStorage<{
+    delivered: Set<string>;
+    enqueue?: (relay: HeldRelay) => void;
+    telegramReady?: ReadonlySet<string>;
+  }>();
+
   constructor(private readonly opts: MessengerOptions) {}
+
+  inTurn<T>(run: () => Promise<T>, enqueue?: (relay: HeldRelay) => void, telegramReady?: ReadonlySet<string>): Promise<T> {
+    return this.turn.run({ delivered: new Set(), enqueue, telegramReady }, run);
+  }
 
   get requests(): RequestStore { return this.opts.requests; }
 
-  /** Takes what is waiting for this person. Call `shown` once it is part of a reply. */
-  collect(actor: HarnessActor): PendingRelay[] {
-    return actor.employeeId ? this.opts.pendingRelays.takeFor(actor.companyId, actor.employeeId) : [];
+  private get queued(): boolean { return this.opts.delivery === "instant" && !!this.turn.getStore()?.enqueue; }
+
+  /** Read what is waiting. Acknowledge these exact rows only when committing the reply. */
+  collect(actor: HarnessActor): QueuedRelay[] {
+    return actor.employeeId ? this.opts.pendingRelays.pending(actor.companyId, actor.employeeId, actor.role === "manager") : [];
   }
 
   /** Only a question that has been shown can be answered. */
-  shown(actor: HarnessActor, relays: PendingRelay[]): void {
+  shown(actor: HarnessActor, relays: QueuedRelay[]): void {
+    if (actor.employeeId) this.opts.pendingRelays.acknowledge(actor.companyId, actor.employeeId, relays.map((r) => r.id));
     this.opts.requests.markSeen(actor.companyId, relays.flatMap((r) => (r.kind === "asked" && r.requestId ? [r.requestId] : [])));
   }
 
@@ -100,15 +117,34 @@ export class PeopleMessenger {
       .sort((a, b) => rankOf(a) - rankOf(b));
   }
 
-  private phoneOf(companyId: string, employeeId: string): string | undefined {
-    return this.opts.identities.phoneFor?.(companyId, { employeeId });
+  /** Readiness comes from the listener on this turn only. The listener checks again at send time. */
+  readyHandle(companyId: string, employeeId: string): string | undefined {
+    const handle = this.opts.identities.phoneFor?.(companyId, { employeeId });
+    const ready = this.turn.getStore()?.telegramReady;
+    if (!ready) return handle;
+    const id = handle && telegramUserId(handle);
+    return id && ready.has(id) ? handle : undefined;
+  }
+
+  unavailable(name: string): string {
+    return this.turn.getStore()?.telegramReady
+      ? `I couldn't DM ${name}. Each teammate needs a linked account and must DM me /start to receive messages.`
+      : `I don't have a phone number for ${name}, so I couldn't pass that on.`;
   }
 
   /** Hands over a message. `reached` is false when the person has no number: nothing is promised then. */
   deliver(companyId: string, relay: HeldRelay): { reached: boolean; outbound?: Outbound } {
-    const phone = this.phoneOf(companyId, relay.toEmployeeId);
+    const phone = this.readyHandle(companyId, relay.toEmployeeId);
     if (!phone) return { reached: false };
+    const scope = this.turn.getStore();
+    const key = JSON.stringify([companyId, relay.toEmployeeId, relay.kind, relay.requestId, relay.text.trim().replace(/\s+/g, " ")]);
+    if (scope?.delivered.has(key)) return { reached: true };
+    scope?.delivered.add(key);
     if (this.opts.delivery === "instant") {
+      if (scope?.enqueue) {
+        scope.enqueue(relay);
+        return { reached: true };
+      }
       if (relay.kind === "asked" && relay.requestId) this.opts.requests.markSeen(companyId, [relay.requestId]);
       return { reached: true, outbound: { toPhone: phone, text: renderRelay(relay) } };
     }
@@ -122,13 +158,17 @@ export class PeopleMessenger {
   }
 
   async say(actor: HarnessActor, to: Person, text: string): Promise<{ reached: boolean; reply: string; outbound?: Outbound }> {
-    const sent = this.deliver(actor.companyId, { toEmployeeId: to.employeeId, fromName: firstName(actor.displayName), text, kind: "said" });
-    return { ...sent, reply: sent.reached ? `${this.opts.delivery === "instant" ? "Sent to" : "Got it, I'll tell"} ${to.name}: "${text}".${this.promise(to.name)}` : noNumber(to) };
+    const sent = this.deliver(actor.companyId, { toEmployeeId: to.employeeId, toName: to.name, fromName: firstName(actor.displayName), text, kind: "said" });
+    const prefix = this.queued ? "Queued for" : this.opts.delivery === "instant" ? "Sent to" : "Got it, I'll tell";
+    return { ...sent, reply: sent.reached ? `${prefix} ${to.name}: "${text}".${this.promise(to.name)}` : this.unavailable(to.name) };
   }
 
   async ask(actor: HarnessActor, to: Person, text: string, handoff?: Handoff): Promise<{ reached: boolean; reply: string; outbound?: Outbound }> {
     if (!actor.employeeId) return { reached: false, reply: "I can't pass questions along for you yet, because you're not on the team list." };
-    if (!this.phoneOf(actor.companyId, to.employeeId)) return { reached: false, reply: noNumber(to) };
+    if (this.turn.getStore()?.telegramReady && !this.readyHandle(actor.companyId, actor.employeeId)) {
+      return { reached: false, reply: "Please DM me /start first so I can send you the answer privately. I haven't asked anyone yet." };
+    }
+    if (!this.readyHandle(actor.companyId, to.employeeId)) return { reached: false, reply: this.unavailable(to.name) };
     const approver = (await this.managers(actor.companyId)).some((m) => m.employeeId === to.employeeId);
     const dates = approver ? fullDaysOff(text, await this.opts.timezoneToday(actor.companyId)) : [];
     const from = firstName(actor.displayName);
@@ -140,9 +180,9 @@ export class PeopleMessenger {
       return { reached: true, reply: `I've already asked ${to.name} that, and there's no answer yet.${request.seenAt ? "" : this.promise(to.name)} I'll tell you as soon as I have one.` };
     }
     const when = dates.length ? ` (${dates.map(shortDate).join(", ")})` : "";
-    const sent = this.deliver(actor.companyId, { toEmployeeId: to.employeeId, fromName: from, text: `${text}${when}`, kind: "asked", requestId: request.id });
+    const sent = this.deliver(actor.companyId, { toEmployeeId: to.employeeId, toName: to.name, fromName: from, text: `${text}${when}`, kind: "asked", requestId: request.id });
     const quoted = `"${text}"${when}`;
-    const wait = this.opts.delivery === "instant" ? `I asked ${to.name}` : `I'll ask ${to.name} next time they text me`;
+    const wait = this.queued ? `I'll ask ${to.name}` : this.opts.delivery === "instant" ? `I asked ${to.name}` : `I'll ask ${to.name} next time they text me`;
     return { ...sent, reply: `${wait}: ${quoted}${/[?!.]"$/.test(quoted) ? "" : "."} ${dates.length ? "It's not approved until they say yes. " : ""}I'll pass on the answer.` };
   }
 
@@ -175,11 +215,11 @@ export class PeopleMessenger {
       if (dates.length) booked = ` ${dates.map(shortDate).join(", ")} is marked off, so new schedules will leave ${request.fromName} out that day.`;
     }
     const sent = this.deliver(actor.companyId, {
-      toEmployeeId: request.fromEmployeeId, fromName: by, kind: "answered", requestId: request.id, text: describeAnswer(by, decision, request, words),
+      toEmployeeId: request.fromEmployeeId, toName: request.fromName, fromName: by, kind: "answered", requestId: request.id, text: describeAnswer(by, decision, request, words),
     });
     const what = decision === "other" ? `"${words}"` : decision;
-    const told = !sent.reached ? noNumber({ name: request.fromName })
-      : this.opts.delivery === "instant" ? `Told ${request.fromName}: ${what}.` : `Got it, I'll tell ${request.fromName} ${what}.${this.promise(request.fromName)}`;
+    const told = !sent.reached ? this.unavailable(request.fromName)
+      : this.opts.delivery === "instant" && !this.queued ? `Told ${request.fromName}: ${what}.` : `Got it, I'll tell ${request.fromName} ${what}.${this.promise(request.fromName)}`;
     return { reply: `${told}${booked}`, recorded: true, ...(sent.outbound ? { outbound: sent.outbound } : {}) };
   }
 
@@ -205,13 +245,14 @@ export class PeopleMessenger {
       if (change && dates.length) roster = `${dates.map(shortDate).join(", ")} is ${decision === "yes" ? "now" : "no longer"} marked off. `;
     }
     // If the first answer was never seen, only the new one is delivered.
-    const unseen = this.opts.pendingRelays.withdrawAnswer(actor.companyId, request.id) > 0;
+    const unseen = this.opts.pendingRelays.withdrawAnswer(actor.companyId, request.id) +
+      this.opts.requests.cancelQueuedAnswer(actor.companyId, request.id) > 0;
     const when = request.dates.length ? ` (${request.dates.map(shortDate).join(", ")})` : "";
     const sent = this.deliver(actor.companyId, {
-      toEmployeeId: request.fromEmployeeId, fromName: by, kind: "answered", requestId: request.id,
+      toEmployeeId: request.fromEmployeeId, toName: request.fromName, fromName: by, kind: "answered", requestId: request.id,
       text: unseen ? describeAnswer(by, decision, request, words) : `${by} changed the answer to "${request.text}"${when}: it's a ${decision} now. Their words: "${words}"`,
     });
-    const told = sent.reached ? `${this.opts.delivery === "instant" ? "I told" : "I'll tell"} ${request.fromName} it's a ${decision} now.${this.promise(request.fromName)}` : noNumber({ name: request.fromName });
+    const told = sent.reached ? `${this.opts.delivery === "instant" && !this.queued ? "I told" : "I'll tell"} ${request.fromName} it's a ${decision} now.${this.promise(request.fromName)}` : this.unavailable(request.fromName);
     return { reply: `Changed. ${roster}${told}`, ...(sent.outbound ? { outbound: sent.outbound } : {}) };
   }
 
@@ -219,18 +260,21 @@ export class PeopleMessenger {
   status(actor: HarnessActor, withPerson?: Person, settled = true, skip: number[] = [], days = 7): string[] {
     const since = new Date(this.opts.clock().getTime() - days * 86_400_000).toISOString();
     const about = (id: string) => !withPerson || withPerson.employeeId === id;
-    const mine = this.askedBy(actor).filter((r) => !skip.includes(r.id) && about(r.toEmployeeId) && (r.answeredAt ?? r.createdAt) >= since);
+    const mine = this.askedBy(actor).filter((r) => !skip.includes(r.id) && about(r.toEmployeeId) && (!r.answeredAt || r.answeredAt >= since));
     const open = mine.filter((r) => !r.answeredAt);
     // The latest answers only: "so yes or no?" is about the last thing asked.
     const answered = mine.filter((r) => r.answeredAt).slice(open.length ? -1 : -2);
+    const waiting = this.waitingFor(actor).filter((r) => about(r.fromEmployeeId));
     // "what did jordan ask me?" after it was answered.
     const theirs = settled && withPerson && actor.employeeId ? this.opts.requests.forPerson(actor.companyId, actor.employeeId)
       .filter((r) => r.toEmployeeId === actor.employeeId && r.fromEmployeeId === withPerson.employeeId && r.answeredAt && r.answeredAt >= since).slice(-1) : [];
     return [
       ...theirs.map((r) => `${r.fromName} asked "${r.text}". You ${r.decision === "yes" || r.decision === "no" ? `said ${r.decision}` : `answered "${r.answer ?? ""}"`}.`),
-      ...this.waitingFor(actor).filter((r) => about(r.fromEmployeeId)).map((r) => `${r.fromName} is waiting for your answer: "${r.text}"`),
+      ...waiting.slice(-5).map((r) => `${r.fromName} is waiting for your answer: "${r.text}"`),
+      ...(waiting.length > 5 ? [`${waiting.length - 5} more questions are waiting for you. Ask about a specific teammate to narrow the list.`] : []),
       ...answered.map((r) => describeAnswer(r.toName, r.decision ?? "other", r, r.answer ?? "")),
-      ...open.map((r) => `${r.toName} hasn't answered "${r.text}" yet${r.seenAt ? "" : " (they haven't texted me since you asked)"}.`),
+      ...open.slice(-5).map((r) => `${r.toName} hasn't answered "${r.text}" yet${r.seenAt || this.opts.delivery === "instant" ? "" : " (they haven't texted me since you asked)"}.`),
+      ...(open.length > 5 ? [`${open.length - 5} more of your questions are unanswered.`] : []),
     ];
   }
 }
@@ -244,12 +288,11 @@ export function describeAnswer(by: string, decision: Decision, request: Pick<Per
 }
 
 export function renderRelay(r: PendingRelay): string {
-  if (r.kind === "answered") return r.text;
+  if (r.kind === "answered" || r.kind === "manager_review") return r.text;
   if (r.kind === "said") return `${r.fromName} says: "${r.text}"`;
   return `${r.fromName} asks: "${r.text}" ${YES_NO_QUESTION.test(r.text) || /\bCan you\?$/.test(r.text) ? "Reply yes or no" : "Text me your answer"} and I'll tell ${r.fromName}.`;
 }
 
-const noNumber = (p: { name: string }) => `I don't have a phone number for ${p.name}, so I couldn't pass that on.`;
 
 export function contextOf(actor: HarnessActor): ServiceContext {
   return {

@@ -8,6 +8,17 @@ export interface NormalizedMessage {
   readonly direction: "inbound" | "outbound";
   /** Set for inbound texts when the provider reports it; group chats only in harness mode. */
   readonly chatType?: "dm" | "group";
+  /** Transient delivery metadata for the authenticated Telegram staff endpoint only. */
+  readonly telegramReady?: readonly string[];
+}
+
+/** A provider explicitly rejected this send before delivery. Never use for a timeout or lost response. */
+export class SendRateLimitError extends Error {
+  readonly retryAfterMs: number;
+  constructor(retryAfterMs: number) {
+    super("The provider rejected this send because of a rate limit.");
+    this.retryAfterMs = Math.min(2_147_483_647, Math.max(250, retryAfterMs || 3000));
+  }
 }
 
 export type SendResult =
@@ -17,6 +28,12 @@ export type SendResult =
 
 export interface IncomingMessage {
   readonly message: NormalizedMessage;
+  /** Recheck after queueing. A revoked audience permanently invalidates this turn. */
+  isCurrent?(): boolean;
+  /** The provider can replay the same durable inbound receipt after a busy harness response. */
+  readonly retryPending?: boolean;
+  /** The provider returned an unreadable-message marker in place of the person's text. */
+  readonly unreadable?: boolean;
   /** False when the connection is known closed before any send attempt. */
   canSend?(): boolean;
   send(text: string): Promise<SendResult>;
@@ -40,3 +57,10 @@ export interface MessagingProvider {
 }
 
 export type Log = (event: string) => void;
+
+/** Put a provider-confirmed mention or reply into the wake-word form the harness already handles. */
+export function addressedText(text: string, wakeWord = "along"): string {
+  const trimmed = text.trim();
+  const first = trimmed.split(/[\s,:;!.?-]/, 1)[0]?.replace(/^@/, "");
+  return first?.toLowerCase() === wakeWord.toLowerCase() ? trimmed : `@${wakeWord} ${trimmed}`.trimEnd();
+}

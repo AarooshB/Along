@@ -26,7 +26,7 @@ restrict the linked number. Use a number made for Along, and only message people
 - **Groups:** unchanged: quiet unless addressed ("Along, …"), or someone reports a problem or a finished task. Tagging Along's number counts as its name.
 - **Retries:** a send is repeated only when it certainly didn't go out (rate limit, no connection). After a timeout it may have
   arrived, so it is not repeated.
-- **Reminders:** one-time only. They need a time ("at 4", "in 20 minutes", "tomorrow"); "remind me to call the bank" is still a task.
+- **Reminders:** one-time or repeating, for example `remind me every weekday at 9am to open up`. They need a time ("at 4", "in 20 minutes", "tomorrow"); "remind me to call the bank" is still a task.
   "my reminders" and "cancel reminder 3" work. Alone, a lead or manager can remind the whole team; "remind us" in a group posts there.
   They go out only while Along is running. A late one says when it was meant for.
 
@@ -69,4 +69,4 @@ Alex is the manager, Maya and Jordan are employees.
 ## Known limits
 
 - Text only: voice notes, photos and captions are ignored, as on iMessage.
-- No repeating reminders, and tasks don't remind anyone by themselves yet.
+- Set a timed reminder explicitly for a task that needs one.

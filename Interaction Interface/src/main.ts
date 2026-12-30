@@ -32,7 +32,8 @@ function telegramSetup(log: Log): Setup {
   const store = new ConversationStore(config.databasePath, { keepContext: false });
   const provider = new TelegramMessagingProvider(new TelegramApi(config.token), store.telegramInbox(), {
     guest: config.openDemo ? new OllamaProvider("qwen3.5:4b") : undefined,
-    contacts: config.contacts, groupIds: config.groupIds, wakeWord: config.wakeWord, outbox: harness,
+    contacts: config.contacts, groupIds: config.groupIds, wakeWord: config.wakeWord,
+    ...(config.contacts.size ? { outbox: harness } : {}),
   }, log);
   return { provider, mode: { mode: "harness", harness }, store };
 }

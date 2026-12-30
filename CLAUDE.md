@@ -82,6 +82,8 @@ Each project has its own guide. Follow it when you edit:
 
 ## Current state
 
+In Crunch Tutor Telegram staff groups the linked manager sends /setup@A1ong_bot once to enable staff actions and shared group history, or /disconnect@A1ong_bot to revoke. Use /remind@A1ong_bot us in 5 minutes to check in with privacy enabled. Disable Group Privacy in BotFather and re-add the bot for ordinary requests.
+
 - 2026-12-01: `reliability-autonomy` sends created documents and spreadsheets to the iPhone as Photon
   attachments, and "send it here" re-sends the latest file. `./launch.sh` and these docs were added to
   every branch.

@@ -203,10 +203,55 @@ export class TelegramMessagingProvider implements MessagingProvider {
     return result.reply;
   }
 
+  private readonly configuredGroups: ReadonlySet<string>;
+
+  private loadGroups(bot: TelegramAccount) {
+    const ids = new Set(this.configuredGroups);
+    for (const [user, account] of this.options.contacts) {
+      if (account === "crunch-manager") {
+        for (const chat of this.store.staffGroups(bot.id, user)) ids.add(chat);
+      }
+    }
+    this.options.groupIds = ids;
+  }
+
+  private async groupSetup(src: NonNullable<ReturnType<typeof telegramSource>>, bot: TelegramAccount, signal: AbortSignal) {
+    const cmd = /^\/(setup|disconnect)(?:@(\w+))?$/i.exec(src.text);
+    if (cmd?.[2] && cmd[2].toLowerCase() !== bot.username.toLowerCase()) return false;
+    const manager = this.options.contacts.get(src.userId) === "crunch-manager";
+    if (!cmd && (!manager || this.options.groupIds.has(src.chatId))) return false;
+    if (!cmd) {
+      const text = commandOrText(src.text, bot, this.options.wakeWord, true,
+        String(object(object(src.m.reply_to_message).from).id) === bot.id);
+      if (!text || !(text.toLowerCase().includes("@" + this.options.wakeWord.toLowerCase()) ||
+        /^(?:along\b|remind (?:us|me|everyone)\b|set a reminder\b)/i.test(text))) return false;
+    }
+    if (+src.date < Date.now() - 900000) return true;
+    let answer = "Only the linked manager can change staff group access.";
+    if (manager && !cmd) {
+      answer = "Staff actions are off here. In a staff-only group, send /setup@" + bot.username +
+        " to enable them and share group history with staff. Then repeat your request.";
+    } else if (manager && this.configuredGroups.has(src.chatId)) {
+      answer = "Staff access is enabled in server settings. Remove this group there to disconnect.";
+    } else if (manager) {
+      const enable = cmd![1].toLowerCase() === "setup";
+      this.store.setStaffGroup(bot.id, src.userId, src.chatId, enable);
+      this.loadGroups(bot);
+      this.store.bindContacts(this.options.contacts, +src.date, { botId: bot.id, groupIds: this.options.groupIds });
+      answer = enable ? "Staff group enabled. Group history is shared with staff. Try /remind@" + bot.username +
+        " us in 5 minutes to check in. Turn off with /disconnect@" + bot.username : "Staff group disconnected.";
+    }
+    try {
+      await this.api.send({ chatId: src.chatId, topicId: positive(src.topicId) ? src.topicId : undefined }, answer, signal);
+    } catch { this.log("Could not confirm Telegram group setup."); }
+    return true;
+  }
+
   private async teamUpdate(raw: unknown, bot: TelegramAccount, signal: AbortSignal): Promise<boolean> {
     if (!this.options.team) return false;
     const src = telegramSource(raw, bot);
-    if (!src || src.group) return false;
+    if (!src) return false;
+    if (src.group) return this.groupSetup(src, bot, signal);
     const match = /^\/(onboard|join|add|remove|team|id)(?:@(\w+))?(?:\s+([a-z0-9_-]{1,32}))?$/i.exec(src.text);
     if (match?.[2] && match[2].toLowerCase() !== bot.username.toLowerCase()) return false;
     const op = match?.[1].toLowerCase(), sender = src.userId;
@@ -234,7 +279,8 @@ export class TelegramMessagingProvider implements MessagingProvider {
   constructor(api: TelegramTransport, store: TelegramStore, options: TelegramOptions, log: Log) {
     this.api = api;
     this.store = store;
-    this.options = options;
+    this.options = { ...options };
+    this.configuredGroups = options.groupIds;
     this.log = log;
   }
 
@@ -255,7 +301,10 @@ export class TelegramMessagingProvider implements MessagingProvider {
         try {
           if (!bot) {
             const connected = await this.api.connect(signal);
-            if (this.options.team) await this.teamRequest({ op: "sync" }, signal);
+            if (this.options.team) {
+              await this.teamRequest({ op: "sync" }, signal);
+              this.loadGroups(connected);
+            }
             this.store.bindContacts(this.options.contacts, connected.connectedAt, {
               botId: connected.id, groupIds: this.options.groupIds,
             });

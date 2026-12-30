@@ -338,3 +338,36 @@ test("linked names come from the verified private Telegram ID", async () => {
   await assert.rejects(resolve(412, "private"));
   await assert.rejects(resolve(411, "group"));
 });
+
+test("manager enables a staff group without IDs, survives restart, then disconnects", { timeout: 3000 }, async t => {
+  const store = new ConversationStore(":memory:", { keepContext: false });
+  t.after(() => store.close());
+  const inbox = store.telegramInbox(), replies: string[] = [], received: string[] = [];
+  const engine = new InteractionEngine(store, { mode: "harness", harness: {
+    relay: async msg => { received.push(msg.text); return null; },
+  } }, () => {});
+  let next = 0;
+  async function poll(...lines: [number, string][]) {
+    const control = new AbortController();
+    const provider = new TelegramMessagingProvider(api({
+      updates: async () => {
+        if (!lines.length) { await engine.drain(); control.abort(); return []; }
+        return lines.splice(0).map(([id, text]) => ({ update_id: ++next, message: {
+          ...group, date: Math.floor(Date.now()/1000), message_id: next, from: { id, is_bot: false }, text,
+        } }));
+      },
+      send: async (to, text) => { assert.equal(to.topicId, 13); replies.push(String(text)); return { id: "6", date: new Date().toISOString() }; },
+    }), inbox, { ...config, groupIds: new Set(), team: { telegramTeam: async () => ({ contacts: [], reply: "" }) } }, () => {});
+    provider.onMessage(item => engine.receive(item));
+    await provider.start(control.signal);
+  }
+  await poll([422,"/setup"], [411,"@AlongWork_bot help"], [411,"/setup@AlongWork_bot"]);
+  assert.match(replies[0], /Only the linked manager/);
+  assert.match(replies[1], /setup@AlongWork_bot/);
+  assert.match(replies[2], /enabled/);
+  await poll([422,"@AlongWork_bot remind us in 5 minutes to close"], [411,"remind everyone tomorrow to check in"]);
+  assert.deepEqual(received, ["@along remind us in 5 minutes to close", "remind everyone tomorrow to check in"]);
+  await poll([411,"/disconnect"], [422,"/remind us tomorrow to close"]);
+  assert.equal(received.length, 2);
+  assert.deepEqual(inbox.staffGroups(bot.id, "411"), []);
+});

@@ -53,6 +53,10 @@ export class TelegramStore {
       CREATE TABLE IF NOT EXISTS telegram_bindings (
         fingerprint TEXT PRIMARY KEY, valid_from INTEGER NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS telegram_staff_groups (
+        bot TEXT NOT NULL, manager TEXT NOT NULL, chat TEXT NOT NULL,
+        PRIMARY KEY(bot, manager, chat)
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS telegram_memberships (
         chat_id TEXT PRIMARY KEY, member INTEGER NOT NULL, generation INTEGER,
         changed_at INTEGER NOT NULL, joined_at INTEGER NOT NULL, update_id INTEGER NOT NULL,
@@ -73,6 +77,16 @@ export class TelegramStore {
 
   /** A staff mapping can change while updates are still queued at Telegram. Remember
    * when each new binding took effect, including if a second restart precedes polling. */
+  staffGroups(bot: string, manager: string) {
+    return this.db.prepare("SELECT chat FROM telegram_staff_groups WHERE bot=? AND manager=?")
+      .all(bot, manager).map(row => String(row.chat));
+  }
+
+  setStaffGroup(bot: string, manager: string, chat: string, enabled: boolean) {
+    this.db.prepare(enabled ? "INSERT OR IGNORE INTO telegram_staff_groups VALUES (?, ?, ?)"
+      : "DELETE FROM telegram_staff_groups WHERE bot=? AND manager=? AND chat=?").run(bot, manager, chat);
+  }
+
   bindContacts(contacts: ReadonlyMap<string, string>, connectedAt = Date.now(),
     groups?: { botId: string; groupIds: ReadonlySet<string> }): void {
     this.db.exec("BEGIN IMMEDIATE");

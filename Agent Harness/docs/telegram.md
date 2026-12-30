@@ -1,5 +1,7 @@
 # Telegram for staff
 
+**Open demo**. Set `TELEGRAM_OPEN_DEMO=true` in the private telegram.env or harness .env. Leave IDs blank for open chat. Anyone can DM or use `/along@YourBotName` in any group. Unlinked users and unlisted rooms use local Ollama with `qwen3.5:4b`, six recent turns per sender and topic, no paid calls or staff data. DM `/id` to see your numeric ID. Verify each roster mapping separately. Only link the verified owner to the manager account. Set the flag to false to close the demo. The rest of this guide covers staff access.
+
 A single bot can answer staff DMs, join approved groups, and post later even when nobody is texting. Along can remind a team to close up, ask a coworker about coverage, carry the answer back privately and notify a manager about a booking request. This connector is for **verified staff only**.
 
 The [Telegram bot platform](https://core.telegram.org/bots) is free for ordinary use. A bot needs each person to open a private conversation first. Adding the bot to a group alone does **not** authorize private messages. Along uses regular [Bot API](https://core.telegram.org/bots/api) calls, with long polling and no paid broadcasts. Hosting, model calls and optional web searches have their own costs.

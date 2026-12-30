@@ -5,7 +5,10 @@ import { runOutbox } from "./outbox.ts";
 import { TELEGRAM_BATCH_SIZE, TelegramError, type TelegramAccount, type TelegramTarget, type TelegramTransport } from "./telegramApi.ts";
 import type { TelegramInbound, TelegramMembership, TelegramStore } from "./telegramStore.ts";
 
+import type { AiProvider, ChatTurn } from "./ollama.ts";
+
 interface TelegramOptions {
+  guest?: AiProvider;
   contacts: ReadonlyMap<string, string>;
   groupIds: ReadonlySet<string>;
   wakeWord: string;
@@ -131,6 +134,56 @@ export class TelegramMessagingProvider implements MessagingProvider {
   private readonly store: TelegramStore;
   private readonly options: TelegramOptions;
   private readonly log: Log;
+  private guestHistory = new Map<string, ChatTurn[]>();
+  private guestQueue = Promise.resolve();
+  private waiting = 0;
+
+  // Guests never enter staff routing, subscriptions, memory or the business tool registry.
+  private guestReply(raw: unknown, bot: TelegramAccount, signal: AbortSignal) {
+    const ai = this.options.guest;
+    if (!ai || this.waiting >= 12) return;
+    const src = telegramSource(raw, bot);
+    if (!src || +src.date < (bot.connectedAt ?? Date.now()) - 1000) return;
+    const { m, group, userId, chatId, topicId } = src;
+    if (this.options.contacts.has(userId) && (!group || this.options.groupIds.has(chatId))) return;
+    const wake = this.options.wakeWord;
+    const reply = String(object(object(m.reply_to_message).from).id) === bot.id;
+    const text = !group && readTelegramSetupId(raw, bot) ? "/id" : commandOrText(src.text, bot, wake, group, reply);
+    if (!text) return;
+    const words = text.toLowerCase().split(/[ ,:;!?.]+/);
+    if (group && !words.includes("@" + wake.toLowerCase()) && words[0] !== wake.toLowerCase()) return;
+    const prompt = text.replace("@" + wake, "").trim().slice(0, 2000);
+    const target = { chatId, topicId: positive(topicId) ? topicId : undefined };
+    const key = JSON.stringify([chatId, target.topicId, userId]);
+    this.waiting++;
+    this.guestQueue = this.guestQueue.then(async () => {
+      if (signal.aborted) return;
+      const turns = this.guestHistory.get(key) ?? [];
+      const question: ChatTurn = { role: "user", content: prompt };
+      let answer: string;
+      if (prompt === "/id") {
+        answer = "Your Telegram user ID is " + userId + ".";
+      } else if (prompt === "/stop") {
+        this.guestHistory.delete(key);
+        answer = "Cleared your demo history here.";
+      } else if (!prompt || ["/start", "/help"].includes(prompt)) {
+        answer = "Hi! I’m Along. Ask me a question or tag me in a group. Public demo chats have no access to staff records or actions.";
+      } else {
+        try {
+          answer = (await ai.generate([...turns, question], signal)).slice(0, 4000);
+        } catch {
+          answer = "The local demo is offline. Please try again later.";
+        }
+      }
+      if (signal.aborted) return;
+      await this.api.send(target, answer, signal);
+      if (prompt && !prompt.startsWith("/")) {
+        if (this.guestHistory.size >= 100) this.guestHistory.delete(this.guestHistory.keys().next().value!);
+        this.guestHistory.set(key, [...turns, question, { role: "assistant" as const, content: answer }].slice(-6));
+      }
+    }).catch(() => this.log("Telegram demo reply failed.")).finally(() => { this.waiting--; });
+  }
+
   private handler?: (incoming: IncomingMessage) => void;
 
   constructor(api: TelegramTransport, store: TelegramStore, options: TelegramOptions, log: Log) {
@@ -168,9 +221,11 @@ export class TelegramMessagingProvider implements MessagingProvider {
           // or sending proactive messages. The user could have stopped while offline.
           for (const update of updates.sort((a, b) => a.update_id - b.update_id)) {
             if (signal.aborted) return;
+            const fresh = update.update_id >= (this.store.offset() ?? 0);
             const item = this.store.inCurrentRoom(readTelegramMessage(update.message, bot, this.options));
             const change = membership(update.my_chat_member, bot, this.options);
             if (this.store.accept(bot.id, update.update_id, item, change) && item) pending.push(item);
+            else if (fresh && !item && this.options.guest) this.guestReply(update.message, bot, signal);
           }
           retryMs = 1000;
           caughtUp = updates.length < TELEGRAM_BATCH_SIZE;
@@ -183,7 +238,7 @@ export class TelegramMessagingProvider implements MessagingProvider {
           }
           if (!started) {
             started = true;
-            this.log("Telegram connected. Listening for staff texts.");
+            this.log(this.options.guest ? "Telegram connected. Public demo enabled." : "Telegram connected. Listening for staff texts.");
             if (this.options.groupIds.size && !bot.seesGroups) {
               this.log("Group privacy is enabled. Use /along@" + bot.username + " or reply to the bot. Passive questions may be hidden.");
             }

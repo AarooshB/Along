@@ -25,7 +25,8 @@ export function readTelegramConfig(env: NodeJS.ProcessEnv) {
     contacts.set(match[1], match[2]);
     targets.add(match[2]);
   }
-  if (!contacts.size) throw new ConfigError("Map at least one staff user in TELEGRAM_CONTACTS.");
+  const openDemo = env.TELEGRAM_OPEN_DEMO === "true";
+  if (!contacts.size && !openDemo) throw new ConfigError("Map at least one staff user in TELEGRAM_CONTACTS.");
   const groupIds = new Set((env.TELEGRAM_GROUP_IDS ?? "").split(",").map((s) => s.trim()).filter(Boolean));
   if ([...groupIds].some((id) => !/^-[1-9]\d{0,15}$/.test(id) || !Number.isSafeInteger(Number(id)))) {
     throw new ConfigError("TELEGRAM_GROUP_IDS must be a comma-separated list of negative group chat IDs.");
@@ -33,7 +34,7 @@ export function readTelegramConfig(env: NodeJS.ProcessEnv) {
   const harnessApiKey = env.HARNESS_API_KEY?.trim();
   if (!harnessApiKey) throw new ConfigError("Telegram requires HARNESS_API_KEY for the staff server.");
   return {
-    token, botId, contacts, groupIds, wakeWord: env.IMESSAGE_WAKE_WORD?.trim() || "along",
+    token, botId, contacts, groupIds, openDemo, wakeWord: env.IMESSAGE_WAKE_WORD?.trim() || "along",
     harnessUrl: harnessAddress(env), harnessApiKey, businessToken: env.BUSINESS_API_TOKEN?.trim() || undefined,
     databasePath: join(".data", `telegram-${botId}.sqlite`),
   };

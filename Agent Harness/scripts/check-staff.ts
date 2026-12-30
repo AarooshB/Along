@@ -3,7 +3,8 @@ import { createRuntime, StaffContactError } from "../server/src/bootstrap";
 import { config } from "../server/src/config";
 
 try {
-  if (!config.staffChannel || !config.imessage.contactsOnly || !config.imessage.contacts.trim()) {
+  const demo = config.staffChannel === "telegram" && process.env.TELEGRAM_OPEN_DEMO === "true";
+  if (!config.staffChannel || !config.imessage.contactsOnly || (!demo && !config.imessage.contacts.trim())) {
     throw new StaffContactError("Map staff contacts for this channel before launching.");
   }
   if (config.business.enabled && !config.business.apiToken?.trim()) {

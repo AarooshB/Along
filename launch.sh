@@ -214,7 +214,9 @@ PORT=$(env_value "$AH/.env" PORT); PORT=${PORT:-3001}
 # Only account links and the numeric bot ID cross into the harness. The bot token stays in the listener.
 if [ "$MODE" = telegram ]; then
   telegram_env "$II"
-  BINDINGS=$(cd "$II" && node24 node "--env-file=$TG" --input-type=module -e '
+  TG_OPEN=$(env_value "$TG" TELEGRAM_OPEN_DEMO)
+  TG_OPEN=${TG_OPEN:-$(env_value "$AH/.env" TELEGRAM_OPEN_DEMO)}
+  BINDINGS=$(cd "$II" && node24 env "TELEGRAM_OPEN_DEMO=$TG_OPEN" node "--env-file=$TG" --input-type=module -e '
     import { readTelegramConfig, ConfigError } from "./src/config.ts";
     try {
       const cfg = readTelegramConfig({ ...process.env, HARNESS_API_KEY: "check" });
@@ -310,8 +312,8 @@ case "$MODE" in
     LISTENER_ENV+=(MESSAGING_PROVIDER=whatsapp "ALLOWED_PHONE_NUMBERS=$PHONES")
     ;;
   telegram)
-    STAFF_ENV=(STAFF_CHANNEL=telegram "IMESSAGE_CONTACTS=$CONTACTS" IMESSAGE_RELAY=instant "DB_PATH=server/data/telegram-$TG_BOT_ID.db")
-    LISTENER_ENV+=(MESSAGING_PROVIDER=telegram)
+    STAFF_ENV=("TELEGRAM_OPEN_DEMO=$TG_OPEN" STAFF_CHANNEL=telegram "IMESSAGE_CONTACTS=$CONTACTS" IMESSAGE_RELAY=instant "DB_PATH=server/data/telegram-$TG_BOT_ID.db")
+    LISTENER_ENV+=(MESSAGING_PROVIDER=telegram "TELEGRAM_OPEN_DEMO=$TG_OPEN")
     ;;
   playground)
     AGENT=(npm run dev)

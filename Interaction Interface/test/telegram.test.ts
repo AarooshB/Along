@@ -300,3 +300,32 @@ test("a private /stop during a rate limit prevents a proactive Telegram retry", 
   assert.equal(posts, 1);
   assert.deepEqual(reports, ["failed"]);
 });
+
+test("open demo accepts unknown DMs and arbitrary groups without staff access", async () => {
+  const cfg = readTelegramConfig({ ...env, TELEGRAM_CONTACTS: "", TELEGRAM_GROUP_IDS: "", TELEGRAM_OPEN_DEMO: "true" });
+  assert.equal(cfg.openDemo, true);
+  const store = new ConversationStore(":memory:", { keepContext: false });
+  const stop = new AbortController();
+  let staff = 0;
+  const replies: string[] = [];
+  const other = { ...group, chat: { type: "group", id: -987 }, text: "/along@AlongWork_bot help me" };
+  const messages = [dm, other, { ...dm, text: "/id", message_id: 99 }, { ...other, text: "ordinary chatter" }, { ...dm, from: { id: 411, is_bot: true } }];
+  const provider = new TelegramMessagingProvider(api({
+    updates: async (offset, signal) => {
+      if (offset) await wait(2000, undefined, { signal });
+      return messages.map((message, i) => ({ update_id: i + 1, message }));
+    },
+    send: async (target, content) => {
+      replies.push(target.chatId);
+      if (replies.length === 3) { assert.equal(content, "Your Telegram user ID is 411."); stop.abort(); }
+      return { id: "78", date: new Date().toISOString() };
+    },
+  }), store.telegramInbox(), { ...cfg, guest: { generate: async turns => "turns " + turns.length } }, () => {});
+  provider.onMessage(() => { staff++; });
+  try {
+    await provider.start(AbortSignal.any([stop.signal, AbortSignal.timeout(3000)]));
+    assert.deepEqual(replies, ["411", "-987", "411"]);
+    assert.equal(stop.signal.aborted, true);
+    assert.equal(staff, 0);
+  } finally { store.close(); }
+});

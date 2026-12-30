@@ -8,7 +8,7 @@ The [Telegram bot platform](https://core.telegram.org/bots) is free for ordinary
 
 ## First run on this Mac
 
-Use the `whatsapp` branch's launcher. In the examples below the terminal is in the folder **above** the checkout, alongside `.along-env/` and `Along-whatsapp/`. The older `./launch.sh` shortcut may point to a branch without Telegram support.
+Use the `multi-channel` branch's launcher. In the examples below the terminal is in the folder **above** the checkout, alongside `.along-env/` and `Along-whatsapp/`. The older `./launch.sh` shortcut may point to a branch without Telegram support.
 
 1. [Create a dedicated bot](https://core.telegram.org/bots/tutorial#obtain-your-bot-token) with `/newbot` in [@BotFather](https://t.me/BotFather). Put its token in `TELEGRAM_BOT_TOKEN` in the private file `.along-env/telegram.env`. If the file is missing, running `./Along-whatsapp/launch.sh telegram-ids` creates a blank template. Keep the token out of chat, git, screenshots and command history.
 2. Add the bot to a private staff-only group where it can post. Have each tester DM it `/id`. In the group, send `/id@YourBotName`, using the actual bot username. Run `./Along-whatsapp/launch.sh telegram-ids` **before** starting the listener. The terminal displays pending IDs. It sends no replies, changes no webhook and grants no access. It reads one batch, so use a new bot without a backlog. Verify each numeric ID with its owner, for example by having one person at a time send the command.
@@ -21,10 +21,10 @@ Use the `whatsapp` branch's launcher. In the examples below the terminal is in t
    ```
 
    For the [Willow Bike Service example](../examples/service-business/README.md) use `123456789=willow-manager,234567890=willow-nia` instead. Set `COMPANIES_DIR=examples/service-business/companies` in the branch's `Agent Harness/.env` or prefix the launch command with that setting every time. The launcher copies `.along-env/agent-harness.env` only if the branch has no harness file yet. Use a separate test bot and database when switching businesses. Keep account and employee IDs stable.
-5. Start the staff service when ready to **replace the previously running mode**. The first `whatsapp` is the Git branch name. `telegram` selects the provider.
+5. Start the staff service when ready to **replace the previously running mode**. `multi-channel` is the Git branch name. `telegram` selects the provider.
 
    ```sh
-   ./Along-whatsapp/launch.sh whatsapp telegram
+   ./Along-whatsapp/launch.sh multi-channel telegram
    ./Along-whatsapp/launch.sh status
    ```
 

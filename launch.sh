@@ -136,7 +136,7 @@ node24() { # Match the Interaction Interface's pinned Node engine range.
 
 TG="$ENVS/telegram.env"
 telegram_env() {
-  [ -f "$1/src/telegram.ts" ] || die "This branch has no Telegram connector. Use the whatsapp checkout."
+  [ -f "$1/src/telegram.ts" ] || die "This branch has no Telegram connector. Use the multi-channel checkout."
   if [ ! -f "$TG" ]; then
     umask 077
     mkdir -p "$ENVS"
@@ -236,7 +236,7 @@ fi
 # WhatsApp settings are read fresh on every launch, and checked before anything running is stopped.
 WA="$ENVS/whatsapp.env"
 if [ "$MODE" = whatsapp ]; then
-  [ -f "$II/src/whatsapp.ts" ] || die "This branch has no WhatsApp support. Try: ./launch.sh whatsapp whatsapp"
+  [ -f "$II/src/whatsapp.ts" ] || die "This branch has no WhatsApp support. Try: ./launch.sh multi-channel whatsapp"
   [ -f "$WA" ] || { cp "$II/whatsapp.env.example" "$WA"; die "Created $WA. Fill it in, then run this again."; }
   for k in GREEN_API_URL GREEN_API_INSTANCE_ID GREEN_API_TOKEN; do
     [ -n "$(env_value "$WA" $k | tr -d '[:space:]')" ] || die "$k is empty in $WA. Fill it in, save, and run this again."

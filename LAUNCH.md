@@ -8,8 +8,8 @@ run `cd ~/Desktop/HarnessPlaygroundAlong/Along-whatsapp` first. The shortcut one
 ./launch.sh <branch>               # manager mode: text the Photon number as the manager
 ./launch.sh <branch> staff         # staff iMessage channel (DMs + group chats)
 ./launch.sh telegram-ids           # print IDs from pending /id commands, without sending texts
-./launch.sh whatsapp telegram      # staff Telegram bot, group topics, reminders and proactive DMs
-./launch.sh whatsapp whatsapp      # the same over WhatsApp (GREEN-API); see Agent Harness/docs/whatsapp.md
+./launch.sh multi-channel telegram      # staff Telegram bot, group topics, reminders and proactive DMs
+./launch.sh multi-channel whatsapp      # the same over WhatsApp (GREEN-API); see Agent Harness/docs/whatsapp.md
 ./launch.sh <branch> playground    # browser playground at http://localhost:5173, no Photon
 
 ./launch.sh status                 # what's running, from which folder

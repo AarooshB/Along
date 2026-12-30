@@ -1,7 +1,7 @@
 # WhatsApp channel (GREEN-API)
 
 Same assistant, people, permissions, memory and tools as the [iMessage channel](imessage-channel.md). Only the listener and
-the settings differ. One command starts it: `./launch.sh whatsapp whatsapp`. Go back to Photon with `./launch.sh haiku staff`.
+the settings differ. One command starts it: `./launch.sh multi-channel whatsapp`. Go back to Photon with `./launch.sh haiku staff`.
 
 GREEN-API links to WhatsApp as a companion device by QR code. It isn't Meta's official business API, so WhatsApp can
 restrict the linked number. Use a number made for Along, and only message people who expect it.
@@ -36,7 +36,7 @@ restrict the linked number. Use a number made for Along, and only message people
    people and groups, so testing 3 people plus groups needs the Business plan.
 2. In WhatsApp on **Along's own phone number** (not a tester's): Linked devices → Link a device → scan the instance's QR code.
 3. Fill in `.along-env/whatsapp.env`: apiUrl, idInstance, apiTokenInstance, and the three phone numbers.
-4. `./launch.sh whatsapp whatsapp`. The listener turns on incoming notifications if they are off (up to 5 minutes to apply).
+4. `./launch.sh multi-channel whatsapp`. The listener turns on incoming notifications if they are off (up to 5 minutes to apply).
 
 ## Live test checklist
 
@@ -64,7 +64,7 @@ Alex is the manager, Maya and Jordan are employees.
 - [ ] Alex: `have jordan restock the paper by thursday` → Jordan is told right away.
 
 **Restart**
-- [ ] Alex: `remind me in 5 minutes to call`, then `./launch.sh whatsapp whatsapp` again → it still arrives.
+- [ ] Alex: `remind me in 5 minutes to call`, then `./launch.sh multi-channel whatsapp` again → it still arrives.
 
 ## Known limits
 

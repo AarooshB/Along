@@ -4,7 +4,7 @@
 
 Along answers many requests directly from stored data. For free-form requests it can use a local model through Ollama or a hosted Claude model. Code checks the sender, audience, permissions, tools and results. A CP-SAT solver builds shift drafts for review.
 
-> **Start here on `whatsapp`** — [Set up Telegram and try a two-minute reminder](Agent%20Harness/docs/telegram.md), [explore a fictional service shop](Agent%20Harness/examples/service-business/README.md) or [review research, test results and pilot limits](Agent%20Harness/docs/agent-reliability.md). [Launch instructions](LAUNCH.md) cover switching providers.
+> **Start here on `multi-channel`** — [Set up Telegram and try a two-minute reminder](Agent%20Harness/docs/telegram.md), [explore a fictional service shop](Agent%20Harness/examples/service-business/README.md) or [review research, test results and pilot limits](Agent%20Harness/docs/agent-reliability.md). [Launch instructions](LAUNCH.md) cover switching providers.
 
 ## How the pieces fit
 
@@ -69,7 +69,7 @@ Each branch builds on the one before it. Every feature on an earlier branch is a
 | `harness-draft2` | More natural manager texting, plus optional web search, research, `web_fetch`, `calculate` and `date_time` tools with a benchmark |
 | `business_integrations` | Documents (MD, TXT, DOCX, PDF, CSV, XLSX), file understanding, spreadsheets, a mock mailbox, a restricted browser, approvals and an execution ledger. All of it is off by default. |
 | `haiku` | Optional Claude support, permission levels, staff requests and tracked decisions. |
-| **`whatsapp`** | Staff DMs and groups on Telegram and GREEN-API, proactive delivery, repeating reminders, scoped memory, validated shift swaps and private staff bookings. |
+| **`multi-channel`** | Staff DMs and groups on Telegram and GREEN-API, proactive delivery, repeating reminders, scoped memory, validated shift swaps and private staff bookings. |
 
 ## Repository layout
 

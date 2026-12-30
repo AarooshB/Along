@@ -4,7 +4,7 @@
  */
 import type { DB } from "../local/db";
 import type { Audience, ChatType, TranscriptInput, TranscriptMessage } from "./types";
-import { visibleAudiences, type Viewer } from "./visibility";
+import { audienceRule, type Viewer } from "./visibility";
 
 interface Row {
   seq: number;
@@ -102,7 +102,7 @@ export class TranscriptStore {
     const rows = this.db
       .prepare(
         `SELECT conversation_id, MAX(chat_type) AS chat_type,
-                CASE WHEN MIN(audience) = MAX(audience) THEN MIN(audience) ELSE 'managers' END AS audience,
+                CASE WHEN MIN(audience) = MAX(audience) THEN MIN(audience) WHEN SUM(audience = 'owners') > 0 THEN 'owners' ELSE 'managers' END AS audience,
                 COUNT(*) AS n,
                 MAX(seq) AS last_seq, MAX(sent_at) AS last_at
          FROM channel_messages WHERE company_id = ? GROUP BY conversation_id ORDER BY last_seq DESC`,
@@ -131,8 +131,7 @@ export class TranscriptStore {
 }
 
 function audienceFilter(viewer: Viewer | undefined): { clause: string; values: Audience[] } {
-  const audiences = viewer && visibleAudiences(viewer);
-  return audiences
-    ? { clause: ` AND audience IN (${audiences.map(() => "?").join(", ")})`, values: audiences }
-    : { clause: "", values: [] };
+  const { only, not } = viewer ? audienceRule(viewer) : {};
+  const list = only ?? not;
+  return list ? { clause: ` AND audience ${only ? "IN" : "NOT IN"} (${list.map(() => "?").join(", ")})`, values: list } : { clause: "", values: [] };
 }

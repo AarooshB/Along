@@ -6,7 +6,7 @@ import { ToolInputError } from "../harness/toolRegistry";
 export function serviceCtx(ctx: ToolContext): ServiceContext {
   return {
     companyId: ctx.actor.companyId,
-    actor: { userId: ctx.actor.userId, role: ctx.actor.role as Role, employeeId: ctx.actor.employeeId },
+    actor: { userId: ctx.actor.userId, role: ctx.actor.role as Role, employeeId: ctx.actor.employeeId, ...(ctx.actor.level ? { level: ctx.actor.level } : {}) },
     requestId: ctx.turnId,
     idempotencyKey: ctx.idempotencyKey,
     signal: ctx.signal,

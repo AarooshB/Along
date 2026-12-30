@@ -57,7 +57,10 @@ export class MemoryStore {
                 CASE WHEN EXISTS (
                   SELECT 1 FROM channel_messages m
                   WHERE m.company_id = d.company_id AND m.conversation_id = d.conversation_id AND m.audience <> d.audience
-                ) THEN 'managers' ELSE d.audience END AS effective_audience
+                ) THEN CASE WHEN d.audience = 'owners' OR EXISTS (
+                  SELECT 1 FROM channel_messages o
+                  WHERE o.company_id = d.company_id AND o.conversation_id = d.conversation_id AND o.audience = 'owners'
+                ) THEN 'owners' ELSE 'managers' END ELSE d.audience END AS effective_audience
          FROM memory_digests d WHERE d.company_id = ? AND (? IS NULL OR d.conversation_id = ?) AND d.date < ?${channel}
          ORDER BY d.date DESC, d.conversation_id LIMIT ?`,
       )

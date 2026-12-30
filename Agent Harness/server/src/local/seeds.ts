@@ -19,6 +19,7 @@ import {
   roleSchema,
   weekdaySchema,
 } from "../contracts/schemas";
+import { ACCESS_LEVELS } from "../access/levels";
 import type { Shift } from "../contracts";
 
 export const shiftTemplateSchema = z.object({
@@ -56,6 +57,8 @@ export const companySeedSchema = z.object({
     maxConsecutiveDays: z.number().int().min(1).max(29).optional(),
   }).optional(),
   testUsers: z.array(testUserSchema).min(1),
+  /** Hierarchy by employee id (access/levels.ts). Unlisted people get the lowest level their role allows. */
+  accessLevels: z.record(z.string(), z.enum(ACCESS_LEVELS)).optional(),
   contacts: z.array(contactSchema).optional(),
 });
 

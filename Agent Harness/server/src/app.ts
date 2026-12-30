@@ -21,6 +21,7 @@ import { INLINE_CHAT_CHARS, MAX_INTAKE_CHARS } from "./scheduling/intake/limits"
 import { looksLikeThread } from "./scheduling/intake/transcript";
 import { analyzeBodySchema, generateBodySchema } from "./scheduling/intake/service";
 import { randomUUID, timingSafeEqual } from "node:crypto";
+import type { AccessLevel } from "./access/levels";
 import { imessageInboundSchema } from "./channels/imessageGateway";
 import { parseToolApprovalCommand, resolveToolApproval } from "./harness/approvalCommands";
 import type { ToolExecutionResult } from "./harness/types";
@@ -396,8 +397,8 @@ export function createApp(rt: Runtime) {
   });
 
   // ── Long-term memory (read-only views; see docs/memory.md) ──
-  const viewerOf = (actor: { companyId: string; role: string; employeeId?: string }) =>
-    ({ companyId: actor.companyId, role: actor.role, employeeId: actor.employeeId });
+  const viewerOf = (actor: { companyId: string; role: string; employeeId?: string; level?: AccessLevel }) =>
+    ({ companyId: actor.companyId, role: actor.role, employeeId: actor.employeeId, level: actor.level });
 
   /** Saved text conversations the identity may see (managers: all of the company's). */
   app.get("/api/conversations", async (req, res) => {

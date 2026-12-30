@@ -13,10 +13,10 @@ export const searchMemorySchema = z.strictObject({
     .trim()
     .min(2)
     .max(200)
-    .describe("Keywords to look up: a person's name, a day, a topic (e.g. \"Priya Saturday\", \"dishwasher\", \"closing time\")."),
+    .describe("Keywords to look up: a person's name, a day, a topic (e.g. \"Priya Saturday\", \"dishwasher\"). Add when it was said if the user gives it (\"yesterday\", \"last week\")."),
 });
 
-export function createSearchMemoryTool(recall: MemoryRecall) {
+export function createSearchMemoryTool(recall: MemoryRecall, timezoneOf: (companyId: string) => Promise<string>) {
   return defineTool({
     name: "search_memory",
     description:
@@ -28,8 +28,9 @@ export function createSearchMemoryTool(recall: MemoryRecall) {
     examples: [{ label: "What did Priya say about Saturday?", input: { query: "Priya Saturday" } }],
     execute: async (input, ctx) =>
       recall.search(
-        { companyId: ctx.actor.companyId, role: ctx.actor.role, employeeId: ctx.actor.employeeId },
+        { companyId: ctx.actor.companyId, role: ctx.actor.role, employeeId: ctx.actor.employeeId, level: ctx.actor.level },
         input.query,
+        { now: ctx.now, timezone: await timezoneOf(ctx.actor.companyId) },
       ),
     formatForModel: (out) =>
       JSON.stringify(

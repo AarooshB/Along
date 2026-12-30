@@ -8,6 +8,7 @@ import type {
   TicketStatus,
   UpdateTicketInput,
 } from "../contracts";
+import { can } from "../access/levels";
 import { ServiceError } from "../contracts/errors";
 import type { DB } from "./db";
 
@@ -92,22 +93,24 @@ export class SqliteTicketService implements TicketService {
       const current = this.findTicket(ctx.companyId, input.ticketId);
       if (!current) return null;
 
-      if (ctx.actor.role !== "manager") {
+      if (!can(ctx.actor, "tasks.edit_team")) {
         const editsDetails = [input.assignee, input.assigneeEmployeeId, input.dueDate, input.dueTime]
           .some((value) => value !== undefined);
         const assigned = !!ctx.actor.employeeId && ctx.actor.employeeId === current.assignee_employee_id;
         const reported = current.created_by === ctx.actor.userId;
-        if (editsDetails || (!assigned && !reported)) {
+        const theirOwn = assigned && reported && input.assignee === undefined && input.assigneeEmployeeId === undefined;
+        if (((editsDetails || input.title !== undefined) && !theirOwn) || (!assigned && !reported)) {
           throw new ServiceError("permission_denied", "Employees can change only the status of tickets assigned to them or that they reported.");
         }
       }
 
       const row = this.db
         .prepare(
-          `UPDATE tickets SET status = ?, assignee = ?, assignee_employee_id = ?, due_date = ?, due_time = ?, updated_at = ?
+          `UPDATE tickets SET title = ?, status = ?, assignee = ?, assignee_employee_id = ?, due_date = ?, due_time = ?, updated_at = ?
            WHERE id = ? AND company_id = ? RETURNING *`,
         )
         .get(
+          input.title ?? current.title,
           input.status ?? current.status,
           input.assignee ?? current.assignee,
           input.assignee !== undefined ? (input.assigneeEmployeeId ?? null) : current.assignee_employee_id,

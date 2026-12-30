@@ -275,14 +275,15 @@ export const createTicketSchema = z.object({
 export const updateTicketSchema = z
   .object({
     ticketId: z.coerce.number().int().min(1).describe("The ticket number, e.g. 3 for ticket #3"),
+    title: z.string().trim().min(3).max(200).optional().describe("New title, in the user's words (rename)"),
     status: ticketStatusSchema.optional().describe("New status"),
     assignee: z.string().trim().min(1).max(100).optional().describe("New assignee (name or role)"),
     dueDate: dateSchema.nullable().optional().describe("New due date YYYY-MM-DD"),
     dueTime: timeSchema.nullable().optional().describe("New due time HH:MM"),
   })
   .refine(
-    (u) => u.status !== undefined || u.assignee !== undefined || u.dueDate !== undefined || u.dueTime !== undefined,
-    "Provide at least one field to change (status, assignee, dueDate or dueTime)",
+    (u) => u.title !== undefined || u.status !== undefined || u.assignee !== undefined || u.dueDate !== undefined || u.dueTime !== undefined,
+    "Provide at least one field to change (title, status, assignee, dueDate or dueTime)",
   );
 
 export const listTicketsSchema = z.object({

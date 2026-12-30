@@ -21,6 +21,8 @@ import type { ScheduleCheck, SolverIssue, SolverOptimization, SolverValidationRe
 
 // ───────────────────────────── Identity & request context ─────────────────────────────
 
+import type { AccessLevel } from "../access/levels";
+
 export type Role = "manager" | "employee";
 
 /** The authenticated (or, in the playground, simulated) person sending a message. */
@@ -30,6 +32,8 @@ export interface Actor {
   companyId: string;
   role: Role;
   displayName: string;
+  /** Place in the hierarchy (access/levels.ts). Absent means the lowest level the role allows. */
+  level?: AccessLevel;
   /** Link to the roster when the user is also an employee (lets employees act on "their" tickets). */
   employeeId?: string;
 }
@@ -37,7 +41,7 @@ export interface Actor {
 /** Passed to every service call. */
 export interface ServiceContext {
   companyId: string;
-  actor: Pick<Actor, "userId" | "role" | "employeeId">;
+  actor: Pick<Actor, "userId" | "role" | "employeeId" | "level">;
   /** Correlation id for logs / idempotency (e.g. the chat turn id). */
   requestId?: string;
   /** Stable for retries, supplied by the caller or interaction channel. */
@@ -424,6 +428,7 @@ export interface CreateTicketInput {
 
 export interface UpdateTicketInput {
   ticketId: number;
+  title?: string;
   status?: TicketStatus;
   assignee?: string;
   assigneeEmployeeId?: string | null;

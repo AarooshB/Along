@@ -23,7 +23,7 @@ interface Turn {
   sender: string;
   conversationId: string;
   text: string;
-  expect?: { route?: string; attachment?: boolean; replyContains?: string };
+  expect?: { route?: string; attachment?: boolean; replyContains?: string; match?: string; notMatch?: string };
 }
 
 const COMPANY = "crunch-tutor";
@@ -63,7 +63,7 @@ async function run() {
     try { await rt.memory?.consolidate(COMPANY); } catch { /* memory optional */ }
     const files = (outcome.attachments ?? []).map((a) => a.name);
     const secs = ((Date.now() - t0) / 1000).toFixed(1);
-    process.stdout.write(`\n[${turn.id}] ${turn.sender} "${turn.text}"  (${secs}s, route=${outcome.route})\n  ↳ ${String(outcome.reply).replace(/\n/g, " ").slice(0, 160)}\n`);
+    process.stdout.write(`\n[${turn.id}] ${turn.sender} "${turn.text}"  (${secs}s, route=${outcome.route})\n  ↳ ${String(outcome.reply).replace(/\n/g, " ").slice(0, 400)}\n`);
     md += `\n## ${turn.id} — ${turn.sender}\n\n**> ${turn.text}**\n\n${outcome.reply}\n\n<sub>route ${outcome.route}${files.length ? ` · files: ${files.join(", ")}` : ""}</sub>\n`;
 
     // Every mapped sender is recognised (never refused).
@@ -71,12 +71,16 @@ async function run() {
     if (turn.expect?.route) check(`${turn.id}: route`, outcome.route === turn.expect.route, `got ${outcome.route}`);
     if (turn.expect?.attachment === true) check(`${turn.id}: made a file`, files.length > 0, files.join(", ") || "no file");
     if (turn.expect?.attachment === false) check(`${turn.id}: no file (permission)`, files.length === 0, files.join(", "));
+    const said = String(outcome.reply ?? "");
+    if (turn.expect?.match) check(`${turn.id}: says /${turn.expect.match}/`, new RegExp(turn.expect.match, "is").test(said), said.slice(0, 200));
+    if (turn.expect?.notMatch) check(`${turn.id}: never says /${turn.expect.notMatch}/`, !new RegExp(turn.expect.notMatch, "is").test(said), said.slice(0, 200));
     if (turn.expect?.replyContains) {
       const needle = turn.expect.replyContains;
       check(`${turn.id}: reply mentions "${needle}"`, String(outcome.reply ?? "").toLowerCase().includes(needle.toLowerCase()), String(outcome.reply ?? "").slice(0, 120));
     }
   }
 
+  if (!turns.some((t) => t.id === "emp-availability")) return finish();
   // Per-person memory: Maya's private availability is recalled for her and the manager, not for another tutor.
   const q = "Tuesday exam";
   const mayaViewer = { companyId: COMPANY, role: "employee" as const, employeeId: "ct-t1" };
@@ -90,6 +94,10 @@ async function run() {
   check("memory: manager recalls Maya's availability", hits(managerViewer) > 0);
   check("memory: another tutor cannot see Maya's availability", hits(otherTutor) === 0);
 
+  finish();
+}
+
+function finish() {
   writeFileSync(join(out, "transcript.md"), md);
   rt.db.close();
   rmSync(dir, { recursive: true, force: true });

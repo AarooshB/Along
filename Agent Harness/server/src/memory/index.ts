@@ -2,12 +2,13 @@
 import type { Actor, CompanyProfileService, EmployeeDirectory } from "../contracts";
 import type { DB } from "../local/db";
 import { MemoryConsolidator } from "./consolidate";
-import { managerPreferenceRecordId } from "./extract";
+import { managerPreferenceRecordId, PHOTON_MANAGER_CHANNEL } from "./extract";
 import { MemoryRecall, type RecallLimits, DEFAULT_RECALL_LIMITS } from "./recall";
 import { MemoryStore } from "./store";
 import { TranscriptStore } from "./transcript";
 import type { ChatType, MemoryFact } from "./types";
 import { audienceOf } from "./visibility";
+import { wordsOf } from "./match";
 
 export const ASSISTANT_NAME = "Along";
 export { extractManagerPreference, PHOTON_MANAGER_CHANNEL } from "./extract";
@@ -55,7 +56,8 @@ export class LongTermMemory {
     reply?: string | null;
   }): void {
     const { actor } = input;
-    const audience = audienceOf(input.chatType, actor);
+    // The single-manager channel is one manager's own thread and keeps its established audience.
+    const audience = input.channel === PHOTON_MANAGER_CHANNEL && actor.role === "manager" ? "managers" : audienceOf(input.chatType, actor);
     const base = { channel: input.channel, conversationId: input.conversationId, chatType: input.chatType, audience };
     this.transcript.record(actor.companyId, {
       ...base,
@@ -83,6 +85,30 @@ export class LongTermMemory {
 
   consolidate(companyId: string) {
     return this.consolidator.run(companyId);
+  }
+
+  /**
+   * Second half of the background job: for facts it has not looked at yet, `suggest` returns other words
+   * people might search with ("pasta" → italian, noodles, food). They are only ever search keys, so a poor
+   * suggestion can surface a real fact at a bad moment but can never change or invent one.
+   */
+  async enrich(companyId: string, suggest: (facts: string[]) => Promise<string[][]>, limit = 8): Promise<number> {
+    const waiting = this.store.listRecords(companyId)
+      .flatMap((r) => r.facts.filter((f) => f.status === "current" && !f.aliases).map((f) => ({ recordId: r.id, fact: f }))).slice(0, limit);
+    if (!waiting.length) return 0;
+    const words = await suggest(waiting.map((w) => w.fact.text));
+    if (words.length !== waiting.length) return 0;
+    // Re-read before writing: a text may have been consolidated while the model was thinking.
+    this.store.transaction(() => {
+      waiting.forEach(({ recordId, fact }, i) => {
+        const record = this.store.getRecord(companyId, recordId);
+        const current = record?.facts.find((f) => f.id === fact.id && f.text === fact.text);
+        if (!record || !current) return;
+        current.aliases = [...new Set(words[i].flatMap((w) => wordsOf(w.slice(0, 40))))].slice(0, 10);
+        this.store.putRecord(record);
+      });
+    });
+    return waiting.length;
   }
 
   /** Acknowledge a preference only after consolidation persisted it for this sender and message. */

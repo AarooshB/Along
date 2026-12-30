@@ -16,6 +16,15 @@ const FAILURE_LANGUAGE =
 const SUCCESS_CLAIM =
   /\b(i(?:'ve| have)?(?: just)? (created|added|saved|assigned|updated|generated|scheduled|made|set up|recorded|sent|emailed|submitted|deleted)|(has|have) been (created|saved|added|assigned|updated|generated|scheduled|recorded|sent|submitted|deleted)|(task|ticket|schedule|profile|file|email|document|spreadsheet|form)( #?\d+)? (is|was) (created|saved|added|updated|generated|sent|submitted|deleted))\b|^\s*(sent|submitted|deleted)[.!]\s*$/i;
 
+const PROMISED_MESSAGE =
+  /\b(?:I['’]ll|I will) (?:ask|tell|text|message|let|check with|notify|pass (?:it|this|that) (?:on|along) to) ((?!I\b|I['’])[A-Z][a-z]+|(?:the|your) manager)\b/;
+
+/** Tool errors are written for the model. A person gets only the sentences that make sense to them. */
+export function errorForPeople(message: string): string {
+  return message.replace(/^Invalid arguments for "[^"]+": /, "").split(/(?<=[.?!])\s+/)
+    .filter((s) => !/\bthe user\b|\bask (?:for|whether)\b|^(?:Use|Set|Omit|Call|Give|Pass|Provide|Confirm)\b|\b(?:weekStart|periodEnd|availabilityLimits|[a-z]+_[a-z_]+)\b/.test(s)).join(" ").trim();
+}
+
 export interface ReplyGuardResult {
   reply: string;
   /** Present when the reply was corrected. */
@@ -36,6 +45,13 @@ export function guardReply(
   const failedOnly = mutating.filter(
     (r, i) => !r.ok && !succeeded.has(r.tool) && !mutating.slice(i + 1).some((later) => later.ok),
   );
+  // "I'll ask Alex" is a promise only message_person can keep (live 2026-12-27: promised with no tool call).
+  const promise = PROMISED_MESSAGE.exec(reply);
+  if (promise && !toolResults.some((r) => r.tool === "message_person" && r.ok)) {
+    const who = /manager/i.test(promise[1]) ? "your manager" : promise[1];
+    return { reply: `I haven't passed anything on to ${who}. If you want me to, tell me what to say.`, reason: "message promised without sending one" };
+  }
+
   const claimsSuccess = SUCCESS_CLAIM.test(reply);
 
   // Case 1: a state-changing tool failed and never succeeded, but the reply claims success
@@ -43,7 +59,7 @@ export function guardReply(
   if (failedOnly.length > 0 && (claimsSuccess || !FAILURE_LANGUAGE.test(reply))) {
     const first = failedOnly[0];
     // Loop-guard refusals (call_limit) are instructions to the model, never user-facing text.
-    const detail = first.errorType === "call_limit" ? "" : truncate(first.error ?? "", 200);
+    const detail = first.errorType === "call_limit" ? "" : truncate(errorForPeople(first.error ?? ""), 200);
     return { reply: `${first.tool.replaceAll("_", " ")} did not complete. ${detail}`.trim(), reason: `unacknowledged ${first.tool} failure` };
   }
 

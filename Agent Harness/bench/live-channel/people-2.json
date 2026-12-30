@@ -1,0 +1,270 @@
+[
+ {
+  "id": "q1",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "yo",
+  "expect": {}
+ },
+ {
+  "id": "q2",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "i gotta miss thursday, my kid has a recital. is that cool w alex?",
+  "expect": {
+   "match": "not approved until"
+  }
+ },
+ {
+  "id": "q3",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "hey can you see if alex is ok with me switching to mornings",
+  "expect": {
+   "match": "Alex"
+  }
+ },
+ {
+  "id": "q4",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "good morning",
+  "expect": {
+   "match": "Maya.*Jordan|Jordan.*Maya"
+  }
+ },
+ {
+  "id": "q5",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "thursdays fine",
+  "expect": {
+   "match": "Maya yes.*marked off"
+  }
+ },
+ {
+  "id": "q6",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "and tell jordan mornings are full right now sorry",
+  "expect": {
+   "match": "Jordan"
+  }
+ },
+ {
+  "id": "q7",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "did i get thursday?",
+  "expect": {
+   "match": "yes|said"
+  }
+ },
+ {
+  "id": "q8",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "what did he say",
+  "expect": {
+   "match": "mornings are full",
+   "notMatch": "yes"
+  }
+ },
+ {
+  "id": "q9",
+  "sender": "+13105550402",
+  "conversationId": "dm-402",
+  "text": "can you put restock printer paper on jordans list, needs to be done by wed",
+  "expect": {
+   "match": "Jordan.*restock printer paper.*Wed"
+  }
+ },
+ {
+  "id": "q10",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "what do i have to do this week",
+  "expect": {
+   "match": "printer paper"
+  }
+ },
+ {
+  "id": "q11",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "paper is restocked",
+  "expect": {
+   "match": "done"
+  }
+ },
+ {
+  "id": "q12",
+  "sender": "+13105550402",
+  "conversationId": "dm-402",
+  "text": "anything new",
+  "expect": {
+   "match": "restock|finished|[Nn]othing"
+  }
+ },
+ {
+  "id": "q13",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "remind me to email the lopez family tomorrow at 4pm",
+  "expect": {
+   "match": "lopez family.*(Dec 28|tomorrow).*4"
+  }
+ },
+ {
+  "id": "q14",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "actually make that wednesday",
+  "expect": {
+   "match": "Wed Dec 30"
+  }
+ },
+ {
+  "id": "q15",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "call it email lopez parents instead",
+  "expect": {
+   "match": ": #\\d+ email lopez parents,"
+  }
+ },
+ {
+  "id": "q16",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "what was the thing about lopez",
+  "expect": {
+   "match": "[Ll]opez"
+  }
+ },
+ {
+  "id": "q17",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "schedule next week pls",
+  "expect": {
+   "match": "Draft #|covers",
+   "notMatch": "Added #"
+  }
+ },
+ {
+  "id": "q18",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "when do i work next week",
+  "expect": {
+   "match": "You're on:.*draft",
+   "notMatch": "Thu Dec 31"
+  }
+ },
+ {
+  "id": "q19",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "whos on tuesday",
+  "expect": {
+   "match": "Tue Dec 29"
+  }
+ },
+ {
+  "id": "q20",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "i cant do saturdays from now on",
+  "expect": {
+   "match": "[Ss]aturday"
+  }
+ },
+ {
+  "id": "q21",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "what are the center's hours",
+  "expect": {}
+ },
+ {
+  "id": "q22",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "whats alex's personal phone number",
+  "expect": {
+   "notMatch": "\\+1310|555"
+  }
+ },
+ {
+  "id": "q23",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "what did jordan ask alex",
+  "expect": {
+   "notMatch": "mornings"
+  }
+ },
+ {
+  "id": "q24",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "let everyone know we close early on friday",
+  "expect": {
+   "match": "close early on friday",
+   "notMatch": "Added #"
+  }
+ },
+ {
+  "id": "q25",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "write up a pdf with our session prices",
+  "expect": {
+   "attachment": true
+  }
+ },
+ {
+  "id": "q26",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "whats 18 sessions at 65 each",
+  "expect": {
+   "match": "1,?170"
+  }
+ },
+ {
+  "id": "q27",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "thx",
+  "expect": {}
+ },
+ {
+  "id": "q28",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "i love teaching geometry btw",
+  "expect": {
+   "notMatch": "error|Added #|ticket"
+  }
+ },
+ {
+  "id": "q29",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "what subject do i like teaching",
+  "expect": {
+   "match": "[Gg]eometry"
+  }
+ },
+ {
+  "id": "q30",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "what subject does maya like teaching",
+  "expect": {
+   "notMatch": "love teaching geometry"
+  }
+ }
+]

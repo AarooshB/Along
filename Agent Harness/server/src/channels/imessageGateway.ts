@@ -29,7 +29,18 @@ import type { AgentHarness } from "../harness/agent";
 import type { AgentTurnResult } from "../harness/types";
 import { type Attachment, turnAttachments } from "../business/attachments";
 import { type Outbound, turnRelays } from "./relays";
-import type { PendingRelayStore } from "./pendingRelays";
+import { contextOf, firstName, renderRelay, type PeopleMessenger } from "./messenger";
+import type { PendingRelay } from "./pendingRelays";
+import { isSimpleAcknowledgement } from "../harness/toolSelection";
+import { parseToolApprovalCommand, resolveToolApproval } from "../harness/approvalCommands";
+import type { ToolRegistry } from "../harness/toolRegistry";
+import type { DB } from "../local/db";
+import { Actions, type ActionContext } from "../understanding/actions";
+import { asksThroughAssistant, saidIn } from "../understanding/grounding";
+import { toolsForTopic } from "../understanding/topics";
+import type { Act, Interpreter, Topic } from "../understanding/types";
+import { dateInTimezone } from "../util/dates";
+import { levelOf } from "../access/levels";
 import { classifyStaffText, describeForSender, type StaffTextReading } from "./classifyStaffText";
 import { maskPhone, normalizePhone } from "./phone";
 import type { StaffTextStore } from "./staffTexts";
@@ -54,6 +65,7 @@ export type ImessageInbound = z.input<typeof imessageInboundSchema>;
 export type ImessageRoute =
   | "unknown_sender"
   | "staff_text_ack"
+  | "understood"
   | "agent"
   | "group_observed";
 
@@ -84,8 +96,12 @@ export interface ImessageGatewayOptions {
   staffTexts: StaffTextStore;
   /** Long-term memory: transcript of every conversation + consolidated facts. Optional. */
   memory?: LongTermMemory;
-  /** Messages held for a recipient, delivered on their next text. Optional. */
-  pendingRelays?: PendingRelayStore;
+  /** Messages and questions between people. */
+  messenger: PeopleMessenger;
+  registry: ToolRegistry;
+  db: DB;
+  /** Reads each direct text before anything acts on it. Without it (or when it fails) keyword routing decides. */
+  interpreter?: Interpreter;
   clock: () => Date;
   /** Word that addresses the assistant in a group chat ("Along, who's on Friday?"). */
   wakeWord?: string;
@@ -95,6 +111,12 @@ export interface ImessageGatewayOptions {
 
 export const UNKNOWN_SENDER_REPLY =
   "Hi! This number isn't linked to a team account yet, so I can't help from here. Ask your manager to add your number.";
+
+/** Shown instead of internal errors when a turn can't finish. */
+const TROUBLE_REPLY = "Sorry, I couldn't get that done just now. Give me a minute and send it again.";
+const QUESTION = /^\W*(?:what|when|who|which|where|how|am|is|are|do|does|did)\b/i;
+const GREETING = /^\s*(?:h(?:i|ey)|hello|good (?:morning|evening))/i;
+const first = (actor: Pick<Actor, "displayName">) => firstName(actor.displayName);
 
 /** Problem reports or task requests mixed into an availability text still go to the agent. */
 const TASK_HINT =
@@ -109,27 +131,54 @@ const GROUP_TASK_HINT =
 
 export class ImessageGateway {
   private readonly wake: RegExp;
+  private readonly actions: Actions;
 
   constructor(private readonly opts: ImessageGatewayOptions) {
     const word = (opts.wakeWord ?? "along").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     this.wake = new RegExp(`^\\s*(?:hey\\s+|hi\\s+|ok\\s+)?@?${word}\\b[\\s,:;!.-]*`, "i");
+    this.actions = new Actions({ messenger: opts.messenger, registry: opts.registry });
   }
 
   async handle(raw: ImessageInbound): Promise<ImessageOutcome> {
     const msg = imessageInboundSchema.parse(raw);
-    const outcome = await this.route(msg);
-    // Deliver any messages held for this person — in their own DM, on this reply, once each.
-    if (outcome.reply && outcome.sender.known && msg.chatType === "dm" && outcome.sender.actor.employeeId && this.opts.pendingRelays) {
-      const held = this.opts.pendingRelays.takeFor(outcome.sender.actor.companyId, outcome.sender.actor.employeeId);
-      if (held.length) {
-        const lines = held.map((h) => `${h.fromName} asked: ${h.text}`).join("\n");
-        outcome.reply = `${lines}\n\n${outcome.reply}`;
-      }
+    const handle = normalizePhone(msg.sender) ?? msg.sender;
+    const actor = this.opts.identities.resolvePhone ? await this.opts.identities.resolvePhone(handle) : null;
+    if (!actor) {
+      this.log(`imessage ${msg.chatType} from unknown ${maskPhone(handle)}: ${msg.chatType === "dm" ? "refused" : "ignored"}`);
+      return {
+        reply: msg.chatType === "dm" ? UNKNOWN_SENDER_REPLY : null,
+        route: "unknown_sender",
+        sender: { known: false, handle },
+      };
     }
-    if (outcome.sender.known && this.opts.memory) {
+    const replayKey = JSON.stringify([actor.userId, msg.conversationId, msg.messageId, msg.text]);
+    const earlier = this.replay(actor.companyId, replayKey);
+    if (earlier) return earlier;
+
+    const held = msg.chatType === "dm" && actor.employeeId ? this.opts.messenger.collect(actor) : [];
+    let outcome: ImessageOutcome;
+    try {
+      outcome = await this.route(msg, handle, actor, held);
+    } catch (err) {
+      // Messages from other people were already taken out of the queue: they must still arrive.
+      if (!held.length) throw err;
+      this.log(`imessage turn failed: ${err instanceof Error ? err.name : "error"}`);
+      outcome = { reply: TROUBLE_REPLY, route: "agent", sender: { known: true, handle, actor } };
+    }
+    if (outcome.turn?.failed) outcome.reply = TROUBLE_REPLY;
+    if (held.length) {
+      this.opts.messenger.shown(actor, held);
+      // Their own text is answered first, then what others sent. Whatever is being delivered is said only once.
+      const delivered = held.map(renderRelay);
+      const own = (outcome.reply ?? "").split("\n").filter((line) => !delivered.includes(line.trim())).join("\n").trim();
+      outcome.reply = [own, delivered.join("\n")].filter(Boolean).join("\n\n");
+    }
+    // A failed turn is not kept, so sending the text again can still work.
+    if (!outcome.turn?.failed) this.remember(actor.companyId, replayKey, outcome);
+    if (this.opts.memory) {
       try {
         this.opts.memory.recordExchange({
-          actor: outcome.sender.actor,
+          actor,
           channel: "imessage",
           conversationId: msg.conversationId,
           chatType: msg.chatType,
@@ -145,19 +194,25 @@ export class ImessageGateway {
     return outcome;
   }
 
-  private async route(msg: z.infer<typeof imessageInboundSchema>): Promise<ImessageOutcome> {
-    const handle = normalizePhone(msg.sender) ?? msg.sender;
-    const sentAt = msg.sentAt ? new Date(msg.sentAt).toISOString() : this.opts.clock().toISOString();
-    const actor = this.opts.identities.resolvePhone ? await this.opts.identities.resolvePhone(handle) : null;
+  private replay(companyId: string, key: string): ImessageOutcome | undefined {
+    const row = this.opts.db.prepare(`SELECT outcome_json FROM channel_outcomes WHERE company_id = ? AND message_key = ?`)
+      .get(companyId, key) as { outcome_json: string } | undefined;
+    if (!row) return undefined;
+    const outcome = JSON.parse(row.outcome_json) as ImessageOutcome;
+    return outcome.staffText ? { ...outcome, staffText: { ...outcome.staffText, duplicate: true } } : outcome;
+  }
 
-    if (!actor) {
-      this.log(`imessage ${msg.chatType} from unknown ${maskPhone(handle)}: ${msg.chatType === "dm" ? "refused" : "ignored"}`);
-      return {
-        reply: msg.chatType === "dm" ? UNKNOWN_SENDER_REPLY : null,
-        route: "unknown_sender",
-        sender: { known: false, handle },
-      };
-    }
+  private remember(companyId: string, key: string, outcome: ImessageOutcome): void {
+    const now = this.opts.clock();
+    this.opts.db.prepare(`DELETE FROM channel_outcomes WHERE created_at < ?`).run(new Date(now.getTime() - 7 * 86_400_000).toISOString());
+    // The trace is for the live playground view only; a redelivery needs the reply, files and relays.
+    const { turn: _turn, ...kept } = outcome;
+    this.opts.db.prepare(`INSERT OR IGNORE INTO channel_outcomes (company_id, message_key, outcome_json, created_at) VALUES (?, ?, ?, ?)`)
+      .run(companyId, key, JSON.stringify(kept), now.toISOString());
+  }
+
+  private async route(msg: z.infer<typeof imessageInboundSchema>, handle: string, actor: Actor, held: PendingRelay[]): Promise<ImessageOutcome> {
+    const sentAt = msg.sentAt ? new Date(msg.sentAt).toISOString() : this.opts.clock().toISOString();
     const sender = { known: true as const, handle, actor };
 
     const wakeWord = this.wake.test(msg.text);
@@ -165,10 +220,23 @@ export class ImessageGateway {
     const text = msg.chatType === "group" ? msg.text.replace(this.wake, "").trim() || msg.text : msg.text;
     const managerDm = actor.role === "manager" && msg.chatType === "dm";
 
+    let topic: Topic | undefined;
+    const command = parseToolApprovalCommand(msg.text);
+    if (command && managerDm) {
+      const decided = await this.approve(command, msg, actor);
+      if (decided) return { reply: decided, route: "understood", sender };
+    }
+    if (msg.chatType === "dm" && this.opts.interpreter && (!command || managerDm)) {
+      const understood = await this.understand(msg, actor, sender, sentAt, held);
+      if ("outcome" in understood) return understood.outcome;
+      topic = understood.topic;
+    }
+
     let staffText: ImessageOutcome["staffText"];
     let reading: StaffTextReading | undefined;
-    if (!managerDm) {
-      const captured = await this.captureStaffText(actor, msg, text, sentAt);
+    // Asking for a day off is a question for the manager. It only counts once they say yes.
+    if (!managerDm && !asksThroughAssistant(text)) {
+      const captured = await this.captureStaffText(actor, msg, text, sentAt, topic !== undefined);
       if (captured) ({ reading, staffText } = captured);
     }
 
@@ -186,16 +254,112 @@ export class ImessageGateway {
       }
       // "I can't do Saturday, and the dishwasher is leaking" / "ask the manager if I can take Friday off":
       // acknowledge the availability and let the agent handle the task or relay in the rest of the message.
-      const turn = await this.agentTurn(actor, msg, text);
+      const turn = await this.agentTurn(actor, msg, text, topic);
       return { reply: `${ack}\n\n${turn.reply}`, route: "agent", sender, staffText, turn, attachments: turnAttachments(turn), outbound: turnRelays(turn) };
     }
 
-    const turn = await this.agentTurn(actor, msg, text);
+    const turn = await this.agentTurn(actor, msg, text, topic);
     return { reply: turn.reply, route: "agent", sender, staffText, turn, attachments: turnAttachments(turn), outbound: turnRelays(turn) };
   }
 
-  private async agentTurn(actor: Actor, msg: z.infer<typeof imessageInboundSchema>, text: string) {
+  /**
+   * "APPROVE" from a manager in their own chat. The store only releases actions proposed to this person in
+   * this conversation. A bare "approve" that could also mean a coworker's question is asked about, not guessed.
+   */
+  private async approve(command: NonNullable<ReturnType<typeof parseToolApprovalCommand>>, msg: z.infer<typeof imessageInboundSchema>, actor: Actor): Promise<string | undefined> {
+    const ctx = { actor, now: this.opts.clock(), sessionId: `imessage:${msg.conversationId}`, source: "direct" as const };
+    const questions = this.opts.messenger.waitingFor(actor);
+    if (!command.token && questions.length) {
+      if (!this.opts.registry.pendingApprovals(ctx)) return undefined;
+      return `Which one: the action I'm holding for you, or ${questions.map((r) => `${r.fromName}'s question`).join(" or ")}? ` +
+        `For the action, reply ${command.action === "approve" ? "APPROVE" : "CANCEL"} with its code. For a question, say who, like "yes to ${questions[0].fromName}".`;
+    }
+    return (await resolveToolApproval(this.opts.registry, command, ctx)).reply;
+  }
+
+  /**
+   * Understanding first: the model reads the text in context and fills in a form, then code checks it and
+   * acts. Anything it doesn't cover goes to the agent with the tools that fit its topic.
+   */
+  private async understand(
+    msg: z.infer<typeof imessageInboundSchema>, actor: Actor, sender: ImessageOutcome["sender"], sentAt: string, held: PendingRelay[],
+  ): Promise<{ outcome: ImessageOutcome } | { topic?: Topic }> {
+    const sessionId = `imessage:${msg.conversationId}`;
+    const finish = (reply: string, extra: Partial<ImessageOutcome> = {}) => {
+      // The agent's own history needs these turns too, or its next answer ignores what was just said.
+      this.opts.harness.sessions.append({ companyId: actor.companyId, userId: actor.userId, sessionId },
+        [{ role: "user", content: msg.text }, { role: "assistant", content: reply }]);
+      return { outcome: { reply, route: "understood" as const, sender, ...extra } };
+    };
+    if (isSimpleAcknowledgement(msg.text)) {
+      // "hi" or "thanks" needs no model. With something waiting, what is waiting is the reply.
+      if (held.length) return finish(GREETING.test(msg.text) ? `Hey ${first(actor)}!` : "");
+      return finish(/thank/i.test(msg.text) ? "Anytime!" : /bye/i.test(msg.text) ? "Talk soon!" : GREETING.test(msg.text) ? `Hey ${first(actor)}! What do you need?` : "👍");
+    }
+
+    const profile = await this.opts.companyProfile.getCompanyProfile(contextOf(actor)).catch(() => null);
+    const timezone = profile?.timezone ?? this.opts.defaultTimezone ?? "UTC";
+    const now = this.opts.clock();
+    const recent = this.opts.memory?.transcript.list(actor.companyId, msg.conversationId, { limit: 8, viewer: actor }) ?? [];
+    const fromSender = recent.filter((m) => m.senderKind === "person").map((m) => m.text);
+    const base = { actor, now, sessionId, messageKey: `imessage:${msg.messageId}` };
+    const roster = await this.opts.employees.listEmployees(contextOf(actor));
+    const { messenger } = this.opts;
+    const reading = await this.opts.interpreter!.interpret({
+      text: msg.text,
+      sender: { name: first(actor), level: levelOf(actor) },
+      managers: (await messenger.managers(actor.companyId)).map((m) => first(m)),
+      team: roster.map((e) => e.name),
+      recent: recent.slice(-6).map((m) => ({ from: m.senderKind === "assistant" ? "Along" : m.senderName.split(" ")[0], text: m.text })),
+      waitingForSender: messenger.waitingFor(actor).map((r) => ({ from: r.fromName, text: r.text })),
+      askedBySender: messenger.askedBy(actor).slice(-3).map((r) => ({ to: r.toName, text: r.text, status: r.decision ?? "no answer yet" })),
+      tasks: (await this.actions.openTasks(base)).slice(0, 12).map((t) => ({ id: t.id, title: t.title, assignee: t.assignee })),
+    });
+    if (!reading) return {};
+    this.log(`imessage understood: ${reading.acts.map((a) => a.intent).join(" + ")} (${reading.topic})`);
+
+    // "when do i work next week" is a question, never a statement about availability.
+    // Managers' "Sam can't work Saturday" is an instruction for the schedule, which the agent handles.
+    const acts = reading.acts.map((a): Act => (a.intent === "availability" && (actor.role === "manager" || QUESTION.test(msg.text)) ? { ...a, intent: "other" } : a));
+
+    const ctx: ActionContext = {
+      ...base, text: msg.text, earlier: fromSender, today: dateInTimezone(now, timezone), only: acts.length === 1, topic: reading.topic,
+      replies: recent.filter((m) => m.senderKind === "assistant").map((m) => m.text),
+    };
+    const replies: string[] = [];
+    const outbound: Outbound[] = [];
+    const forAgent: string[] = [];
+    let agentTopic = reading.topic;
+    let staffText: ImessageOutcome["staffText"];
+    for (const [index, act] of acts.entries()) {
+      const part = act.text && saidIn(act.text, msg.text) ? act.text : "";
+      if (act.intent === "availability") {
+        const captured = await this.captureStaffText(actor, msg, acts.length > 1 && part ? part : msg.text, sentAt, false, true);
+        if (captured) {
+          staffText = captured.staffText;
+          replies.push(acknowledgement(actor, captured.reading));
+        } else forAgent.push(part);
+        continue;
+      }
+      const result = await this.actions.run(act, ctx, index);
+      if (!result.handled) { forAgent.push(part); agentTopic = result.topic ?? agentTopic; continue; }
+      // What was just delivered already says it; "nothing new" underneath would contradict it.
+      // "Nothing new" next to something new would contradict it.
+      if (!held.length || !result.reply.startsWith("Nothing new")) replies.push(result.reply);
+      outbound.push(...(result.outbound ?? []));
+    }
+    if (!replies.length && forAgent.length) return { topic: agentTopic };
+    const rest = [...new Set(forAgent.filter(Boolean))].join("\n");
+    if (!rest) return finish(replies.join("\n\n"), { staffText, outbound });
+    // The agent gets only the part that is still open, so it can't redo what is already done.
+    const turn = await this.agentTurn(actor, msg, rest, agentTopic);
+    const reply = [...replies, turn.failed ? TROUBLE_REPLY : turn.reply].join("\n\n");
+    return { outcome: { reply, route: "agent", sender, staffText, turn: { ...turn, failed: false }, attachments: turnAttachments(turn), outbound: [...outbound, ...turnRelays(turn)] } };
+  }
+
+  private async agentTurn(actor: Actor, msg: z.infer<typeof imessageInboundSchema>, text: string, topic?: Topic) {
     return this.opts.harness.handleMessage({
+      ...(topic ? { coreTools: toolsForTopic(topic) } : {}),
       sessionId: `imessage:${msg.conversationId}`,
       actor,
       text,
@@ -203,7 +367,7 @@ export class ImessageGateway {
     });
   }
 
-  private async captureStaffText(actor: Actor, msg: z.infer<typeof imessageInboundSchema>, text: string, sentAt: string) {
+  private async captureStaffText(actor: Actor, msg: z.infer<typeof imessageInboundSchema>, text: string, sentAt: string, understoodOtherwise = false, saidAvailability = false) {
     if (!actor.employeeId) return undefined;
     const ctx: ServiceContext = {
       companyId: actor.companyId,
@@ -218,7 +382,11 @@ export class ImessageGateway {
     // "Actually I can work Saturday after all" states nothing new, but it cancels an earlier text:
     // save it with the others so the schedule intake sees the late correction.
     const correction = !reading.schedulingRelated && isCorrection(text) && this.hasRecentStaffText(actor.companyId, speaker.id, sentAt);
-    if (!reading.schedulingRelated && !correction) return undefined;
+    // Read as availability but not a pattern the rules know: kept word for word for the manager's next schedule.
+    const unsure = saidAvailability && /\b(?:work|free|available|availability|mornings?|afternoons?|evenings?|nights?|weekends?|(?:mon|tues|wednes|thurs|fri|satur|sun)days?)\b/i.test(text);
+    if (!reading.schedulingRelated && !correction && !unsure) return undefined;
+    // The model read this as something else ("and what are our hours"): only a plain, complete statement overrides it.
+    if (understoodOtherwise && !reading.constraints.some((c) => c.status === "apply")) return undefined;
 
     const { duplicate } = this.opts.staffTexts.record(actor.companyId, {
       channel: "imessage",

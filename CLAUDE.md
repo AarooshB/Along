@@ -22,7 +22,8 @@ and writes the reply. Code does the real work. See [README.md](README.md) for th
 ```
 ~/Desktop/HarnessPlaygroundAlong/
 ├── Along/                          main git checkout (branch harness-draft2)
-├── Along-Business-Integrations/    worktree: reliability-autonomy  ← latest
+├── Along-Business-Integrations/    worktree: reliability-autonomy
+├── Along-full-optimization/        worktree: full-optimization  ← latest
 ├── Along-AgentTest1/               worktree: agenttest1
 ├── Along-Scheduling-Long-Context/  worktree: rawharness-scheduling-long-context
 ├── Along-<branch>/                 created by ./launch.sh for any other branch
@@ -46,7 +47,8 @@ Each branch has its own folder (a git worktree). **Edit and commit in the folder
 | `rawharness` | Manager conversation code organized and documented |
 | `harness-draft2` | Natural manager texting, web research and utility tools |
 | `business_integrations` | Documents, files, spreadsheets, mock email, restricted browser, approval-gated pipeline |
-| `reliability-autonomy` | **Latest.** Reliability and autonomy work (39/40 held-out), files sent to the iPhone as attachments |
+| `reliability-autonomy` | Reliability and autonomy work (39/40 held-out), files sent to the iPhone as attachments |
+| `full-optimization` | **Latest.** Understands each text before acting, questions and answers between people, access levels, better memory |
 
 Other GitHub branches (`along-evals`, `milestone-t-tickets`, `codex/interaction-interface`) are separate
 experiments: Router Evals and Along Platform work. Leave them alone unless asked.
@@ -121,3 +123,9 @@ Each project has its own guide. Follow it when you edit:
   allows). The instant/proactive path (Option A) is built and tested — set **`IMESSAGE_RELAY=instant`** in
   `.along-env/agent-harness.env` once the Photon plan allows agent-initiated sends.
   **TODO (owner, after paying for Photon): upgrade the plan, then set `IMESSAGE_RELAY=instant` for instant relay.**
+- 2026-12-27: `full-optimization` (from `main`). In **staff mode** every direct text is read by the model into a small form, checked
+  against the sender's words, then acted on by code. See `Agent Harness/docs/understanding.md`. Adds tracked questions between
+  people (a manager's yes books the day off), access levels (staff < lead < manager < owner), "tell everyone", schedule and task
+  questions answered from the data, `APPROVE` in a manager's own chat, and ranked, typo-tolerant memory search. Run
+  `./launch.sh full-optimization staff`. Check it off Photon with `scripts/live-channel.ts` and the `bench/live-channel/people*.json`
+  scripts (needs Ollama and the solver). Not yet tested on Photon.

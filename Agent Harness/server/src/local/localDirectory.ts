@@ -7,6 +7,7 @@ import type {
   Role,
   ServiceContext,
 } from "../contracts";
+import { levelOf, type AccessLevel } from "../access/levels";
 import { hasRole } from "./scheduler/solver";
 import { normalizePhone } from "../channels/phone";
 import type { DB } from "./db";
@@ -21,7 +22,28 @@ import type { CompanySeed } from "./seeds";
 export class LocalDirectory implements IdentityService, EmployeeDirectory {
   private readonly rosters = new Map<string, Pick<CompanySeed, "employees" | "shiftTemplates" | "schedulingConstraints">>();
 
+  private readonly levels = new Map<string, AccessLevel>();
+
   constructor(private readonly db: DB) {}
+
+  /** Place a roster employee in the hierarchy (seed `accessLevels`, then ACCESS_LEVELS). */
+  setLevel(companyId: string, employeeId: string, level: AccessLevel): void {
+    if (!this.rosters.get(companyId)?.employees.some((e) => e.id === employeeId)) {
+      throw new Error(`Access level: "${companyId}/${employeeId}" is not on a roster.`);
+    }
+    this.levels.set(`${companyId}/${employeeId}`, level);
+  }
+
+  private withLevel(actor: Actor): Actor {
+    const set = actor.employeeId ? this.levels.get(`${actor.companyId}/${actor.employeeId}`) : undefined;
+    return set ? { ...actor, level: levelOf({ role: actor.role, level: set }) } : { ...actor, level: levelOf(actor) };
+  }
+
+  /** A day off a manager approved: from now on every roster read, and so every schedule, carries it. */
+  approveTimeOff(companyId: string, employeeId: string, date: string, approvedBy: string, at: Date): void {
+    this.db.prepare(`INSERT OR IGNORE INTO approved_time_off (company_id, employee_id, date, approved_by, created_at) VALUES (?, ?, ?, ?, ?)`)
+      .run(companyId, employeeId, date, approvedBy, at.toISOString());
+  }
 
   seed(seeds: CompanySeed[]): void {
     const insert = this.db.prepare(
@@ -33,6 +55,7 @@ export class LocalDirectory implements IdentityService, EmployeeDirectory {
         shiftTemplates: s.shiftTemplates,
         schedulingConstraints: s.schedulingConstraints,
       });
+      for (const [employeeId, level] of Object.entries(s.accessLevels ?? {})) this.setLevel(s.profile.companyId, employeeId, level);
       for (const u of s.testUsers) {
         insert.run(u.userId, s.profile.companyId, u.role, u.displayName, u.employeeId ?? null);
       }
@@ -90,7 +113,7 @@ export class LocalDirectory implements IdentityService, EmployeeDirectory {
 
   async resolve(userId: string): Promise<Actor | null> {
     const row = this.db.prepare(`SELECT * FROM users WHERE user_id = ?`).get(userId) as UserRow | undefined;
-    return row ? toActor(row) : null;
+    return row ? this.withLevel(toActor(row)) : null;
   }
 
   /**
@@ -111,17 +134,17 @@ export class LocalDirectory implements IdentityService, EmployeeDirectory {
     const account = this.db
       .prepare(`SELECT * FROM users WHERE company_id = ? AND employee_id = ? ORDER BY role LIMIT 1`)
       .get(row.company_id, row.employee_id) as UserRow | undefined;
-    if (account) return toActor(account);
+    if (account) return this.withLevel(toActor(account));
     const employee = this.rosters.get(row.company_id)?.employees.find((e) => e.id === row.employee_id);
     if (!employee) return null;
-    return {
+    return this.withLevel({
       userId: `staff:${row.company_id}:${employee.id}`,
       companyId: row.company_id,
       // Roster staff without an account are employees; manager rights come only from a user account.
       role: "employee",
       displayName: employee.role ? `${employee.name} (${employee.role})` : employee.name,
       employeeId: employee.id,
-    };
+    });
   }
 
   /**
@@ -161,17 +184,30 @@ export class LocalDirectory implements IdentityService, EmployeeDirectory {
         ? this.db.prepare(`SELECT * FROM users WHERE company_id = ? ORDER BY role, user_id`).all(companyId)
         : this.db.prepare(`SELECT * FROM users ORDER BY company_id, role, user_id`).all()
     ) as UserRow[];
-    return rows.map(toActor);
+    return rows.map((r) => this.withLevel(toActor(r)));
   }
 
   // ── EmployeeDirectory ──
 
   roster(companyId: string) {
-    return this.rosters.get(companyId) ?? null;
+    const roster = this.rosters.get(companyId);
+    if (!roster) return null;
+    const rows = this.db.prepare(`SELECT employee_id, date FROM approved_time_off WHERE company_id = ? ORDER BY date`)
+      .all(companyId) as { employee_id: string; date: string }[];
+    if (!rows.length) return roster;
+    return {
+      ...roster,
+      employees: roster.employees.map((e) => {
+        const known = e.approvedTimeOff ?? [];
+        const extra = rows.filter((r) => r.employee_id === e.id && !known.some((k) => k.date === r.date && !k.start && !k.end));
+        // The contract allows 100 windows: keep the latest ones.
+        return extra.length ? { ...e, approvedTimeOff: [...known, ...extra.map((r) => ({ date: r.date }))].slice(-100) } : e;
+      }),
+    };
   }
 
   async listEmployees(ctx: ServiceContext): Promise<Employee[]> {
-    return this.rosters.get(ctx.companyId)?.employees ?? [];
+    return this.roster(ctx.companyId)?.employees ?? [];
   }
 
   async resolveEmployee(ctx: ServiceContext, nameOrRole: string): Promise<EmployeeMatch> {

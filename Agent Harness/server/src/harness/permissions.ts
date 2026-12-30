@@ -103,6 +103,8 @@ export interface ApprovalStore {
    * A bare "approve" / "cancel" from the same caller in the same conversation: claims the pending action
    * only when exactly one is waiting. `key` stands in for the token in the idempotency key.
    */
+  /** How many actions wait for this caller in this conversation. Claims nothing. */
+  count?(ctx: ToolContext): number;
   takeOnly?(ctx: ToolContext, action: "approve" | "cancel"): { pending: number; call?: ApprovalCall; key?: string };
 }
 
@@ -178,6 +180,11 @@ export class SqliteApprovalStore implements ApprovalStore {
       RETURNING payload
     `).get(tokenDigest(token), ...scope(ctx), ctx.now.getTime()) as { payload: string } | undefined;
     return row ? JSON.parse(row.payload) as ApprovalCall : undefined;
+  }
+
+  count(ctx: ToolContext): number {
+    return (this.db.prepare(`SELECT COUNT(*) AS n FROM tool_approvals WHERE company_id = ? AND user_id = ? AND session_id = ? AND expires_at > ?`)
+      .get(...scope(ctx), ctx.now.getTime()) as { n: number }).n;
   }
 
   takeOnly(ctx: ToolContext, _action: "approve" | "cancel"): { pending: number; call?: ApprovalCall; key?: string } {

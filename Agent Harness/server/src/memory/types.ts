@@ -13,9 +13,10 @@
  * DM is never shown to their coworkers:
  *   company           – said in a group chat everyone in the company is in
  *   managers          – said by a manager in a DM
+ *   owners            – said by the owner in a DM (not visible to managers)
  *   person:<employee> – said in that employee's DM (visible to them and to managers)
  */
-export type Audience = "company" | "managers" | `person:${string}`;
+export type Audience = "company" | "managers" | "owners" | `person:${string}`;
 
 export const MEMORY_TYPES = ["person", "preference", "fact", "decision", "workstream"] as const;
 export type MemoryType = (typeof MEMORY_TYPES)[number];
@@ -33,6 +34,8 @@ export interface MemoryFact {
   /** Local date the fact was stated (YYYY-MM-DD). Newer beats older. */
   statedOn: string;
   audience: Audience;
+  /** Other words someone might search with, added by the background job. Search keys only, never shown. */
+  aliases?: string[];
   status: "current" | "superseded" | "expired";
   /** The fact stops being true after this date (e.g. "out this weekend"); it is then expired. */
   validUntil?: string;

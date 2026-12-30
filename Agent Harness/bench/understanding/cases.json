@@ -1,0 +1,941 @@
+[
+ {
+  "split": "dev",
+  "sender": "Maya",
+  "text": "Can you add something to tasks for me called checkup 14",
+  "expect": [
+   {
+    "intent": "create_task",
+    "person": "me",
+    "task": "checkup 14"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Maya",
+  "text": "It’s called checkup 14 it’s for me due tmrw",
+  "expect": [
+   {
+    "intent": "create_task",
+    "person": "me",
+    "task": "checkup 14",
+    "due": "tmrw"
+   }
+  ],
+  "recent": [
+   {
+    "from": "Maya",
+    "text": "Can you add something to tasks for me"
+   },
+   {
+    "from": "Along",
+    "text": "Sure. What should I call the task?"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Alex",
+  "text": "show me mayas tasks",
+  "expect": [
+   {
+    "intent": "list_tasks",
+    "person": "maya"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Maya",
+  "text": "What tasks do I have",
+  "expect": [
+   {
+    "intent": "list_tasks",
+    "person": "me"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Maya",
+  "text": "Check again",
+  "expect": [
+   {
+    "intent": "list_tasks"
+   }
+  ],
+  "recent": [
+   {
+    "from": "Maya",
+    "text": "What tasks do I have"
+   },
+   {
+    "from": "Along",
+    "text": "You have no open tasks."
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Alex",
+  "text": "checkup 3",
+  "expect": [
+   {
+    "intent": "create_task",
+    "person": "maya",
+    "task": "checkup 3"
+   }
+  ],
+  "recent": [
+   {
+    "from": "Alex",
+    "text": "maya wanted to set a task shes not able to do it"
+   },
+   {
+    "from": "Along",
+    "text": "Sure. What should I call Maya's task?"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Alex",
+  "text": "make anothe task named explosion and assign jt to her due next friday",
+  "expect": [
+   {
+    "intent": "create_task",
+    "person": "maya",
+    "task": "explosion",
+    "due": "next friday"
+   }
+  ],
+  "recent": [
+   {
+    "from": "Alex",
+    "text": "checkup 3"
+   },
+   {
+    "from": "Along",
+    "text": "Added for Maya: #3 checkup 3."
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Alex",
+  "text": "tell maya hi for me",
+  "expect": [
+   {
+    "intent": "pass_message",
+    "person": "maya",
+    "text": "hi"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Maya",
+  "text": "Ask the manager if I can take Friday off",
+  "expect": [
+   {
+    "intent": "ask_person",
+    "person": "manager|alex",
+    "text": "friday off"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Alex",
+  "text": "hi does maya have a question",
+  "expect": [
+   {
+    "intent": "check_messages",
+    "person": "maya"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Alex",
+  "text": "tell maya yess",
+  "expect": [
+   {
+    "intent": "answer_request|pass_message",
+    "person": "maya",
+    "answer": "yes"
+   }
+  ],
+  "waiting": [
+   {
+    "from": "Maya",
+    "text": "Can I take Friday off? (Fri Jan 1)"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Maya",
+  "text": "So yes or Nov",
+  "expect": [
+   {
+    "intent": "check_messages"
+   }
+  ],
+  "asked": [
+   {
+    "to": "Alex",
+    "text": "Can I take Friday off?",
+    "status": "yes"
+   }
+  ],
+  "recent": [
+   {
+    "from": "Maya",
+    "text": "Thanks"
+   },
+   {
+    "from": "Along",
+    "text": "Anytime!"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Alex",
+  "text": "no sorry we're short that day",
+  "expect": [
+   {
+    "intent": "answer_request",
+    "answer": "no"
+   }
+  ],
+  "waiting": [
+   {
+    "from": "Maya",
+    "text": "Can I take Friday off? (Fri Jan 1)"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Alex",
+  "text": "yeah thats fine",
+  "expect": [
+   {
+    "intent": "answer_request",
+    "answer": "yes"
+   }
+  ],
+  "waiting": [
+   {
+    "from": "Maya",
+    "text": "Can I take Friday off? (Fri Jan 1)"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Maya",
+  "text": "can i have monday off",
+  "expect": [
+   {
+    "intent": "ask_person",
+    "person": "manager|alex"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Maya",
+  "text": "I can't work saturday",
+  "expect": [
+   {
+    "intent": "availability"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Maya",
+  "text": "im free after 5 on tuesday but not wednesday",
+  "expect": [
+   {
+    "intent": "availability"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Maya",
+  "text": "finished checkup 3",
+  "expect": [
+   {
+    "intent": "change_task",
+    "change": "done",
+    "task": "checkup 3"
+   }
+  ],
+  "tasks": [
+   {
+    "id": 3,
+    "title": "checkup 3",
+    "assignee": "Maya Patel"
+   },
+   {
+    "id": 4,
+    "title": "order whiteboard markers",
+    "assignee": "Maya Patel"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Maya",
+  "text": "move the marker one to monday",
+  "expect": [
+   {
+    "intent": "change_task",
+    "change": "due",
+    "task": "marker",
+    "due": "monday"
+   }
+  ],
+  "tasks": [
+   {
+    "id": 3,
+    "title": "checkup 3",
+    "assignee": "Maya Patel"
+   },
+   {
+    "id": 4,
+    "title": "order whiteboard markers",
+    "assignee": "Maya Patel"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Alex",
+  "text": "rename checkup 3 to final checkup",
+  "expect": [
+   {
+    "intent": "change_task",
+    "change": "rename",
+    "text": "final checkup"
+   }
+  ],
+  "tasks": [
+   {
+    "id": 3,
+    "title": "checkup 3",
+    "assignee": "Maya Patel"
+   },
+   {
+    "id": 4,
+    "title": "order whiteboard markers",
+    "assignee": "Maya Patel"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Alex",
+  "text": "make next week's schedule",
+  "expect": [
+   {
+    "intent": "other"
+   }
+  ],
+  "topic": "schedule"
+ },
+ {
+  "split": "dev",
+  "sender": "Alex",
+  "text": "make a PDF report of my open tasks",
+  "expect": [
+   {
+    "intent": "other"
+   }
+  ],
+  "topic": "files"
+ },
+ {
+  "split": "dev",
+  "sender": "Maya",
+  "text": "what's our cancellation policy",
+  "expect": [
+   {
+    "intent": "other"
+   }
+  ],
+  "topic": "company"
+ },
+ {
+  "split": "dev",
+  "sender": "Maya",
+  "text": "the printer is jammed again",
+  "expect": [
+   {
+    "intent": "other"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Alex",
+  "text": "let jordan know the center opens late tomorrow and remind me to call the landlord",
+  "expect": [
+   {
+    "intent": "pass_message",
+    "person": "jordan",
+    "text": "opens late"
+   },
+   {
+    "intent": "create_task",
+    "person": "me",
+    "task": "call the landlord"
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Maya",
+  "text": "did he say anything back",
+  "expect": [
+   {
+    "intent": "check_messages"
+   }
+  ],
+  "asked": [
+   {
+    "to": "Alex",
+    "text": "Can I take Friday off?",
+    "status": "no answer yet"
+   }
+  ],
+  "recent": [
+   {
+    "from": "Maya",
+    "text": "ask alex if I can take friday off"
+   },
+   {
+    "from": "Along",
+    "text": "I'll ask Alex next time they text me."
+   }
+  ]
+ },
+ {
+  "split": "dev",
+  "sender": "Alex",
+  "text": "Sam can't work Saturday so redo the schedule",
+  "expect": [
+   {
+    "intent": "other"
+   }
+  ],
+  "topic": "schedule"
+ },
+ {
+  "split": "dev",
+  "sender": "Maya",
+  "text": "how much is 15% of 240",
+  "expect": [
+   {
+    "intent": "other"
+   }
+  ],
+  "topic": "math_dates"
+ },
+ {
+  "split": "holdout",
+  "sender": "Maya",
+  "text": "put grade the mock exams on my list for thursday",
+  "expect": [
+   {
+    "intent": "create_task",
+    "person": "me",
+    "task": "grade the mock exams",
+    "due": "thursday"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Alex",
+  "text": "jordan needs to reorder ink by wednesday, add that",
+  "expect": [
+   {
+    "intent": "create_task",
+    "person": "jordan",
+    "task": "ink",
+    "due": "wednesday"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Maya",
+  "text": "whats on my plate",
+  "expect": [
+   {
+    "intent": "list_tasks",
+    "person": "me"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Alex",
+  "text": "what does everyone still have to do",
+  "expect": [
+   {
+    "intent": "list_tasks",
+    "person": "everyone"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Alex",
+  "text": "is priya done with her stuff yet? show me whats left for her",
+  "expect": [
+   {
+    "intent": "list_tasks",
+    "person": "priya"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Maya",
+  "text": "the markers came in, that ones done",
+  "expect": [
+   {
+    "intent": "change_task",
+    "change": "done",
+    "task": "marker"
+   }
+  ],
+  "tasks": [
+   {
+    "id": 3,
+    "title": "checkup 3",
+    "assignee": "Maya Patel"
+   },
+   {
+    "id": 4,
+    "title": "order whiteboard markers",
+    "assignee": "Maya Patel"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Alex",
+  "text": "give checkup 3 to jordan instead",
+  "expect": [
+   {
+    "intent": "change_task",
+    "change": "assign",
+    "person": "jordan"
+   }
+  ],
+  "tasks": [
+   {
+    "id": 3,
+    "title": "checkup 3",
+    "assignee": "Maya Patel"
+   },
+   {
+    "id": 4,
+    "title": "order whiteboard markers",
+    "assignee": "Maya Patel"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Maya",
+  "text": "push it to friday",
+  "expect": [
+   {
+    "intent": "change_task",
+    "change": "due",
+    "due": "friday"
+   }
+  ],
+  "tasks": [
+   {
+    "id": 3,
+    "title": "checkup 3",
+    "assignee": "Maya Patel"
+   },
+   {
+    "id": 4,
+    "title": "order whiteboard markers",
+    "assignee": "Maya Patel"
+   }
+  ],
+  "recent": [
+   {
+    "from": "Maya",
+    "text": "add order whiteboard markers for thursday"
+   },
+   {
+    "from": "Along",
+    "text": "Added #4 order whiteboard markers, due Thu Dec 31."
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Maya",
+  "text": "i need the 9th off for my cousins wedding",
+  "expect": [
+   {
+    "intent": "ask_person",
+    "person": "manager|alex"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Maya",
+  "text": "could you check w alex whether i can swap my tuesday shift with jordan",
+  "expect": [
+   {
+    "intent": "ask_person",
+    "person": "alex",
+    "text": "swap"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Alex",
+  "text": "ask priya if she can sub for maya tonight",
+  "expect": [
+   {
+    "intent": "ask_person",
+    "person": "priya",
+    "text": "sub"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Maya",
+  "text": "let the boss know im gonna be 10 min late",
+  "expect": [
+   {
+    "intent": "pass_message",
+    "person": "manager|alex|boss",
+    "text": "10 min late"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Alex",
+  "text": "text jordan that the parent meeting moved to 6",
+  "expect": [
+   {
+    "intent": "pass_message",
+    "person": "jordan",
+    "text": "moved to 6"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Alex",
+  "text": "nah we need her that day",
+  "expect": [
+   {
+    "intent": "answer_request",
+    "answer": "no"
+   }
+  ],
+  "waiting": [
+   {
+    "from": "Maya",
+    "text": "Can I take Friday off? (Fri Jan 1)"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Alex",
+  "text": "sure she can have it",
+  "expect": [
+   {
+    "intent": "answer_request",
+    "answer": "yes"
+   }
+  ],
+  "waiting": [
+   {
+    "from": "Maya",
+    "text": "Can I take Friday off? (Fri Jan 1)"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Alex",
+  "text": "maya can, jordan can't",
+  "expect": [
+   {
+    "intent": "answer_request",
+    "person": "maya",
+    "answer": "yes"
+   },
+   {
+    "intent": "answer_request",
+    "person": "jordan",
+    "answer": "no"
+   }
+  ],
+  "waiting": [
+   {
+    "from": "Maya",
+    "text": "Can I take Friday off? (Fri Jan 1)"
+   },
+   {
+    "from": "Jordan",
+    "text": "can I leave early on Tuesday"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Alex",
+  "text": "tell her its approved",
+  "expect": [
+   {
+    "intent": "answer_request|pass_message",
+    "person": "maya",
+    "answer": "yes"
+   }
+  ],
+  "waiting": [
+   {
+    "from": "Maya",
+    "text": "Can I take Friday off? (Fri Jan 1)"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Maya",
+  "text": "any word from alex?",
+  "expect": [
+   {
+    "intent": "check_messages",
+    "person": "alex"
+   }
+  ],
+  "asked": [
+   {
+    "to": "Alex",
+    "text": "Can I take Friday off?",
+    "status": "no answer yet"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Maya",
+  "text": "wait what did he say about friday",
+  "expect": [
+   {
+    "intent": "check_messages"
+   }
+  ],
+  "asked": [
+   {
+    "to": "Alex",
+    "text": "Can I take Friday off?",
+    "status": "yes"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Alex",
+  "text": "anything i need to get back to people on?",
+  "expect": [
+   {
+    "intent": "check_messages"
+   }
+  ],
+  "waiting": [
+   {
+    "from": "Maya",
+    "text": "Can I take Friday off? (Fri Jan 1)"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Maya",
+  "text": "sundays dont work for me anymore",
+  "expect": [
+   {
+    "intent": "availability"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Maya",
+  "text": "i got a dentist thing thursday so i wont be in",
+  "expect": [
+   {
+    "intent": "availability"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Maya",
+  "text": "who am i working with tomorrow",
+  "expect": [
+   {
+    "intent": "other"
+   }
+  ],
+  "topic": "schedule"
+ },
+ {
+  "split": "holdout",
+  "sender": "Alex",
+  "text": "who's free to cover science on thursday",
+  "expect": [
+   {
+    "intent": "other"
+   }
+  ],
+  "topic": "schedule"
+ },
+ {
+  "split": "holdout",
+  "sender": "Maya",
+  "text": "how much do we charge for SAT prep",
+  "expect": [
+   {
+    "intent": "other"
+   }
+  ],
+  "topic": "company"
+ },
+ {
+  "split": "holdout",
+  "sender": "Alex",
+  "text": "put together a one pager on our tutoring prices and send it here",
+  "expect": [
+   {
+    "intent": "other"
+   }
+  ],
+  "topic": "files"
+ },
+ {
+  "split": "holdout",
+  "sender": "Alex",
+  "text": "look up what other tutoring centers near us charge",
+  "expect": [
+   {
+    "intent": "other"
+   }
+  ],
+  "topic": "web"
+ },
+ {
+  "split": "holdout",
+  "sender": "Maya",
+  "text": "we're out of paper towels",
+  "expect": [
+   {
+    "intent": "other"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Maya",
+  "text": "lol thats crazy",
+  "expect": [
+   {
+    "intent": "other"
+   }
+  ],
+  "recent": [
+   {
+    "from": "Along",
+    "text": "Anytime!"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Alex",
+  "text": "what did maya say about working weekends last week",
+  "expect": [
+   {
+    "intent": "other"
+   }
+  ],
+  "topic": "memory"
+ },
+ {
+  "split": "holdout",
+  "sender": "Maya",
+  "text": "cant do tuesday, and can you tell jordan i left the workbook on his desk",
+  "expect": [
+   {
+    "intent": "availability"
+   },
+   {
+    "intent": "pass_message",
+    "person": "jordan",
+    "text": "workbook"
+   }
+  ]
+ },
+ {
+  "split": "holdout",
+  "sender": "Alex",
+  "text": "actually make that one for lucas",
+  "expect": [
+   {
+    "intent": "change_task|create_task",
+    "person": "lucas"
+   }
+  ],
+  "tasks": [
+   {
+    "id": 3,
+    "title": "checkup 3",
+    "assignee": "Maya Patel"
+   },
+   {
+    "id": 4,
+    "title": "order whiteboard markers",
+    "assignee": "Maya Patel"
+   }
+  ],
+  "recent": [
+   {
+    "from": "Alex",
+    "text": "add a task for maya to order whiteboard markers"
+   },
+   {
+    "from": "Along",
+    "text": "Added for Maya: #4 order whiteboard markers."
+   }
+  ]
+ }
+]

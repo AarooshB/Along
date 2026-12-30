@@ -1,8 +1,10 @@
 import { z } from "zod";
 import type { CompanyProfileService, EmployeeDirectory, ServiceContext, Ticket, TicketService } from "../contracts";
 import { createTicketResultSchema, createTicketSchema, listTicketsSchema, ticketSchema, updateTicketSchema } from "../contracts/schemas";
+import { can } from "../access/levels";
 import { defineTool, ToolError, ToolInputError, ToolPermissionError } from "../harness/toolRegistry";
 import type { ToolContext, ToolVerification } from "../harness/types";
+import { MANAGER_ROLE } from "../channels/classifyStaffText";
 import { addDays, dateInTimezone, fromMinutes, toMinutes, weekdayOf } from "../util/dates";
 import { resolveRelativeDate } from "../utility/dateTime";
 import { assertDueDateGrounded, assertTitleGrounded, serviceCtx } from "./common";
@@ -47,6 +49,11 @@ export function createTicketTools(deps: TicketToolDeps) {
       const relative = await relativeToOperatingHours(deps, input.dueDate, ctx);
       await assertNotPast(deps, ctx, relative?.dueDate ?? input.dueDate);
       const who = await resolveAssignee(deps.employees, sctx, input.assignee);
+      // Staff can add their own tasks and report things to a role ("manager"); handing a coworker work needs a lead.
+      if (!can(ctx.actor, "tasks.assign_others") && who.assigneeEmployeeId && who.assigneeEmployeeId !== ctx.actor.employeeId) {
+        const manager = (await deps.employees.listEmployees(sctx)).find((e) => e.id === who.assigneeEmployeeId && MANAGER_ROLE.test(e.role ?? ""));
+        if (!manager) throw new ToolPermissionError(`Only a lead or manager can give ${who.assignee} a task. Offer to pass ${who.assignee} a message instead.`);
+      }
       const result = await deps.tickets.createTicket(sctx, {
         ...input,
         ...relative,
@@ -80,7 +87,14 @@ export function createTicketTools(deps: TicketToolDeps) {
       { label: "Open tickets for manager", input: { status: "open", assignee: "manager" } },
     ],
     execute: async (input, ctx) => {
-      const tickets = await deps.tickets.listTickets(serviceCtx(ctx), input);
+      if (can(ctx.actor, "tasks.view_team")) {
+        const all = await deps.tickets.listTickets(serviceCtx(ctx), input);
+        return { count: all.length, tickets: all };
+      }
+      // Staff see what is theirs, what they reported, and what is assigned to a role rather than a coworker.
+      const tickets = (await deps.tickets.listTickets(serviceCtx(ctx), { ...input, limit: 100 }))
+        .filter((t) => t.assigneeEmployeeId === null || t.assigneeEmployeeId === ctx.actor.employeeId || t.createdBy === ctx.actor.userId)
+        .slice(0, input.limit ?? 20);
       return { count: tickets.length, tickets };
     },
     formatForModel: (r) => JSON.stringify({ count: r.count, tickets: r.tickets.map(pickTicket) }),
@@ -89,7 +103,7 @@ export function createTicketTools(deps: TicketToolDeps) {
   const updateTicket = defineTool({
     name: "update_ticket",
     description:
-      "Change an existing ticket of the current company: status (open, in_progress, done), assignee, dueDate or dueTime. " +
+      "Change an existing ticket of the current company: title (rename), status (open, in_progress, done), assignee, dueDate or dueTime. " +
       "Needs the ticket number (call list_tickets first if you don't know it). Employees may only change the status of tickets assigned to them or that they reported.",
     inputSchema: updateTicketSchema,
     outputSchema: z.object({ ticket: ticketSchema, previous: ticketPreview }),
@@ -104,8 +118,10 @@ export function createTicketTools(deps: TicketToolDeps) {
       const current = await deps.tickets.getTicket(sctx, input.ticketId);
       // Tickets of other companies are indistinguishable from non-existent ones.
       if (!current) throw new ToolError("not_found", `Ticket #${input.ticketId} does not exist for this company.`);
-      if (ctx.actor.role !== "manager") {
-        if (input.assignee !== undefined || input.dueDate !== undefined || input.dueTime !== undefined) {
+      if (!can(ctx.actor, "tasks.edit_team")) {
+        // Someone's own task for themselves is theirs to rename and re-date.
+        const theirOwn = !!ctx.actor.employeeId && current.assigneeEmployeeId === ctx.actor.employeeId && current.createdBy === ctx.actor.userId;
+        if (input.assignee !== undefined || (!theirOwn && (input.dueDate !== undefined || input.dueTime !== undefined || input.title !== undefined))) {
           throw new ToolPermissionError("Employees can only change the status of a ticket, not its assignee or due date.");
         }
         // A staff member may close what is assigned to them, and what they reported themselves
@@ -118,6 +134,7 @@ export function createTicketTools(deps: TicketToolDeps) {
           );
         }
       }
+      if (input.title !== undefined && ctx.source === "agent") assertTitleGrounded(input.title, ctx);
       if (input.dueDate !== current.dueDate) assertDueDateGrounded(input.dueDate, ctx);
       await assertNotPast(deps, ctx, input.dueDate);
       let assignee: { assignee?: string; assigneeEmployeeId?: string | null } = {};

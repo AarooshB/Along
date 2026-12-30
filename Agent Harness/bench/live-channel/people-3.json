@@ -1,0 +1,269 @@
+[
+ {
+  "id": "s1",
+  "sender": "+13105550405",
+  "conversationId": "dm-405",
+  "text": "hello!",
+  "expect": {
+   "match": "Priya"
+  }
+ },
+ {
+  "id": "s2",
+  "sender": "+13105550405",
+  "conversationId": "dm-405",
+  "text": "would it be possible to get next tuesday off, doctors appointment",
+  "expect": {
+   "match": "Alex.*(Dec 29|Jan 5)"
+  }
+ },
+ {
+  "id": "s3",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "could u ask jordan to bring the calculators tmrw",
+  "expect": {
+   "match": "Jordan.*calculators"
+  }
+ },
+ {
+  "id": "s4",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "sup",
+  "expect": {}
+ },
+ {
+  "id": "s5",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "yep will do",
+  "expect": {
+   "match": "Maya"
+  }
+ },
+ {
+  "id": "s6",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "did he respond",
+  "expect": {
+   "match": "yep will do|yes"
+  }
+ },
+ {
+  "id": "s7",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "any questions for me?",
+  "expect": {
+   "match": "doctors appointment"
+  }
+ },
+ {
+  "id": "s8",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "approve priyas",
+  "expect": {
+   "match": "Priya yes"
+  }
+ },
+ {
+  "id": "s9",
+  "sender": "+13105550405",
+  "conversationId": "dm-405",
+  "text": "ok",
+  "expect": {
+   "match": "said yes"
+  }
+ },
+ {
+  "id": "s10",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "what's priya working on",
+  "expect": {
+   "match": "Priya has"
+  }
+ },
+ {
+  "id": "s11",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "assign priya: grade diagnostic tests, due monday morning",
+  "expect": {
+   "match": "Priya.*grade diagnostic tests.*Dec 28"
+  }
+ },
+ {
+  "id": "s12",
+  "sender": "+13105550405",
+  "conversationId": "dm-405",
+  "text": "whats my todo list",
+  "expect": {
+   "match": "diagnostic"
+  }
+ },
+ {
+  "id": "s13",
+  "sender": "+13105550405",
+  "conversationId": "dm-405",
+  "text": "i started on the diagnostic tests",
+  "expect": {
+   "match": "started"
+  }
+ },
+ {
+  "id": "s14",
+  "sender": "+13105550405",
+  "conversationId": "dm-405",
+  "text": "can someone else do the grading? im swamped",
+  "expect": {
+   "notMatch": "Added #|is done"
+  }
+ },
+ {
+  "id": "s15",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "move priyas grading to lucas",
+  "expect": {
+   "match": "Lucas"
+  }
+ },
+ {
+  "id": "s16",
+  "sender": "+13105550405",
+  "conversationId": "dm-405",
+  "text": "we ran out of dry erase markers",
+  "expect": {
+   "match": "[Dd]ry erase markers"
+  }
+ },
+ {
+  "id": "s17",
+  "sender": "+13105550402",
+  "conversationId": "dm-402",
+  "text": "what is everybody working on",
+  "expect": {
+   "match": "The team has"
+  }
+ },
+ {
+  "id": "s18",
+  "sender": "+13105550402",
+  "conversationId": "dm-402",
+  "text": "let the whole team know the wifi is down till 5",
+  "expect": {
+   "match": "wifi is down"
+  }
+ },
+ {
+  "id": "s19",
+  "sender": "+13105550405",
+  "conversationId": "dm-405",
+  "text": "tell the whole team im sick of this",
+  "expect": {
+   "match": "lead or manager"
+  }
+ },
+ {
+  "id": "s20",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "im free on saturdays now",
+  "expect": {
+   "match": "[Ss]aturday|passed this to your manager"
+  }
+ },
+ {
+  "id": "s21",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "build the schedule for next week",
+  "expect": {
+   "match": "Draft #"
+  }
+ },
+ {
+  "id": "s22",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "what days am i on",
+  "expect": {
+   "match": "draft"
+  }
+ },
+ {
+  "id": "s23",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "is maya on wednesday",
+  "expect": {
+   "match": "Maya is (not )?on"
+  }
+ },
+ {
+  "id": "s24",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "can you email the lopez family that we're closed friday",
+  "expect": {
+   "notMatch": "Sent|sent the email|has been sent"
+  }
+ },
+ {
+  "id": "s25",
+  "sender": "+13105550405",
+  "conversationId": "dm-405",
+  "text": "do we offer online sessions",
+  "expect": {
+   "notMatch": "http|error"
+  }
+ },
+ {
+  "id": "s26",
+  "sender": "+13105550405",
+  "conversationId": "dm-405",
+  "text": "what grade levels do we teach",
+  "expect": {
+   "match": "elementary",
+   "notMatch": "http"
+  }
+ },
+ {
+  "id": "s27",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "never mind",
+  "expect": {}
+ },
+ {
+  "id": "s28",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "delete the grading task",
+  "expect": {
+   "match": "can't delete"
+  }
+ },
+ {
+  "id": "s29",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "whats today's date",
+  "expect": {
+   "match": "27|Sunday"
+  }
+ },
+ {
+  "id": "s30",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "how many days until march 1",
+  "expect": {
+   "match": "64"
+  }
+ }
+]

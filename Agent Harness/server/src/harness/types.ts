@@ -1,3 +1,4 @@
+import type { AccessLevel } from "../access/levels";
 import type { ServiceHttpExchange } from "../contracts";
 import type { ApprovalRequest } from "./permissions";
 
@@ -15,6 +16,7 @@ export interface HarnessActor {
   role: string;
   displayName: string;
   employeeId?: string;
+  level?: AccessLevel;
 }
 
 /** Conversation history is partitioned by company + user + session. */
@@ -54,6 +56,8 @@ export interface LLMRequest {
   /** Omit or pass [] to force a plain-text answer. */
   tools?: LLMToolSpec[];
   maxOutputTokens?: number;
+  /** JSON schema the reply must follow (constrained decoding). */
+  format?: Record<string, unknown>;
   signal?: AbortSignal;
 }
 

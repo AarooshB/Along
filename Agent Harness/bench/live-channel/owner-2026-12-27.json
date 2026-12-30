@@ -1,0 +1,85 @@
+[
+ {
+  "id": "o1",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "Can u ask the manager if I can take Friday off",
+  "expect": {
+   "match": "Alex"
+  }
+ },
+ {
+  "id": "o2",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "hey ehats up",
+  "expect": {
+   "match": "^(?!Maya asks).+\\n\\nMaya asks:"
+  }
+ },
+ {
+  "id": "o3",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "tell maya yea you can take it off",
+  "expect": {
+   "match": "Maya yes.*marked off"
+  }
+ },
+ {
+  "id": "o4",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "So?",
+  "expect": {
+   "match": "Alex said yes",
+   "notMatch": "said yes.*said yes"
+  }
+ },
+ {
+  "id": "o5",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "give maya a task called checkup 5",
+  "expect": {
+   "match": "checkup 5"
+  }
+ },
+ {
+  "id": "o6",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "What’s on my plate?",
+  "expect": {
+   "match": "^You have 1 open task.*Alex gave you a task"
+  }
+ },
+ {
+  "id": "o7",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "I finished it let him know",
+  "expect": {
+   "match": "done"
+  }
+ },
+ {
+  "id": "o8",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "Any tasks left for me?",
+  "expect": {
+   "match": "no open tasks"
+  }
+ },
+ {
+  "id": "o9",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "did she do it",
+  "expect": {
+   "match": "Maya finished",
+   "notMatch": "Friday off"
+  }
+ }
+]

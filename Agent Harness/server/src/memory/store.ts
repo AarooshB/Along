@@ -70,11 +70,14 @@ export class MemoryStore {
     const params = id === undefined ? [companyId] : [companyId, id];
     const rows = this.db
       .prepare(
-        `WITH scope AS (
+        `WITH participants AS (
+           SELECT DISTINCT conversation_id, audience, channel, chat_type
+           FROM channel_messages WHERE company_id = ? ${id === undefined ? "" : "AND conversation_id = ?"}
+         ), scope AS (
            SELECT conversation_id, MIN(audience) AS lo, MAX(audience) AS hi, MAX(audience = 'owners') AS owner,
                   MIN(channel) AS first_channel, MAX(channel) AS last_channel, MIN(chat_type) AS first_type,
                   MAX(channel = 'telegram' AND chat_type = 'group') AS telegram_group
-           FROM channel_messages WHERE company_id = ? ${id === undefined ? "" : "AND conversation_id = ?"}
+           FROM participants
            GROUP BY conversation_id
          ), visible AS (
            SELECT d.*, CASE

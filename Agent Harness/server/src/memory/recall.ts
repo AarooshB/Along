@@ -152,6 +152,7 @@ export class MemoryRecall {
     }
     if (!rows.length) return "";
     const terms = query ? queryTerms(query) : [];
+    const factDoc = factDocuments();
     const relevance = new Map(terms.length
       ? rank(terms, rows.map(({ fact, record }) => factDoc(record, fact))).map((r, i) => [rows[i].fact, r.score]) : []);
     rows.sort((a, b) => (relevance.get(b.fact) ?? 0) - (relevance.get(a.fact) ?? 0) || Number(b.own) - Number(a.own) || mostRecentFirst(a.fact, b.fact));
@@ -178,6 +179,7 @@ export class MemoryRecall {
     const visible = this.recordsFor(viewer);
     const rows = visible.flatMap((r) =>
       r.facts.filter((f) => !time || (f.statedOn >= time.from && f.statedOn <= time.to)).map((f) => ({ r, f })));
+    const factDoc = factDocuments();
     const scores = rank(terms, rows.map(({ r, f }) => factDoc(r, f)));
     // Follow replacement chains in reverse insertion order. The new value can use entirely
     // different words. A historical window deliberately returns only what was said at the time.
@@ -232,13 +234,33 @@ const messageDoc = (m: TranscriptMessage) => {
   return { words: [...wordsOf(m.text), ...names], names };
 };
 const messageOrder = (a: TranscriptMessage, b: TranscriptMessage) => b.sentAt.localeCompare(a.sentAt) || b.seq - a.seq;
-const factDoc = (r: MemoryRecord, f: MemoryFact) => ({
-  words: [...wordsOf(f.text), ...f.keys, ...r.aliases.flatMap((a) => a.split(/\s+/)), ...wordsOf(r.title), f.kind,
-    ...((f.correctedKind ?? f.kind) === "availability" && f.validUntil ? [f.validUntil] : [])],
-  names: wordsOf(f.source.speaker),
-  // Early alias jobs batched different audiences together. Ignore their suggestions until rebuild.
-  extra: f.source.channel ? f.aliases : undefined,
-});
+/** Tokenize repeated speakers, titles and statements once per lookup. */
+function factDocuments() {
+  const tokens = new Map<string, string[]>();
+  const read = (text: string) => {
+    let words = tokens.get(text);
+    if (!words) {
+      words = wordsOf(text);
+      tokens.set(text, words);
+    }
+    return words;
+  };
+  const labels = new Map<MemoryRecord, string[]>();
+  return (r: MemoryRecord, f: MemoryFact) => {
+    let label = labels.get(r);
+    if (!label) {
+      label = [...r.aliases.flatMap(a => a.split(/\s+/)), ...read(r.title)];
+      labels.set(r, label);
+    }
+    return {
+      words: [...read(f.text), ...f.keys, ...label, f.kind,
+        ...((f.correctedKind ?? f.kind) === "availability" && f.validUntil ? [f.validUntil] : [])],
+      names: read(f.source.speaker),
+      // Early alias jobs batched different audiences together. Ignore their suggestions until rebuild.
+      extra: f.source.channel ? f.aliases : undefined,
+    };
+  };
+}
 const mostRecentFirst = (a: MemoryFact, b: MemoryFact) => b.statedOn.localeCompare(a.statedOn) ||
   (a.source.sentAt && b.source.sentAt ? b.source.sentAt.localeCompare(a.source.sentAt) : 0) || factSequence(b) - factSequence(a);
 

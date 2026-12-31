@@ -100,14 +100,15 @@ export function searchSpellings(term: string): string[] {
 }
 
 /** Lowercase content words, weekday names normalized ("sat", "saturdays" → "saturday"). */
-export function keywords(text: string): string[] {
+export function keywords(text: string, keepSingleDigits = false): string[] {
   const out = new Set<string>();
   const normalized = text.toLowerCase().normalize("NFD").replace(/([a-z])\p{M}+/gu, "$1").replace(/’/g, "'");
   for (const raw of normalized.match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}'-]*/gu) ?? []) {
     let w = raw.replace(/['-]+$/, "").replace(/'s$/, "");
     if (Object.hasOwn(DAY_ALIASES, w)) w = DAY_ALIASES[w];
     if (/^(mon|tues|wednes|thurs|fri|satur|sun)days$/.test(w)) w = w.slice(0, -1);
-    if (STOP.has(w) || (w.length < 3 && !/^\d{2}$/.test(w) && !/[^\x00-\x7F]/.test(w))) continue;
+    if (STOP.has(w) || (w.length < 3 && !/^\d{2}$/.test(w) && !/[^\x00-\x7F]/.test(w)
+      && !(keepSingleDigits && /^\d$/.test(w)))) continue;
     out.add(w);
   }
   for (const d of text.match(/\b\d{4}-\d{2}-\d{2}\b/g) ?? []) out.add(d);

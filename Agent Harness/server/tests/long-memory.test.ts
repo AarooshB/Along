@@ -167,6 +167,23 @@ describe("Retrieval across busy conversations", () => {
     expect(hits("123").messages).toEqual([]);
   });
 
+  it("keeps single-digit numbers distinct when recalling old tasks and room numbers", () => {
+    say(lena, "Ticket #7 is for room 3");
+    say(lena, "Ticket #70 is for room 4");
+    say(lena, "Ticket #8 is for room 30");
+    expect(hits("ticket #7").messages.map(m => m.text)).toEqual(["Ticket #7 is for room 3"]);
+    expect(hits("room 3").messages.map(m => m.text)).toEqual(["Ticket #7 is for room 3"]);
+    expect(hits("ticket #1").messages).toHaveLength(0);
+  });
+
+  it("applies required numbers before the candidate limit even when other words are more selective", () => {
+    say(lena, "Invoice 42 is in the blue binder");
+    for (let i = 0; i < 250; i++) say(lena, "Invoice adjustment");
+    for (let i = 0; i < 500; i++) say(priya, "42");
+    expect(hits("invoice adjustment 42").messages.map(m => m.text)).toEqual(["Invoice 42 is in the blue binder"]);
+    expect(hits("invoice 42").messages.map(m => m.text)).toEqual(["Invoice 42 is in the blue binder"]);
+  });
+
   it("handles raw user text with grammar-like words and very large dates safely", () => {
     say(lena, "The constructor fixed the damaged espresso cart");
     expect(() => hits('constructor NEAR "OR" + * - /')).not.toThrow();

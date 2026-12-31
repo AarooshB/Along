@@ -53,25 +53,25 @@ export interface ConversationSummary {
 
 export class TranscriptStore {
   private readonly indexed: boolean;
+  private readonly insert;
 
   constructor(private readonly db: DB, private readonly telegramGroupMemory: TelegramGroupMemory = "room") {
     this.indexed = hasTranscriptSearch(db);
+    this.insert = db.prepare(`INSERT INTO channel_messages (company_id, channel, conversation_id, chat_type, message_id, sender_kind,
+        sender_user_id, sender_role, employee_id, sender_name, text, sent_at, audience)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (company_id, channel, conversation_id, message_id) DO NOTHING RETURNING *`);
   }
 
   record(companyId: string, m: TranscriptInput): { message: TranscriptMessage; duplicate: boolean } {
-    const inserted = this.db
-      .prepare(
-        `INSERT INTO channel_messages (company_id, channel, conversation_id, chat_type, message_id, sender_kind,
-           sender_user_id, sender_role, employee_id, sender_name, text, sent_at, audience)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (company_id, channel, conversation_id, message_id) DO NOTHING`,
-      )
-      .run(companyId, m.channel, m.conversationId, m.chatType, m.messageId, m.senderKind, m.senderUserId ?? null,
-        m.senderRole ?? null, m.employeeId ?? null, m.senderName, m.text, new Date(m.sentAt).toISOString(), m.audience);
+    const inserted = this.insert.get(companyId, m.channel, m.conversationId, m.chatType, m.messageId, m.senderKind,
+      m.senderUserId ?? null, m.senderRole ?? null, m.employeeId ?? null, m.senderName, m.text,
+      new Date(m.sentAt).toISOString(), m.audience) as Row | undefined;
+    if (inserted) return { message: toMessage(inserted), duplicate: false };
     const row = this.db
       .prepare(`SELECT * FROM channel_messages WHERE company_id = ? AND channel = ? AND conversation_id = ? AND message_id = ?`)
       .get(companyId, m.channel, m.conversationId, m.messageId) as Row;
-    return { message: toMessage(row), duplicate: inserted.changes === 0 };
+    return { message: toMessage(row), duplicate: true };
   }
 
   sentAt(companyId: string, channel: string, conversationId: string, messageId: string): string | undefined {
@@ -168,8 +168,11 @@ export class TranscriptStore {
         const like = `%${t.replace(/[%_]/g, "")}%`;
         return [like, like];
       }));
-      const rows = this.db.prepare(`SELECT * FROM channel_messages WHERE ${scope} AND (${tests.join(" OR ")})
-        ORDER BY ${tests.join(" + ")} DESC, sent_at DESC, seq DESC LIMIT ?`).all(...args, ...values, ...values, limit) as Row[];
+      const numbers = terms.slice(0, 12).filter(t => /\d/.test(t));
+      const required = numbers.map(() => "AND (LOWER(text) LIKE ? OR LOWER(sender_name) LIKE ?)").join(" ");
+      const rows = this.db.prepare(`SELECT * FROM channel_messages WHERE ${scope} ${required} AND (${tests.join(" OR ")})
+        ORDER BY ${tests.join(" + ")} DESC, sent_at DESC, seq DESC LIMIT ?`)
+        .all(...args, ...numbers.flatMap(t => [`%${t}%`, `%${t}%`]), ...values, ...values, limit) as Row[];
       return rows.map(toMessage);
     }
     // Quote each literal before passing it to MATCH. The query language never sees user syntax.
@@ -182,7 +185,14 @@ export class TranscriptStore {
     const query = this.db.prepare(`SELECT c.* FROM message_search CROSS JOIN channel_messages c
       WHERE c.seq = message_search.rowid AND message_search MATCH ? AND ${scope}
       ORDER BY message_search.rank, c.sent_at DESC, c.seq DESC LIMIT ?`);
-    const rows = query.all(clauses.join(" OR "), ...args, limit) as Row[];
+    // The ranker requires every identifier. Apply that condition before LIMIT
+    // so popular words cannot crowd out a specific older receipt. Keep the
+    // other words in MATCH to rank documents sharing the same number.
+    const required = clauses.filter((_, i) => /\d/.test(terms[i]));
+    const optional = clauses.join(" OR ");
+    const expression = !required.length ? optional : required.length === clauses.length
+      ? required.join(" AND ") : `(${optional}) AND ${required.join(" AND ")}`;
+    const rows = query.all(expression, ...args, limit) as Row[];
     if (words.length === 1 && terms[0].length >= 5 && !/\d/.test(terms[0]) && rows.length === 0) {
       // Start narrow. Jumping straight to "pr*" for "projectro" would bury the rare text
       // under a year's worth of messages from people whose name starts with those letters.

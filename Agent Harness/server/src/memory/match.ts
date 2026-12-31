@@ -50,12 +50,20 @@ export function rank(terms: string[], docs: Doc[]): { score: number; hits: numbe
       return score;
     };
   });
-  const table = docs.map((doc) => strengths.map((strength) => Math.max(
-    0, ...doc.words.map(strength), ...(doc.extra ?? []).map((w) => strength(w) * 0.7))));
-  const weight = terms.map((_, i) => {
-    const seen = table.filter((row) => row[i] > 0).length;
-    return Math.log(1 + (docs.length - seen + 0.5) / (seen + 0.5));
-  });
+  // Count document frequency in the same pass. An exact word already
+  // outranks all remaining words and aliases.
+  const frequency = terms.map(() => 0);
+  const table = docs.map((doc) => strengths.map((strength, i) => {
+    let best = 0;
+    for (const word of doc.words) {
+      best = Math.max(best, strength(word));
+      if (best === 1) break;
+    }
+    if (best < 0.7 && doc.extra) for (const w of doc.extra) best = Math.max(best, strength(w) * 0.7);
+    if (best > 0) frequency[i]++;
+    return best;
+  }));
+  const weight = frequency.map(seen => Math.log(1 + (docs.length - seen + 0.5) / (seen + 0.5)));
   // A numbered receipt or ticket must match exactly. Partial lexical overlap cannot identify it.
   const identifiers = terms.flatMap((term, i) => /\d/.test(term) ? [i] : []);
   return table.map((row, i) => {
@@ -107,7 +115,8 @@ export function timeIn(query: string, today: string): { from: string; to: string
   return undefined;
 }
 
-export const wordsOf = (text: string): string[] => keywords(text);
+// Keep even #1 for exact retrieval without changing how consolidation groups facts.
+export const wordsOf = (text: string): string[] => keywords(text, true);
 
 /** A pasted transcript must not turn into thousands of SQL clauses or edit-distance calculations. */
 export function queryTerms(text: string): string[] {

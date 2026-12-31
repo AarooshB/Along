@@ -23,7 +23,9 @@ and writes the reply. Code does the real work. See [README.md](README.md) for th
 ~/Desktop/HarnessPlaygroundAlong/
 ├── Along/                          main git checkout (branch harness-draft2)
 ├── Along-Business-Integrations/    worktree: reliability-autonomy
-├── Along-full-optimization/        worktree: full-optimization  ← latest
+├── Along-full-optimization/        worktree: full-optimization
+├── Along-whatsapp/                 worktree: multi-channel (existing Photon and Telegram pilot)
+├── Along-main/                     worktree: main (local integration)
 ├── Along-AgentTest1/               worktree: agenttest1
 ├── Along-Scheduling-Long-Context/  worktree: rawharness-scheduling-long-context
 ├── Along-<branch>/                 created by ./launch.sh for any other branch
@@ -40,7 +42,6 @@ Each branch has its own folder (a git worktree). **Edit and commit in the folder
 
 | Branch | What it adds |
 | --- | --- |
-| `main` | Started as the Interaction Interface prototype; since 2026-12-13 it has everything in `reliability-autonomy` merged in |
 | `rawharness-scheduling-long-context` | Early Agent Harness snapshot, long staff threads through scheduling intake (not on GitHub) |
 | `imessage-channel` | Staff iMessage channel: phone identity, availability texts, schedule from texts, iMessage studio |
 | `agenttest1` | Photon **manager** API: one manager texts the assistant (Crunch Tutor demo) |
@@ -48,9 +49,10 @@ Each branch has its own folder (a git worktree). **Edit and commit in the folder
 | `harness-draft2` | Natural manager texting, web research and utility tools |
 | `business_integrations` | Documents, files, spreadsheets, mock email, restricted browser, approval-gated pipeline |
 | `reliability-autonomy` | Reliability and autonomy work (39/40 held-out), files sent to the iPhone as attachments |
-| `multi-channel` | **Latest.** Telegram, WhatsApp through GREEN-API and iMessage, messages sent first, timed reminders |
-| `haiku` | Runs on Claude Haiku 5.5 (or the local model), plus fixes from two realistic weeks of texts |
 | `full-optimization` | Understands each text before acting, questions and answers between people, access levels, better memory |
+| `haiku` | Runs on Claude Haiku 5.5 (or the local model), plus fixes from two realistic weeks of texts |
+| `multi-channel` | Telegram, WhatsApp through GREEN-API and iMessage, messages sent first, timed reminders |
+| `main` | Local integration of `multi-channel` with the existing main history and the December 31 fixes |
 
 Other GitHub branches (`along-evals`, `milestone-t-tickets`, `codex/interaction-interface`) are separate
 experiments: Router Evals and Along Platform work. Leave them alone unless asked.
@@ -81,6 +83,9 @@ Each project has its own guide. Follow it when you edit:
 - Tests: `npm test` and `npm run typecheck` in `Agent Harness/`. Tests ignore `.env`.
 
 ## Current state
+
+- 2026-12-31. Local `main` includes `multi-channel` through `1fe92c2`. Fixes cover Telegram profiles and replies, busy message retries, reminder times, bookings, swap requests, task visibility and deadlines. Exact business questions can use saved profile facts directly. Numbered message search and large staff histories are faster.
+- Verification used isolated databases, simulated messaging providers, the local solver and Ollama. The existing Photon and Telegram processes continued on `Along-whatsapp`. Each checkout has its own data. Starting a different checkout stops the running services and does not transfer their databases.
 
 In Crunch Tutor Telegram staff groups the linked manager sends /setup@A1ong_bot once to enable staff actions and shared group history, or /disconnect@A1ong_bot to revoke. Use /remind@A1ong_bot us in 5 minutes to check in with privacy enabled. Disable Group Privacy in BotFather and re-add the bot for ordinary requests.
 

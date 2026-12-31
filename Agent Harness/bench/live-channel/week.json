@@ -208,7 +208,12 @@
   "id": "w28",
   "sender": "+13105550401",
   "conversationId": "dm-401",
-  "text": "write a one page parent letter about the monday closure as a word doc"
+  "text": "write a one page parent letter about the monday closure as a word doc",
+  "expect": {
+   "attachment": true,
+   "match": "\\.docx",
+   "notMatch": "email_draft|invalid arguments|recipient address"
+  }
  },
  {
   "id": "w29",

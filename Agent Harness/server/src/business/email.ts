@@ -308,7 +308,11 @@ function requireDetailedRequest(ctx: ToolContext) {
 }
 /** Drafting only: "send" stays with email_send, which always waits for approval. */
 const isDraftIntent = (text: string) =>
-  (/\b(draft|write|compose|prepare)\b/i.test(text) && /\b(e-?mails?|reply|replies|response|answer|outreach|message|note|letter)\b/i.test(text)) ||
+  (/\b(draft|write|compose|prepare)\b/i.test(text) && (
+    /\b(e-?mails?|reply|replies|response|answer|outreach)\b/i.test(text) ||
+    // A letter or note in an explicit file format only asks for a document.
+    (/\b(message|note|letter)\b/i.test(text) && !/\b(documents?|docs?|docx|pdf|markdown|plain text)\b/i.test(text))
+  )) ||
   /\b(?:write back|reply to|respond to|get back to|answer (?:the|their|his|her|mr|mrs|ms|dr)\b)/i.test(text) ||
   /\b(?:let|tell)\b[^!?\n]{1,60}?\b(?:know )?(?:by|via|over) e-?mail\b/i.test(text) ||
   /^\s*(?:please\s+)?e-?mail\s+(?!is\b|me\b)\w+/i.test(text) ||

@@ -469,15 +469,26 @@ export class Actions {
     return { sessionId: ctx.sessionId, now: ctx.now, actor: ctx.actor, source: "direct", idempotencyKey: `${ctx.messageKey}:${step}` };
   }
 
-  private async tickets(ctx: ActionContext): Promise<Ticket[]> {
-    const result = await this.deps.registry.execute("list_tickets", { limit: 100 }, this.toolContext(ctx, "list"));
+  private async ticketPage(ctx: ActionContext, limit: number, status?: Ticket["status"]): Promise<Ticket[]> {
+    const result = await this.deps.registry.execute("list_tickets", { limit, status }, this.toolContext(ctx, "list"));
     if (!result.ok) throw new Error(result.message);
     return (result.output as { tickets: Ticket[] }).tickets;
   }
 
+  private async tickets(ctx: ActionContext, limit = 100): Promise<Ticket[]> {
+    const recent = await this.ticketPage(ctx, limit);
+    if (recent.length < limit || !recent.some(t => t.status === "done")) return recent;
+    // Completed tasks may fill the whole page. Keep them for status questions
+    // and fetch active work separately, under the same visibility rules.
+    const [open, started] = await Promise.all([
+      this.ticketPage(ctx, limit, "open"), this.ticketPage(ctx, limit, "in_progress"),
+    ]);
+    return [...recent.filter(t => t.status === "done"), ...open, ...started].sort((a, b) => b.id - a.id);
+  }
+
   /** Open tasks the sender may see, for the interpreter ("which task do they mean?"). */
   async openTasks(ctx: Pick<ActionContext, "actor" | "now" | "sessionId" | "messageKey">): Promise<Ticket[]> {
-    return (await this.tickets(ctx as ActionContext).catch(() => [])).filter((t) => t.status !== "done");
+    return (await this.tickets(ctx as ActionContext, 12).catch(() => [])).filter((t) => t.status !== "done").slice(0, 12);
   }
 
   private async listTasks(act: Act, ctx: ActionContext): Promise<ActionResult> {
@@ -610,8 +621,8 @@ export class Actions {
     if (negatedTask(ctx.text)) return reply("I haven't changed any tasks.");
     const numbers = [...ctx.text.matchAll(/#\s*(\d+)|\b(?:task|ticket|number)\s+(\d+)\b/gi)].map((m) => m[1] ?? m[2]);
     if (new Set(numbers).size > 1) return reply("Which task should I change? Please send one number at a time.");
-    const all = await this.tickets(ctx);
-    const pool = act.change === "reopen" ? all.filter((t) => t.status === "done") : all.filter((t) => t.status !== "done");
+    const pool = act.change === "reopen" ? await this.ticketPage(ctx, 100, "done")
+      : (await this.tickets(ctx)).filter((t) => t.status !== "done");
     const picked = this.pickTask(act, pool, ctx);
     if (picked === "none") return reply("I don't see a matching open task. Which one do you mean?");
     if (Array.isArray(picked)) return reply(`Which one: ${picked.slice(0, 5).map((t) => `#${t.id} ${t.title}`).join(", ")}?`);

@@ -4,9 +4,11 @@ import type {
   ListTicketsInput,
   ServiceContext,
   Ticket,
+  TicketGroup,
   TicketService,
   TicketStatus,
   UpdateTicketInput,
+  VisibleTicketsInput,
 } from "../contracts";
 import { can } from "../access/levels";
 import { ServiceError } from "../contracts/errors";
@@ -125,8 +127,27 @@ export class SqliteTicketService implements TicketService {
   }
 
   async listTickets(ctx: ServiceContext, filter: ListTicketsInput = {}): Promise<Ticket[]> {
-    const where: string[] = ["company_id = ?"];
+    return this.queryTickets(ctx, filter);
+  }
+
+  async listVisibleTickets(ctx: ServiceContext, filter: VisibleTicketsInput, group?: TicketGroup): Promise<Ticket[]> {
+    return this.queryTickets(ctx, filter, { group });
+  }
+
+  private queryTickets(ctx: ServiceContext, filter: VisibleTicketsInput, audience?: { group?: TicketGroup }): Ticket[] {
+    const where = ["tickets.company_id = ?"];
     const params: unknown[] = [ctx.companyId];
+    // Mirror canReadTicket before LIMIT. Private and unrelated group tasks
+    // must not crowd this conversation's tickets out of a page.
+    if (audience && !can(ctx.actor, "tasks.view_team")) {
+      where.push("(assignee_employee_id IS NULL OR assignee_employee_id = ? OR created_by = ?)");
+      params.push(ctx.actor.employeeId ?? null, ctx.actor.userId);
+    }
+    const group = audience?.group;
+    if (group) {
+      where.push("g.channel = ? AND g.conversation_id = ?");
+      params.push(group.channel, group.conversationId);
+    }
     if (filter.status) {
       where.push("status = ?");
       params.push(filter.status);
@@ -136,7 +157,14 @@ export class SqliteTicketService implements TicketService {
       where.push("(LOWER(assignee) = LOWER(?) OR INSTR(LOWER(assignee), LOWER(?) || ' ') = 1)");
       params.push(filter.assignee, filter.assignee);
     }
-    const sql = `SELECT * FROM tickets WHERE ${where.join(" AND ")} ORDER BY id DESC LIMIT ?`;
+    const join = group ? "JOIN group_tickets g ON g.company_id = tickets.company_id AND g.ticket_id = tickets.id" : "";
+    let order = group ? "g.ticket_id DESC" : "tickets.id DESC";
+    if (filter.nextDueFrom) {
+      where.push("due_date >= ?");
+      params.push(filter.nextDueFrom);
+      order = "due_date, COALESCE(due_time, '99:99'), tickets.id DESC";
+    }
+    const sql = `SELECT tickets.* FROM tickets ${join} WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ?`;
     const rows = this.db.prepare(sql).all(...params, filter.limit ?? 20) as TicketRow[];
     return rows.map(toTicket);
   }

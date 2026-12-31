@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { CompanyProfileService, Employee, EmployeeDirectory, ServiceContext, Ticket, TicketService } from "../contracts";
+import type { CompanyProfileService, Employee, EmployeeDirectory, ListTicketsInput, ServiceContext, Ticket, TicketService } from "../contracts";
 import { createTicketResultSchema, createTicketSchema, listTicketsSchema, ticketSchema, updateTicketSchema } from "../contracts/schemas";
 import { can } from "../access/levels";
 import type { GroupStore } from "../channels/groups";
@@ -107,6 +107,14 @@ export function createTicketTools(deps: TicketToolDeps) {
       }),
   });
 
+  function ticketCandidates(ctx: ToolContext, filter: ListTicketsInput) {
+    const sctx = serviceCtx(ctx);
+    if (!ctx.actor.group && can(ctx.actor, "tasks.view_team")) return deps.tickets.listTickets(sctx, filter);
+    // Legacy/HTTP providers have no group data. Keep their existing wire filters.
+    return deps.tickets.listVisibleTickets?.(sctx, filter, ctx.actor.group)
+      ?? deps.tickets.listTickets(sctx, { ...filter, limit: 100 });
+  }
+
   const listTickets = defineTool({
     name: "list_tickets",
     description:
@@ -119,12 +127,7 @@ export function createTicketTools(deps: TicketToolDeps) {
       { label: "Open tickets for manager", input: { status: "open", assignee: "manager" } },
     ],
     execute: async (input, ctx) => {
-      if (!ctx.actor.group && can(ctx.actor, "tasks.view_team")) {
-        const all = await deps.tickets.listTickets(serviceCtx(ctx), input);
-        return { count: all.length, tickets: all };
-      }
-      // Staff see what is theirs, what they reported, and what is assigned to a role rather than a coworker.
-      const tickets = (await deps.tickets.listTickets(serviceCtx(ctx), { ...input, limit: 100 }))
+      const tickets = (await ticketCandidates(ctx, input))
         .filter((t) => canReadTicket(ctx.actor, t, deps.groups))
         .slice(0, input.limit ?? 20);
       return { count: tickets.length, tickets };
@@ -170,7 +173,7 @@ export function createTicketTools(deps: TicketToolDeps) {
       }
       const text = staffTicketRequest(ctx);
       if (text) await assertStaffUpdate(text, input, current, async () => {
-        const tickets = await deps.tickets.listTickets(sctx, { limit: 100 });
+        const tickets = await ticketCandidates(ctx, { limit: 100 });
         if (tickets.length >= 100) throw new ToolInputError("Please include the task number.");
         return tickets.filter((t) => canReadTicket(ctx.actor, t, deps.groups));
       });

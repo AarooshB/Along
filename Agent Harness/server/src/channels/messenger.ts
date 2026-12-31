@@ -270,13 +270,18 @@ export class PeopleMessenger {
       .filter((r) => r.toEmployeeId === actor.employeeId && r.fromEmployeeId === withPerson.employeeId && r.answeredAt && r.answeredAt >= since).slice(-1) : [];
     return [
       ...theirs.map((r) => `${r.fromName} asked "${r.text}". You ${r.decision === "yes" || r.decision === "no" ? `said ${r.decision}` : `answered "${r.answer ?? ""}"`}.`),
-      ...waiting.slice(-5).map((r) => `${r.fromName} is waiting for your answer: "${r.text}"`),
-      ...(waiting.length > 5 ? [`${waiting.length - 5} more questions are waiting for you. Ask about a specific teammate to narrow the list.`] : []),
+      ...waitingQuestions(waiting),
       ...answered.map((r) => describeAnswer(r.toName, r.decision ?? "other", r, r.answer ?? "")),
       ...open.slice(-5).map((r) => `${r.toName} hasn't answered "${r.text}" yet${r.seenAt || this.opts.delivery === "instant" ? "" : " (they haven't texted me since you asked)"}.`),
       ...(open.length > 5 ? [`${open.length - 5} more of your questions are unanswered.`] : []),
     ];
   }
+}
+
+export function waitingQuestions(waiting: PersonRequest[]): string[] {
+  const lines = waiting.slice(-5).map(r => `${r.fromName} is waiting for your answer: "${r.text}"`);
+  if (waiting.length > 5) lines.push(`${waiting.length - 5} more questions are waiting for you. Ask about a specific teammate to narrow the list.`);
+  return lines;
 }
 
 export function describeAnswer(by: string, decision: Decision, request: Pick<PersonRequest, "text" | "dates">, words: string): string {

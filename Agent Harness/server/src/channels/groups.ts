@@ -106,10 +106,10 @@ export function profileQuestion(text: string): string | undefined {
     .replace(/^(?:does (?:anyone|anybody|someone) know|any(?:one|body) know|do (?:you|we) know|can (?:anyone|someone|you) tell me)\s+/, "")
     .replace(/^what (?:time|hour) (?:we|the (?:shop|store|office)) (opens?|closes?)\b/, (_all, verb: string) =>
       "what time do we " + verb.replace(/s$/, ""));
-  const hours = /^(?:what time (?:do we|does (?:the )?(?:store|shop|office|center)) (?:open|close)|when (?:do we|does (?:the )?(?:store|shop|office|center)) (?:open|close)|(?:are we|is (?:the )?(?:store|shop|office|center)) (?:open|closed)|(?:what(?:'s|s| are| is) |show (?:me )?)?(?:our |the )?(?:(?:business|opening|store|office|operating) )?hours)(?: (?:on |for |this )?(today|tomorrow|tonight|(?:mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?|weekends?|weekdays?))?$/.exec(question);
-  if (hours) return ("hours " + (hours[1] ?? "").replace("tonight", "today").replace(/^tues$/, "tue").replace(/^thurs$/, "thu")).trim();
+  const hours = /^(?:what time (?:do we|does (?:the )?(?:store|shop|office|center)) (?:open|close)|when (?:do we|does (?:the )?(?:store|shop|office|center)) (?:open|close)|(?:are we|is (?:the )?(?:store|shop|office|center)) (?:open|closed)|(?:what(?:'s|s| are| is) |show (?:me )?)?(?:our |the )?(?:(?:business|opening|store|office|operating) )?hours)(?: (?:on |for |this )?(today|tomorrow|tonight|(?:mon|tues?|wed(?:s|nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?|weekends?|weekdays?))?$/.exec(question);
+  if (hours) return ("hours " + (hours[1] ?? "").replace("tonight", "today").replace(/^(?:tues|weds|thurs?)$/, day => day.slice(0, 3))).trim();
   if (/^where (?:are we located|is (?:the|our) (?:store|shop|center|office))$/.test(question)) return "address";
-  if (/^what(?:'s|s| is) (?:our|the) (?:business|company|shop|store)(?:'s)? name$/.test(question)) return "business name";
+  if (/^what(?:'s|s| is) (?:our|the) (?:business|company|shop|store)(?:(?:'s)? name| called)$/.test(question)) return "business name";
   if (/^what (?:services (?:do we|does the shop) (?:offer|provide)|do we (?:offer|provide))$/.test(question)) return "services";
   if (/^(?:how much do we charge|what do we charge|what are our fees)$/.test(question)) return "pricing";
   if (/^(?:what(?:'s|s| is)|can you explain) (?:the|our) (?:[a-z-]+ ){1,4}(?:policy|procedure)$/.test(question)) {

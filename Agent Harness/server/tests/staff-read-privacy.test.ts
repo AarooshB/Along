@@ -10,10 +10,10 @@ afterEach(() => {
 });
 
 const late = new Date("2026-11-19T01:22:00Z"); // Wednesday 5:22pm at Crunch Tutor, Thursday in UTC.
-function start(steps: ScriptStep[], policy = {}) {
+function start(steps: ScriptStep[], policy = {}, interpret = false) {
   const llm = new MockLLMClient(steps);
   rt = testRuntime(llm, {
-    interpreter: null, memoryAutoConsolidate: false, clock: () => late,
+    interpreter: interpret ? { interpret: async () => null } : null, memoryAutoConsolidate: false, clock: () => late,
     config: {
       defaultTimezone: "UTC",
       imessage: { ...config.imessage, relay: "instant" },
@@ -28,6 +28,13 @@ function start(steps: ScriptStep[], policy = {}) {
 }
 
 describe("Information available in the staff room", () => {
+  it("respects company restrictions on direct profile answers", async () => {
+    const { send } = start([say("Please check with the owner.")], { deniedTools: ["get_company_profile"] }, true);
+    const out = await send("What's our pricing?", false);
+    expect(out.reply).not.toContain("$50");
+    expect(out.route).toBe("agent");
+  });
+
   it.each(["imessage", "whatsapp"] as const)("keeps colliding private and provider IDs outside %s room history and search", async (channel) => {
     const { llm } = start([callTools(["search_memory", { query: "payroll" }]), say("I found the group note.")]);
     let seq = 0;

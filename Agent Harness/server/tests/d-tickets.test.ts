@@ -5,6 +5,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { EngineHttpClient, HttpTicketService } from "../src/adapters/http";
+import { GroupStore } from "../src/channels/groups";
 import { openDatabase } from "../src/local/db";
 import { SqliteTicketService } from "../src/local/sqliteTicketService";
 import { callTools, MockLLMClient, say } from "../src/llm/mockLlmClient";
@@ -121,6 +123,86 @@ describe("D SqliteTicketService", () => {
     // A different due date is a different task; another company is independent.
     expect((await svc.createTicket(ctxFor("c"), { ...input, dueDate: "2026-11-21" })).deduplicated).toBe(false);
     expect((await svc.createTicket(ctxFor("other"), input)).deduplicated).toBe(false);
+  });
+});
+
+describe("D list_tickets visibility before pagination", () => {
+  it("finds assigned, reported and role tickets behind 100 newer coworker tasks", async () => {
+    const rt = testRuntime(new MockLLMClient([]));
+    try {
+      const manager = await svcCtx(rt, USERS.cafeManager);
+      const lena = await svcCtx(rt, USERS.cafeEmployee);
+      const tickets = rt.services.tickets;
+      const priya = { assignee: "Priya Patel", assigneeEmployeeId: "cafe-3" };
+      const { ticket } = await tickets.createTicket(manager, { title: "Clean tables", assignee: "Lena Novak", assigneeEmployeeId: lena.actor.employeeId });
+      await tickets.createTicket(lena, { title: "Check supplies", ...priya });
+      await tickets.createTicket(manager, { title: "Restock beans", assignee: "manager" });
+      for (let i = 0; i < 100; i++) await tickets.createTicket(manager, { title: "Private task " + i, ...priya });
+      const staff = await toolCtx(rt, USERS.cafeEmployee);
+      const list = (filter: object) => rt.registry.execute("list_tickets", filter, staff);
+      expect(await list({})).toMatchObject({ ok: true, output: { count: 3, tickets: [
+        { title: "Restock beans" }, { title: "Check supplies" }, { title: "Clean tables" },
+      ] } });
+      expect(await list({ limit: 1 })).toMatchObject({ output: { count: 1, tickets: [{ title: "Restock beans" }] } });
+      expect(await list({ assignee: "priya", status: "open" })).toMatchObject({
+        output: { count: 1, tickets: [{ title: "Check supplies" }] },
+      });
+      expect(await list({ status: "done" })).toMatchObject({ output: { count: 0 } });
+      const dm = await toolCtx(rt, USERS.cafeEmployee, { userMessage: "Mark clean tables done" });
+      dm.actor = { ...dm.actor, directMessage: true };
+      expect(await rt.registry.execute("update_ticket", { ticketId: ticket.id, status: "done" }, dm))
+        .toMatchObject({ ok: true, output: { ticket: { status: "done" } } });
+    } finally { rt.db.close(); }
+  });
+
+  it("filters by company, channel and topic before applying the group limit and staff permissions", async () => {
+    const rt = testRuntime(new MockLLMClient([]));
+    try {
+      const groups = new GroupStore(rt.db);
+      const room = { channel: "telegram", conversationId: "telegram:11:-22:topic:3" };
+      const manager = await svcCtx(rt, USERS.cafeManager);
+      const createTask = async (title: string, employee?: string) => (await rt.services.tickets.createTicket(manager, {
+        title, assignee: employee ? "Priya Patel" : "manager", assigneeEmployeeId: employee,
+      })).ticket.id;
+      groups.share(manager.companyId, room, await createTask("Shared task"));
+      groups.share(manager.companyId, room, await createTask("Priya's task", "cafe-3"));
+      for (let i = 0; i < 100; i++) {
+        const id = await createTask("Outside " + i);
+        groups.share(manager.companyId, { ...room, channel: "imessage" }, id);
+        groups.share(manager.companyId, { ...room, conversationId: "telegram:11:-22:topic:4" }, id);
+      }
+      const list = async (user: string) => {
+        const ctx = await toolCtx(rt, user);
+        ctx.actor = { ...ctx.actor, group: room };
+        return rt.registry.execute("list_tickets", { limit: 1 }, ctx);
+      };
+      expect(await list(USERS.cafeManager)).toMatchObject({ ok: true, output: { count: 1, tickets: [{ title: "Priya's task" }] } });
+      expect(await list(USERS.cafeEmployee)).toMatchObject({ ok: true, output: { count: 1, tickets: [{ title: "Shared task" }] } });
+      expect(await list(USERS.retailManager)).toMatchObject({ ok: true, output: { count: 0 } });
+    } finally { rt.db.close(); }
+  });
+
+  it("keeps the HTTP query compatible and rechecks the returned rows against the group", async () => {
+    const urls: string[] = [];
+    const row = { companyId: COMPANIES.cafe, description: "", status: "open", assignee: "manager",
+      assigneeEmployeeId: null, dueDate: null, dueTime: null, createdBy: USERS.cafeManager,
+      createdAt: FIXED_NOW.toISOString(), updatedAt: FIXED_NOW.toISOString() };
+    const tickets = new HttpTicketService(new EngineHttpClient({
+      baseUrl: "http://engine.test", fetchImpl: async url => {
+        urls.push(String(url));
+        return Response.json([{ ...row, id: 2, title: "Private" }, { ...row, id: 1, title: "Shared" }]);
+      },
+    }));
+    const rt = testRuntime(new MockLLMClient([]), { services: { tickets } });
+    try {
+      const ctx = await toolCtx(rt, USERS.cafeManager);
+      const group = { channel: "imessage", conversationId: "lobby" };
+      new GroupStore(rt.db).share(ctx.actor.companyId, group, 1);
+      ctx.actor = { ...ctx.actor, group };
+      expect(await rt.registry.execute("list_tickets", { limit: 1 }, ctx))
+        .toMatchObject({ ok: true, output: { count: 1, tickets: [{ title: "Shared" }] } });
+      expect(urls).toEqual(["http://engine.test/v1/companies/harbor-lane-cafe/tickets?limit=100"]);
+    } finally { rt.db.close(); }
   });
 });
 

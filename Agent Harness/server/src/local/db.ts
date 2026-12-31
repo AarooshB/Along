@@ -66,6 +66,9 @@ function migrate(db: DB): void {
       updated_at           TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS tickets_company ON tickets (company_id, id);
+    CREATE INDEX IF NOT EXISTS tickets_by_status ON tickets (company_id, status, id);
+    CREATE INDEX IF NOT EXISTS tickets_deadlines ON tickets
+      (company_id, status, due_date, COALESCE(due_time, '99:99'), id DESC) WHERE due_date IS NOT NULL;
 
     CREATE TABLE IF NOT EXISTS schedule_drafts (
       id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -140,6 +143,8 @@ function migrate(db: DB): void {
       answer           TEXT
     );
     CREATE INDEX IF NOT EXISTS person_requests_people ON person_requests (company_id, to_employee_id, from_employee_id);
+    CREATE INDEX IF NOT EXISTS person_requests_from ON person_requests (company_id, from_employee_id, answered_at);
+    CREATE INDEX IF NOT EXISTS person_requests_to ON person_requests (company_id, to_employee_id, answered_at);
 
     -- Messages the assistant sends on its own at a set time (channels/outbox.ts).
     CREATE TABLE IF NOT EXISTS outbox (

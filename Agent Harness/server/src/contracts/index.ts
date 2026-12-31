@@ -459,10 +459,20 @@ export interface CreateTicketResult {
   deduplicated: boolean;
 }
 
+/** Trusted conversation context, separate from the model's list filters. */
+export interface TicketGroup { channel: string; conversationId: string }
+
+export interface VisibleTicketsInput extends ListTicketsInput {
+  /** If provided, return only deadlines on/after this date, earliest first. */
+  nextDueFrom?: string;
+}
+
 export interface TicketService {
   createTicket(ctx: ServiceContext, input: CreateTicketInput): Promise<CreateTicketResult>;
   /** Returns null if the ticket doesn't exist IN THIS COMPANY. */
   getTicket(ctx: ServiceContext, ticketId: number): Promise<Ticket | null>;
   updateTicket(ctx: ServiceContext, input: UpdateTicketInput): Promise<Ticket | null>;
   listTickets(ctx: ServiceContext, filter?: ListTicketsInput): Promise<Ticket[]>;
+  /** Providers with local audience data can apply visibility before the row limit. */
+  listVisibleTickets?(ctx: ServiceContext, filter: VisibleTicketsInput, group?: TicketGroup): Promise<Ticket[]>;
 }

@@ -108,12 +108,15 @@ export function createDateTimeTool(deps: DateTimeToolDeps) {
   }
 
   async function nextTaskDue(ctx: ToolContext, today: string) {
-    if (!deps.tickets || ctx.actor.group) return undefined;
+    const service = deps.tickets;
+    if (!service || ctx.actor.group) return undefined;
     const sctx = serviceCtx(ctx);
-    const tickets = [
-      ...(await deps.tickets.listTickets(sctx, { status: "open", limit: 200 })),
-      ...(await deps.tickets.listTickets(sctx, { status: "in_progress", limit: 200 })),
-    ];
+    // Ask local stores for the earliest visible deadline in each status. The
+    // HTTP API only supports newest-first pages of at most 100 tickets.
+    const due = (status: "open" | "in_progress") =>
+      service.listVisibleTickets?.(sctx, { status, nextDueFrom: today, limit: 1 })
+        ?? service.listTickets(sctx, { status, limit: 100 });
+    const tickets = [...await due("open"), ...await due("in_progress")];
     const t = tickets
       .filter((x) => x.dueDate && x.dueDate >= today && canReadTicket(ctx.actor, x))
       .sort((a, b) => `${a.dueDate}${a.dueTime ?? "99:99"}`.localeCompare(`${b.dueDate}${b.dueTime ?? "99:99"}`))[0];

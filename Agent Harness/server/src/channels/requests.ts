@@ -103,11 +103,17 @@ export class RequestStore {
   /** Open requests remain actionable until settled. Bound only the history of past decisions. */
   forPerson(companyId: string, employeeId: string, days = 21): PersonRequest[] {
     const since = new Date(this.clock().getTime() - days * 86_400_000).toISOString();
+    // Keep each side indexable by person and answer time. Count self-requests only once.
     return (this.db.prepare(
-      `WITH mine AS (SELECT * FROM person_requests WHERE company_id = ? AND (from_employee_id = ? OR to_employee_id = ?))
+      `WITH mine AS (
+          SELECT * FROM person_requests WHERE company_id = @companyId AND from_employee_id = @employeeId
+          UNION ALL
+          SELECT * FROM person_requests WHERE company_id = @companyId AND to_employee_id = @employeeId
+            AND from_employee_id <> @employeeId
+        )
         SELECT * FROM mine WHERE answered_at IS NULL UNION ALL
-        SELECT * FROM (SELECT * FROM mine WHERE answered_at >= ? ORDER BY answered_at DESC, id DESC LIMIT 40)
+        SELECT * FROM (SELECT * FROM mine WHERE answered_at >= @since ORDER BY answered_at DESC, id DESC LIMIT 40)
         ORDER BY id`,
-    ).all(companyId, employeeId, employeeId, since) as Row[]).map(toRequest);
+    ).all({ companyId, employeeId, since }) as Row[]).map(toRequest);
   }
 }

@@ -1,6 +1,7 @@
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app";
+import { RequestStore } from "../src/channels/requests";
 import { config } from "../src/config";
 import { MockLLMClient } from "../src/llm/mockLlmClient";
 import type { Act } from "../src/understanding/types";
@@ -47,6 +48,31 @@ async function setup(mode: "instant" | "pending" = "instant") {
 }
 
 describe("Messaging boundary, no provider connected", () => {
+  it("keeps every open request and the last 40 answers across both directions, in ID order", () => {
+    rt = testRuntime(new MockLLMClient([]));
+    let now = FIXED_NOW;
+    const store = new RequestStore(rt.db, () => now);
+    const ask = (from: string, to: string, text: string, company = "work") => store.open(company, {
+      fromEmployeeId: from, fromName: from, toEmployeeId: to, toName: to, kind: "question", text, dates: [],
+    }).request.id;
+    const open = [ask("a", "b", "sent"), ask("b", "a", "received"), ask("a", "a", "self")];
+    const old = ask("a", "b", "old");
+    store.markSeen("work", [old]);
+    store.answer("work", old, "b", "yes", "yes");
+    now = new Date(now.getTime() + 30 * 86400_000);
+    expect(store.forPerson("work", "a").map(r => r.id)).toEqual(open);
+    const answered = Array.from({ length: 46 }, (_, i) => {
+      const to = i % 2 ? "a" : "b";
+      const id = ask(i % 2 ? "b" : "a", to, String(i));
+      store.markSeen("work", [id]);
+      store.answer("work", id, to, "yes", "yes");
+      return id;
+    });
+    ask("b", "c", "unrelated");
+    ask("b", "a", "other team", "elsewhere");
+    expect(store.forPerson("work", "a").map(r => r.id)).toEqual([...open, ...answered.slice(-40)]);
+  });
+
   it("routes a direct relay through the outbox only, then records it once following acceptance", async () => {
     const { send, claim, report } = await setup();
     const results = await Promise.all(Array.from({ length: 6 }, () => send("tell Maya bring milk", "one")));

@@ -32,7 +32,7 @@ import { type Attachment, turnAttachments } from "../business/attachments";
 import { type Outbound, turnRelays } from "./relays";
 import { type DueMessage, type Reminders } from "../reminders/service";
 import type { Channel, ClaimReceipt, OutboxItem, SendReport } from "./outbox";
-import { contextOf, firstName, renderRelay, type PeopleMessenger } from "./messenger";
+import { contextOf, firstName, renderRelay, waitingQuestions, type PeopleMessenger } from "./messenger";
 import { RELAY_PAGE, type PendingRelay, type QueuedRelay } from "./pendingRelays";
 import { ChannelReceipts, receiptKey } from "./receipts";
 import { asksForPrivateRelay, asksForSchedule, groupCoverage, GroupRouting, type GroupStore, groupShiftQuestion, knownProfileAnswer, profileQuestion, taskInstruction } from "./groups";
@@ -342,6 +342,13 @@ export class ImessageGateway {
     if (!room && /^(?:next|more) messages[!.?]*$/i.test(text)) {
       return { reply: held.length ? null : "No more messages are waiting.", route: "understood", sender };
     }
+    if (!room && /^(?:(?:do i have|are there) )?any (?:pending |open )?questions(?: for me)?[?!.]*$/i.test(text)
+        && this.opts.registry.allowsWithoutApproval("message_person", actor, sessionFor(msg))) {
+      // Newly delivered questions are appended after routing and only then marked seen.
+      const waiting = waitingQuestions(this.opts.messenger.waitingFor(actor));
+      const reply = waiting.join("\n") || (held.length ? null : "No questions are waiting for you.");
+      return { reply, route: "understood", sender };
+    }
     if (msg.channel === "telegram" && addressed && ["/start", "/help", "/stop"].includes(text)) {
       const greeting = text === "/start" ? `Hi ${first(actor)}! I can send you reminders and team messages here. ` : "";
       const reply = text === "/stop" ? "Proactive DMs are off. You can still ask me questions. Send /start to turn them back on."
@@ -566,7 +573,15 @@ export class ImessageGateway {
     const profile = await this.opts.companyProfile.getCompanyProfile(contextOf(actor)).catch(() => null);
     const timezone = profile?.timezone ?? this.opts.defaultTimezone ?? "UTC";
     const now = this.opts.clock();
+    // A request for regular opening hours isn't a shift lookup. Use the
+    // same verified facts as groups, unless fresh notices need context.
     const recent = this.opts.memory?.transcript.list(actor.companyId, msg.conversationId, { limit: 8, viewer: actor }) ?? [];
+    const topic = !held.length && profile && profileQuestion(msg.text);
+    if (topic && !recent.some(m => m.senderKind === "assistant" && / says: "/.test(m.text))
+        && this.opts.registry.allowsWithoutApproval("get_company_profile", { ...actor, directMessage: true }, sessionId)) {
+      const answer = knownProfileAnswer(profile, topic, now);
+      if (answer) return finish(answer);
+    }
     const fromSender = recent.filter((m) => m.senderKind === "person").map((m) => m.text);
     const base = { actor, now, sessionId, messageKey: `channel:${receiptKey(msg)}` };
     const roster = await this.opts.employees.listEmployees(contextOf(actor));
@@ -589,7 +604,7 @@ export class ImessageGateway {
       recent: recent.slice(-6).map((m) => ({ from: m.senderKind === "assistant" ? "Along" : m.senderName.split(" ")[0], text: m.text })),
       waitingForSender: waiting.slice(-6).map((r) => ({ from: r.fromName, text: r.text.slice(0, 400) })),
       askedBySender: messenger.askedBy(actor).slice(-3).map((r) => ({ to: r.toName, text: r.text, status: r.decision ?? "no answer yet" })),
-      tasks: (await this.actions.openTasks(base)).slice(0, 12).map((t) => ({ id: t.id, title: t.title, assignee: t.assignee })),
+      tasks: (await this.actions.openTasks(base)).map((t) => ({ id: t.id, title: t.title, assignee: t.assignee })),
     });
     if (!reading) return {};
     this.log(`imessage understood: ${reading.acts.map((a) => a.intent).join(" + ")} (${reading.topic})`);
@@ -597,7 +612,7 @@ export class ImessageGateway {
     // "when do i work next week" is a question, never a statement about availability.
     // Managers' "Sam can't work Saturday" is an instruction for the schedule, which the agent handles.
     // A request repeated from the context, not from this text, is dropped when the text also says something else.
-    const before = messenger.askedBy(actor);
+    const before = reading.acts.length > 1 ? messenger.askedBy(actor) : [];
     const repeated = (a: Act) => reading.acts.length > 1 && (a.intent === "ask_person" || a.intent === "pass_message") && !!a.text &&
       !saidIn(a.text, msg.text) && before.some((r) => saidIn(a.text, r.text));
     // "have jamie call the repair guy" is one task, not a task and a message with the same words.

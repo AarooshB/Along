@@ -39,14 +39,25 @@ export function addDays(date: string, days: number): string {
   return d.toISOString().slice(0, 10);
 }
 
+// A wall-clock conversion probes the same zone several times. Reuse the formatter,
+// never the UTC offset (which may change even within the same day).
+function zonedFormatter(locale: string, options: Intl.DateTimeFormatOptions) {
+  const cache = new Map<string, Intl.DateTimeFormat>();
+  return (timeZone: string) => {
+    const existing = cache.get(timeZone);
+    if (existing) return existing;
+    const formatter = new Intl.DateTimeFormat(locale, { ...options, timeZone });
+    if (cache.size >= 32) cache.delete(cache.keys().next().value!);
+    cache.set(timeZone, formatter);
+    return formatter;
+  };
+}
+const calendar = zonedFormatter("en-CA", { year: "numeric", month: "2-digit", day: "2-digit" });
+const clock = zonedFormatter("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+
 /** Calendar date of `now` in the given IANA timezone, "YYYY-MM-DD". */
 export function dateInTimezone(now: Date, timeZone: string): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(now);
+  return calendar(timeZone).format(now);
 }
 
 /** The Monday strictly after `date` (i.e. the start of "next week"). */
@@ -57,7 +68,7 @@ export function nextMonday(date: string): string {
 
 export function isValidTimezone(tz: string): boolean {
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    calendar(tz);
     return true;
   } catch {
     return false;
@@ -73,12 +84,7 @@ export function fromMinutes(minutes: number): string {
 
 /** "HH:MM" local wall-clock time of `now` in `timeZone`. */
 export function timeInTimezone(now: Date, timeZone: string): string {
-  return new Intl.DateTimeFormat("en-GB", {
-    timeZone,
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).format(now);
+  return clock(timeZone).format(now);
 }
 
 /** Wall-clock date and time in a timezone → the instant. A time skipped by daylight saving moves forward. */
@@ -101,7 +107,7 @@ export function wallInstants(date: string, time: string, tz: string): number[] {
   const matches = new Set<number>();
   for (const probe of [wanted - 86_400_000, wanted + 86_400_000]) {
     const candidate = wanted - (wall(probe) - probe);
-    if (wall(candidate) === wanted) matches.add(candidate);
+    if (!matches.has(candidate) && wall(candidate) === wanted) matches.add(candidate);
   }
   return Array.from(matches).sort((a, b) => a - b);
 }

@@ -27,7 +27,7 @@ export function coverageQuestion(request: PersonRequest, timezone: string): stri
 /** Never let a shift swap fall through to an unrelated "assign task" action. */
 export function isShiftSwap(text: string): boolean {
   return /^(?:(?:hey|hi|please|pls|can you|could you|can u|would you)[ ,]+)*(?:swap|switch|trade)\b/i.test(text.trim()) &&
-    /\b(?:shifts?|days?|hours|roster|schedule|tomorrow|today|tonight|tmrw|(?:mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?|\d{4}-\d{2}-\d{2})\b/i.test(text) &&
+    /\b(?:shifts?|days?|hours|roster|schedule|tomorrow|today|tonight|tmrw|(?:mon|tues?|wed(?:s|nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?|\d{4}-\d{2}-\d{2})\b/i.test(text) &&
     !/\b(?:task|ticket|to-?do)\b|#\d+/i.test(text);
 }
 

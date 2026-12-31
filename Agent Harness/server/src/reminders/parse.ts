@@ -22,14 +22,26 @@ const DAY = "(?:mon|tues?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?";
 const MONTH = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\.?";
 const DATE = String.raw`(?:today|tonight|tomorrow|tmrw|tmr|(?:(?:this|next|coming)\s+)?${DAY}|\d{4}-\d{2}-\d{2}|${MONTH}\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?|\d{1,2}/\d{1,2}(?:/\d{4})?|in\s+(?:\d+|a|one|two|three|four|five|six|seven)\s+(?:days?|weeks?))`;
 const REPEAT = String.raw`(?:(?:each|every)\s+(?:day|weekday|morning|afternoon|evening|${DAY})|daily|weekdays|weekly\s+on\s+${DAY})`;
-const CLOCK = "(?:(?:at|@|around)\\s*)?(?:\\d{1,2}(?::\\d{2})?\\s*(?:am|pm|a\\.m\\.?|p\\.m\\.?|a|p)|noon|midnight)|(?:at|@|around)\\s*\\d{1,2}(?::\\d{2})?";
+const CLOCK = String.raw`(?:(?:at|@|around)\s*)?(?:\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.?|p\.m\.?|a|p)|noon|midnight)|(?:at|@|around)\s*\d{1,2}(?::\d{2})?|\d{1,2}:\d{2}`;
+const IS_CLOCK = new RegExp(`^(?:${CLOCK})$`, "i");
+const ZONED_CLOCK = new RegExp(`(?:${CLOCK})\\s+(?:[ecmp][ds]?t|utc|gmt|eastern|central|mountain|pacific)\\b`, "i");
 const PART = "(?:(?:in\\s+the|this)\\s+)?(?:morning|afternoon|evening)";
-const RELATIVE = "in\\s+(?:about\\s+)?(?:half\\s+an|\\d+(?:\\.\\d+)?|an?|one|two|three|five|ten|fifteen|twenty|thirty)\\s*(?:minutes?|mins?|hours?|hrs?|hr)(?:\\s+from\\s+now)?";
+const NUMBERS: Record<string, number> = {
+  a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9,
+  ten: 10, eleven: 11, twelve: 12, fifteen: 15, twenty: 20, thirty: 30, "half an": 0.5,
+};
+const QUANTITY = String.raw`(?:\d+(?:\.\d+)?|${Object.keys(NUMBERS).join("|").replaceAll(" ", "\\s+")})`;
+const quantity = (word: string) => NUMBERS[word] ?? Number(word);
+// Capture the quantity, a minute unit (otherwise hours), and any extra minutes.
+const RELATIVE = String.raw`in\s+(?:about\s+)?(${QUANTITY})\s*(?:(minutes?|mins?)|(?:hours?|hrs?)(?:\s+(?:and\s+)?(${QUANTITY})\s*(?:minutes?|mins?))?)(?:\s+from\s+now)?`;
+const DURATION = new RegExp(`^${RELATIVE}$`, "i");
+const EXTRA_DURATION = new RegExp(`^${QUANTITY}\\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?)\\b`, "i");
+const TIMED = new RegExp(`^(?:${CLOCK}|${PART}|${RELATIVE}|tonight)$`, "i");
+const MONTH_DOT = new RegExp(`\\b(${MONTH})\\.(?=\\s+\\d)`, "gi");
 const PIECE = `(?:${REPEAT}|${RELATIVE}|(?:on\\s+)?${DATE}|${CLOCK}|${PART})`;
 const AT_START = new RegExp(`^\\s*,?\\s*(${PIECE})(?=$|[\\s,.!?;:])[\\s,]*`, "i");
 const AT_END = new RegExp(`(?:^|[\\s,]+)(${PIECE})[\\s.!?,]*$`, "i");
 const NEXT = new RegExp(`(?=(?:to|about|that|for|every|each|daily|weekly|${PIECE})(?:$|[\\s,:]))`, "i");
-const NUMBERS: Record<string, number> = { a: 1, an: 1, one: 1, two: 2, three: 3, five: 5, ten: 10, fifteen: 15, twenty: 20, thirty: 30, "half an": 0.5 };
 const PART_HOURS: Record<string, string> = { morning: "09:00", afternoon: "14:00", evening: "18:00", tonight: "19:00" };
 /** Without a time of day, a reminder for a date goes out in the morning. The reply says so. */
 const DEFAULT_TIME = "09:00";
@@ -50,7 +62,8 @@ function revised(text: string) {
 }
 
 export function parseReminder(raw: string, now: Date, timezone: string): ReminderCommand | undefined {
-  const text = raw.trim().replace(LEAD, "").replace(/\b([ap])\.m\.(?=\s|$)/gi, "$1m");
+  // A period in "4p.m." or "Dec. 22" must not split off a second request.
+  const text = raw.trim().replace(LEAD, "").replace(/(\d\s*)([ap])\.m\.(?=\s|$)/gi, "$1$2m").replace(MONTH_DOT, "$1");
   if ((QUOTE.test(text) || /^(?:don['’]?t|do not|never|avoid)\s+/i.test(text)) && /\bremind(?:er|ers)?\b/i.test(text)) return problem(HOLD);
   if (/^(?:(?:my|our|group|the)\s+)?reminders[?.!]*$/i.test(text)) return { kind: "list" };
   if (/^(?:what|which|show|list|any|do i have|got any|see)\b.{0,30}\breminders?\b/i.test(text) && !/\btasks?\b/i.test(text)) return { kind: "list" };
@@ -61,18 +74,21 @@ export function parseReminder(raw: string, now: Date, timezone: string): Reminde
   if (!body) return undefined;
   if (revised(body.rest)) return problem(HOLD);
   const [first, ...others] = splitOnce(body.rest);
-  if (/\b(?:at|@|around)\s*\d{1,2}:(?!\d{2}\b|\d{2}[ap])\d/i.test(first)) return problem(INVALID);
+  if (/(?:\b(?:at|around)|@)\s*\d{1,2}(?:\.|:(?!\d{2}\b|\d{2}[ap]))\d/i.test(first)) return problem(INVALID);
+  if (ZONED_CLOCK.test(first)) return problem(`I use ${timezone} for reminders. What local time should I use?`);
 
   const when: string[] = [];
   let what = first;
   for (let m = AT_START.exec(what); m; m = AT_START.exec(what)) { when.push(m[1]); what = what.slice(m[0].length); }
   const early = when.length > 0;
+  // Leftover clock fragments or duration units shouldn't become the reminder text.
+  if (early && (EXTRA_DURATION.test(what) || /^(?:\d{1,2}[.:]|:)\d/.test(what))) return problem(INVALID);
   // "submit payroll by friday" is a deadline, not a time to be reminded.
   for (let m = AT_END.exec(what); m && !/\b(?:by|before|until|for|since|from)$/i.test(what.slice(0, m.index).trim()); m = AT_END.exec(what)) {
     when.push(m[1]); what = what.slice(0, m.index);
   }
   const recurring = when.some((w) => repeatDays(w));
-  if (/^(?:and|or)\b/i.test(what.trim()) || /\b(?:every|each)\s+(?:\d|other|day|week|month|year|morning|evening|night|mon|tue|wed|thu|fri|sat|sun|hour|minute)/i.test(what) ||
+  if (/^(?:and|or)\b/i.test(what.trim()) || /\b(?:every|each)\s+(?:\d|other|(?:\w+\s+)?(?:day|week|month|year|hour|minute)|morning|evening|night|mon|tue|wed|thu|fri|sat|sun)/i.test(what) ||
       /^(?:weekly|monthly|hourly|yearly)\b/i.test(what.trim()) || (recurring && /\b(?:except|until|through|starting|excluding|twice)\b/i.test(what))) {
     return problem(recurring || /\b(?:each|every|weekly|monthly)\b/i.test(what) ? BAD_REPEAT : INVALID);
   }
@@ -80,7 +96,7 @@ export function parseReminder(raw: string, now: Date, timezone: string): Reminde
   if (!when.length || /^(?:what|when|who|where|how|why|if|which)\b/i.test(what)) return undefined;
   if (!what) return { kind: "problem", reply: "What's the reminder for? Send it in one text, like \"remind me at 4 to call the supplier\"." };
 
-  const timed = when.some((w) => new RegExp(`^(?:${CLOCK}|${PART}|${RELATIVE}|tonight)$`, "i").test(w.trim()));
+  const timed = when.some((w) => TIMED.test(w.trim()));
   // "remind jordan to bring the calculators tomorrow" says when to bring them, so it goes out as a message now.
   if (!SELF.test(body.who) && !timed && !early && !recurring) return undefined;
   const at = moment(when, now, timezone);
@@ -126,7 +142,7 @@ function cancelCommand(words: string): ReminderCommand {
     return Number.isSafeInteger(id) && id > 0 ? { kind: "cancel", id } : problem("Which reminder number should I cancel?");
   }
   const all = /\b(?:all|every)\b/i.test(words);
-  const about = words.replace(/\b(?:all|every|the|my|our|that|this|a|reminders?|about|to|for|please)\b/gi, " ").replace(/\s+/g, " ").trim();
+  const about = words.replace(/\b(?:all|every|the|my|our|that|this|a|reminders?|about|to|for|please)\b/gi, " ").replace(/\s+/g, " ").replace(/[\s,.!]+$/, "").trim();
   return { kind: "cancel", ...(about ? { words: about } : {}), ...(all ? { all } : {}) };
 }
 
@@ -159,7 +175,7 @@ export function moveTime(raw: string, old: Date, now: Date, timezone: string): D
   if (rest || !pieces.length || pieces.some((p) => repeatDays(p))) return;
   const has = (pattern: string) => pieces.some((p) => new RegExp(`^(?:${pattern})$`, "i").test(p));
   if (!has(RELATIVE)) {
-    if (!has(`(?:on\\s+)?${DATE}`)) pieces.push(dateInTimezone(old, timezone));
+    if (!has(`(?:on\\s+)?${DATE}|this\\s+(?:morning|afternoon|evening)`)) pieces.push(dateInTimezone(old, timezone));
     if (!has(`${CLOCK}|${PART}|tonight`)) {
       // A stored clock is exact. Don't reinterpret 07:00 as an informal "at 7" (evening).
       const [hour, minute] = timeInTimezone(old, timezone).split(":").map(Number);
@@ -174,7 +190,7 @@ function moment(pieces: string[], now: Date, timezone: string): { at: Date; date
   const today = dateInTimezone(now, timezone);
   const clockNow = toMinutes(timeInTimezone(now, timezone));
   let days: ReminderRepeat["days"] | undefined;
-  let date: string | undefined, time: string | undefined, part: string | undefined, bare = false;
+  let date: string | undefined, time: string | undefined, part: string | undefined, bare = false, fullClock = false;
   for (const raw of pieces) {
     const p = raw.trim().toLowerCase().replace(/\s+/g, " ");
     const pattern = repeatDays(p);
@@ -184,18 +200,26 @@ function moment(pieces: string[], now: Date, timezone: string): { at: Date; date
       part = /(?:morning|afternoon|evening)$/.exec(p)?.[0] ?? part;
       continue;
     }
-    const relative = /^in (?:about )?(half an|[\d.]+|\w+) ?(m|h)/.exec(p);
-    if (relative && new RegExp(`^${RELATIVE}$`, "i").test(p)) {
-      const amount = Number(relative[1]) || NUMBERS[relative[1]];
-      if (!amount || pieces.length > 1 || amount > 525_600 || (relative[2] === "h" && amount > 8760)) return;
-      const at = new Date(now.getTime() + amount * (relative[2] === "h" ? 60 : 1) * 60_000);
+    const relative = DURATION.exec(p);
+    if (relative) {
+      const minutes = quantity(relative[1]) * (relative[2] ? 1 : 60) + quantity(relative[3] ?? "0");
+      if (!minutes || pieces.length > 1 || minutes > 525_600) return;
+      const at = new Date(now.getTime() + minutes * 60_000);
       return { at, date: dateInTimezone(at, timezone), time: timeInTimezone(at, timezone) };
     }
     const dayPart = /(morning|afternoon|evening)$/.exec(p)?.[1];
-    if (dayPart) { if (part) return; part = dayPart; continue; }
+    if (dayPart) {
+      if (part) return;
+      if (p.startsWith("this ")) {
+        if (days || date) return;
+        date = today;
+      }
+      part = dayPart;
+      continue;
+    }
     if (p === "tonight") { if (days || date || part) return; part = "tonight"; date = today; continue; }
-    const day = resolveRelativeDate(p.replace(/^on /, "").replace(/^(?:tmrw|tmr)$/, "tomorrow").replace(/(\d)(?:st|nd|rd|th)$/, "$1").replace(/^this (?=\w+day$)/, ""), today);
-    if (!new RegExp(`^(?:${CLOCK})$`, "i").test(p)) {
+    if (!IS_CLOCK.test(p)) {
+      const day = resolveRelativeDate(p, today);
       if (!day || date || days) return;
       date = day.date;
       continue;
@@ -206,16 +230,21 @@ function moment(pieces: string[], now: Date, timezone: string): { at: Date; date
     const minute = Number(c[2] ?? 0);
     if (hour > 23 || minute > 59 || (c[3] && (hour < 1 || hour > 12))) return undefined;
     if (c[3]) hour = (hour % 12) + (c[3] === "p" ? 12 : 0);
-    else if (!c[4] && !c[5] && hour >= 1 && hour <= 12) bare = true;
+    else if (c[1] && !c[1].startsWith("0") && hour >= 1 && hour <= 12) {
+      bare = true;
+      fullClock = c[1].length === 2 && !!c[2];
+    }
     time = fromMinutes(hour * 60 + minute);
   }
-  if (time && bare) {
+  // Preserve an explicit HH:MM clock unless a day part disambiguates it ("10:00 tonight").
+  if (time && bare && (!fullClock || part)) {
     const early = toMinutes(time) % 720, late = early + 720;
     // "at 4" is the afternoon, "at 9" the morning, unless the text or the hour already gone says otherwise.
     const morning = part === "morning" || (!part && early >= 480 && early < 720 && (days || (date && date !== today) || early > clockNow || late <= clockNow));
     time = fromMinutes(morning ? early : late);
   }
   time ??= part ? PART_HOURS[part] : DEFAULT_TIME;
+  if (part && (part === "morning") !== (toMinutes(time) < 720)) return;
   if (days) {
     const repeat = { time, days, timezone };
     const at = nextOccurrence(repeat, now);

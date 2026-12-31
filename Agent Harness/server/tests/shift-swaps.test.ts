@@ -85,6 +85,25 @@ describe("explicit staff shift swaps", () => {
     expect(await service.listDrafts(manager)).toHaveLength(2);
   });
 
+  it.each(["Weds", "Thur"])("routes %s to the same swap parser as a full weekday", async day => {
+    const service = setup();
+    const swap = vi.spyOn(service, "swapShifts").mockRejectedValue(new Error("no draft"));
+    await rt.imessage.handle({ sender: "+12125550101", conversationId: "dm", messageId: "short",
+      text: `swap Maya and Lucas on ${day}` });
+    expect(swap).toHaveBeenCalledWith(expect.anything(), parseShiftSwap(`swap Maya and Lucas on ${day}`));
+  });
+
+  it.each(["Would you please", "Hey, can you", "Hi, could you pls"])(
+    "keeps both employees and dates in a polite manager DM beginning with %s", async (prefix) => {
+      const service = setup();
+      await service.generateSchedule(manager, request);
+      const answer = await rt.imessage.handle({
+        sender: "+12125550101", conversationId: "dm", messageId: "polite", text: `${prefix} ${crossDay}?`,
+      });
+      expect(answer.reply).toContain("Saved draft #2");
+      expect((await service.getDraft(manager))?.result.assignments.map(a => a.employeeIds)).toEqual([[lucas.id], [maya.id]]);
+    });
+
   it.each([{ deniedTools: ["get_schedule"] }, { requireApproval: ["generate_schedule"] }, { deniedTools: ["validate_schedule"] }])
     ("honors the operator policy %j for the deterministic shortcut", async (policy) => {
       const service = setup({}, policy);
@@ -105,6 +124,8 @@ describe("explicit staff shift swaps", () => {
       "Could Maya and Lucas swap?", "remind me to swap Maya and Lucas on Wednesday", "they said swap Maya and Lucas on Wednesday",
       "swap Maya and Lucas", "swap Maya and Lucas on Wednesday if they agree", "swap projector ticket #2",
       "don't swap Maya and Lucas on Wednesday", "swap Maya and Lucas on Wednesday and send it", "swap Maya and Lucas\non Wednesday",
+      "Hey, can you ask Maya and Lucas to swap on Wednesday?", "Would you please not swap Maya and Lucas on Wednesday?",
+      "Hi, please swap Maya and Lucas on Wednesday if they agree",
     ]) expect(parseShiftSwap(text), text).toBeUndefined();
   });
 

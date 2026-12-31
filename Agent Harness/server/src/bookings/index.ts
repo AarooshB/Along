@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { Actor } from "../contracts";
 import type { DB } from "../local/db";
 import { addDays, dateInTimezone, isValidTimezone, timeInTimezone } from "../util/dates";
-import { type Command, dayOf, parseCommand, resolveSlot, type Slot, startOfDay } from "./commands";
+import { type Command, dayOf, MAX_BOOKING_MINUTES, parseCommand, resolveSlot, type Slot, startOfDay } from "./commands";
 
 export function migrateBookings(db: DB): void {
   db.exec(`
@@ -80,6 +80,8 @@ interface Change {
   ends_at: number | null;
 }
 const PAGE_SIZE = 8;
+// The slot validator caps elapsed time, so earlier starts cannot reach the search window.
+const MAX_DURATION_MS = MAX_BOOKING_MINUTES * 60_000;
 const MISSING = "I couldn’t find a booking you can view with that ID.";
 const BUSY = "That time overlaps a confirmed booking. Choose another time or check the day with “bookings tomorrow”.";
 const STALE = "That change is unavailable or expired. Check the booking and request the change again.";
@@ -124,8 +126,8 @@ export class StaffBookings {
 
   pendingCount(actor: Actor): number {
     if (actor.role !== "manager") return 0;
-    const row = this.db.prepare("SELECT count(*) AS n FROM staff_bookings WHERE company_id = ? AND status = 'pending'")
-      .get(actor.companyId) as { n: number };
+    const row = this.db.prepare("SELECT count(*) AS n FROM staff_bookings WHERE company_id = ? AND status = 'pending' AND starts_at > ?")
+      .get(actor.companyId, this.opts.clock().getTime()) as { n: number };
     return row.n;
   }
 
@@ -181,8 +183,8 @@ export class StaffBookings {
 
   private overlaps(actor: Actor, slot: Slot, except = 0): boolean {
     return !!this.db.prepare(`SELECT 1 FROM staff_bookings WHERE company_id = ? AND status = 'confirmed'
-      AND starts_at < ? AND ends_at > ? AND id <> ? LIMIT 1`)
-      .get(actor.companyId, slot.ends_at, slot.starts_at, except);
+      AND starts_at > ? AND starts_at < ? AND ends_at > ? AND id <> ? LIMIT 1`)
+      .get(actor.companyId, slot.starts_at - MAX_DURATION_MS, slot.ends_at, slot.starts_at, except);
   }
 
   private book(input: Input, cmd: Extract<Command, { kind: "book" }>, tz: string, now: number, notify?: QueueBookingNotice): string {
@@ -262,10 +264,15 @@ export class StaffBookings {
     if (!date && !pending && scope !== "upcoming") return "Try “bookings tomorrow”, “bookings YYYY-MM-DD”, “pending bookings” or “upcoming bookings”.";
     const from = date ? startOfDay(date, tz) : now.getTime();
     const to = date ? startOfDay(addDays(date, 1), tz) : Number.MAX_SAFE_INTEGER;
-    const rows = this.db.prepare(`SELECT * FROM staff_bookings WHERE company_id = ?
-      AND (status = 'pending' AND ${CAN_VIEW} OR status = 'confirmed' AND ? = 0)
-      AND ends_at > ? AND starts_at < ? ORDER BY starts_at, id LIMIT ? OFFSET ?`)
-      .all(actor.companyId, ...viewer(actor), Number(pending), from, to, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE) as Booking[];
+    // Merge the two time-ordered index scans so pagination can stop after one page.
+    // Only future requests can be reviewed. Day and upcoming views also show ongoing appointments.
+    const window = `SELECT * FROM staff_bookings WHERE company_id = @company
+      AND starts_at > @after AND starts_at < @to AND ends_at > @from`;
+    const rows = this.db.prepare(`${window} AND status = 'pending' AND ${CAN_VIEW}
+      ${pending ? "" : `UNION ALL ${window} AND status = 'confirmed'`}
+      ORDER BY starts_at, id LIMIT ? OFFSET ?`)
+      .all({ company: actor.companyId, from, to, after: pending ? from : from - MAX_DURATION_MS },
+        ...viewer(actor), PAGE_SIZE + 1, (page - 1) * PAGE_SIZE) as Booking[];
     const label = date ? `bookings ${date}` : `${scope} bookings`;
     if (!rows.length) return `No ${label} to show${page > 1 ? " on this page" : ""} (${tz}).`;
     const lines = rows.slice(0, PAGE_SIZE).map((r) => actor.role === "manager" || requester(r, actor)

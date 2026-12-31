@@ -2,6 +2,7 @@ import { dateInTimezone, exactInstant, fromMinutes, isValidDate, timeInTimezone 
 import { resolveRelativeDate } from "../utility/dateTime";
 
 export interface Slot { starts_at: number; ends_at: number }
+export const MAX_BOOKING_MINUTES = 1440;
 interface When { day: string; time: string; duration?: string }
 export type Command =
   | { kind: "book"; customer: string; service: string; requestOnly: boolean; when: When }
@@ -28,7 +29,9 @@ export function dayOf(phrase: string, today: string): string | undefined {
 }
 
 const OTHER_BOOK = /^(?:club|reviews?|recommendations?|suggestions?|ideas?|titles?|orders?|(?:an?|the|my|our) (?:flights?|tables?|hotels?|rooms?|trips?|tickets?|cars?|rides?|venues?))\b/i;
-const ANOTHER_REQUEST = /(?:\b(?:and|then|also|plus|but)|[.,;!?]) (?:please )?(?:book|schedule|cancel|remind|text|tell|ask|notify|message|email|call|send|add|create|confirm)\b/i;
+const ANOTHER_REQUEST = /(?:\b(?:and|then|also|plus|but)|[.,;!?]) (?:please )?(?:book|schedule|move|reschedule|cancel|remind|text|tell|ask|notify|message|email|call|send|add|create|confirm)\b/i;
+// "Wash and trim" is one service. "Wash and Jay for a trim" needs a separate request.
+const ANOTHER_CUSTOMER = /(?:\b(?:and|then|also|plus)|[,&]) (?:[\p{L}\p{M}'’.-]+ ){1,4}for /iu;
 const SECOND_DATE = /\b(?:\d{1,2}\/\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d{1,2}(?:st|nd|rd|th)?|\d{1,2} (?:of )?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*|(?:this|next|last) (?:week|weekend|month)|\d+ (?:days?|weeks?)|\d{1,2}(?:st|nd|rd|th)|\d{1,2} ?[ap]\.?m|noon|midnight|(?:morning|afternoon|evening) and)\b/i;
 const CONTACT = /\b(?:customer|client) (?:name|phone|email|is)\b|@[\w-]+\.\w|(?:\d[ .()-]*){8}\d|\b\d{3}[-. ]\d{4}\b/i;
 const TIME_REFERENCE = /^(?:(?:at|on|by|in|before|after|for) )?(?:the )?(?:today|tomorrow|tonight|yesterday|this|next|last|weekend|(?:mon|tues|wednes|thurs|fri|satur|sun)day|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d+|noon|midnight|\d[\d:/.-]*(?:am|pm)?)\b/i;
@@ -133,7 +136,7 @@ function directCommand(text: string): Command | undefined {
   const day = DAY.exec(description);
   if (!day) return help(`Include a calendar day like tomorrow or YYYY-MM-DD. ${EXAMPLE}`);
   const service = description.slice(0, day.index);
-  if (SECOND_DATE.test(service) || CONTACT.test(customer + " " + service) || /\b(?:and|then|also|plus)\b/i.test(customer) ||
+  if (SECOND_DATE.test(service) || ANOTHER_CUSTOMER.test(service) || CONTACT.test(customer + " " + service) || /\b(?:and|then|also|plus)\b/i.test(customer) ||
       !/^[\p{L}][\p{L}\p{M}\p{N} '&.’-]*$/u.test(customer) ||
       !/^[\p{L}\p{N}][\p{L}\p{M}\p{N} '&.’()+,/-]{0,95}$/u.test(service) ||
       /\b(?:not|never|don['’]t|maybe|unless|if|or|instead|before|after|by|until|except|around|between|at|today|tomorrow|yesterday|depending|just checking|possibly)\b/i.test(`${customer} ${service}`) ||
@@ -182,7 +185,9 @@ export function resolveSlot(when: When, tz: string, now: number, previous?: Slot
   const time = wallTime(when.time);
   if (!time) return "Use a time like 3pm, 9:30am or 15:00.";
   const length = previous && !when.duration ? (previous.ends_at - previous.starts_at) / 60_000 : minutes(when.duration ?? "");
-  if (!Number.isInteger(length) || length < 1 || length > 1440) return "Give a duration of 1–1440 whole minutes, like 45 minutes or 1h 30m.";
+  if (!Number.isInteger(length) || length < 1 || length > MAX_BOOKING_MINUTES) {
+    return `Give a duration of 1–${MAX_BOOKING_MINUTES} whole minutes, like 45 minutes or 1h 30m.`;
+  }
   const starts_at = exactInstant(date, time, tz);
   if (starts_at === undefined) return `That local time is skipped or repeated in ${tz}. Please pick a different time.`;
   if (starts_at <= now) return `Please choose a future start time in ${tz}.`;

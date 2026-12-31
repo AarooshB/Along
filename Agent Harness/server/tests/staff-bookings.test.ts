@@ -216,6 +216,23 @@ describe("internal appointments", () => {
     expect(await ask("request a booking for Jay for a trim on Friday at noon for an hour")).toContain("pending");
   });
 
+  it("keeps the recap count and pending list limited to requests a manager can still act on", async () => {
+    await ask(book, staff);
+    await ask(book.replace("Nina", "Jay").replace("3pm", "4pm"), staff);
+    await ask(book, { ...staff, companyId: elsewhere.companyId });
+    expect(bookings.pendingCount(manager)).toBe(2);
+    expect(bookings.pendingCount(staff)).toBe(0);
+    now = new Date("2026-11-19T23:00:00Z"); // First request starts at exactly 3pm.
+    expect(await ask("confirm booking #1")).toContain("already started");
+    expect(bookings.pendingCount(manager)).toBe(1);
+    expect(await ask("pending bookings")).toContain("Jay");
+    expect(await ask("pending bookings", staff)).not.toContain("Nina");
+    now = new Date("2026-11-20T01:00:00Z");
+    expect(bookings.pendingCount(manager)).toBe(0);
+    expect(await ask("pending bookings")).toContain("No pending bookings");
+    expect(await ask("bookings today")).toContain("Nina");
+  });
+
   it("keeps ownership and notices with the same employee through an account change and login reassignment", async () => {
     const dir = mkdtempSync(join(tmpdir(), "booking-accounts-"));
     const seed = structuredClone(seedOf("crunch-tutor"));
@@ -413,6 +430,17 @@ describe("dates and routing", () => {
     expect(await ask("book Jay for delivery 2027-04-04 at 1:45am for 30m")).toContain("skipped or repeated");
   });
 
+  it("includes a full 24-hour booking even when the intervening local day is only 23 hours", async () => {
+    expect(await ask("book Jay for repair 2027-03-13 at 23:59 for 24h")).toContain("2027-03-15 00:59");
+    expect(await ask("bookings 2027-03-15")).toContain("Jay");
+    expect(await ask("book Nina for repair 2027-03-15 at 00:58 for 1m")).toContain("overlaps");
+    expect(await ask("book Nina for repair 2027-03-15 at 00:59 for 1m")).toContain("confirmed");
+    now = new Date("2027-03-15T07:58:00Z");
+    expect(await ask("upcoming bookings")).toContain("Jay");
+    now = new Date("2027-03-15T07:59:00Z");
+    expect(await ask("upcoming bookings")).not.toContain("Jay");
+  });
+
   it("matches the correct day even when a time zone skips midnight", async () => {
     timezone = "America/Santiago";
     expect(await ask("book Jay for delivery 2027-09-04 at 23:20 for 15m")).toContain("confirmed");
@@ -439,6 +467,9 @@ describe("dates and routing", () => {
   it("does not swallow another day, customer or instruction into the service description", async () => {
     for (const text of [
       "book Nina and Jay for a trim tomorrow at 3pm for 1h",
+      "book Nina for a wash and Jay for a trim tomorrow at 3pm for 1h",
+      "book Nina for a wash, Jay Smith for a trim tomorrow at 3pm for 1h",
+      "book Nina for a wash and move Jay tomorrow at 3pm for 1h",
       "book Nina for a trim and remind Jay tomorrow at 3pm for 1h",
       "book Nina for a wash, text Jamie tomorrow at 3pm for 45m",
       "book Nina for a wash. remind everyone tomorrow at 3pm for 45m",

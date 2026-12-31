@@ -11,7 +11,8 @@ export class SwapRefusal extends ServiceError {
   }
 }
 
-const COMMAND = /^(?:(?:can|could) you )?(?:please )?(?:swap|trade|switch) (?:(?:the )?shifts? (?:for|between) )?(.+)$/i;
+// Match the leading greetings and requests routed here by isShiftSwap.
+const COMMAND = /^(?:(?:hey|hi|please|pls|can you|could you|can u|would you)[ ,]+)*(?:swap|trade|switch) (?:(?:the )?shifts? (?:for|between) )?(.+)$/i;
 const DAY = / (?:on )?(\d{4}-\d{2}-\d{2}|today|tomorrow|(?:(?:this|next) )?(?:mon(?:day)?|tue(?:s|sday)?|wed(?:s|nesday)?|thu(?:rs?|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?))(?: at ((?:[01]\d|2[0-3]):[0-5]\d))?$/i;
 const NAME = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._’'-]{0,79}$/u;
 const target = z.strictObject({

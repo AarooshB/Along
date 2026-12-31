@@ -1,5 +1,5 @@
 import { setTimeout as wait } from "node:timers/promises";
-import { SendRateLimitError, type IncomingMessage, type Log, type SendResult } from "./messaging.ts";
+import { SendNotStartedError, SendRateLimitError, type IncomingMessage, type Log, type SendResult } from "./messaging.ts";
 import type { AiProvider, ChatTurn } from "./ollama.ts";
 import { TurnPendingError, type HarnessAttachment, type HarnessOutbound, type HarnessRelay, type HarnessReply } from "./harness.ts";
 import type { ConversationStore } from "./store.ts";
@@ -153,10 +153,11 @@ export class InteractionEngine {
       try {
         result = await incoming.send(text);
       } catch (err) {
-        if (err instanceof SendRateLimitError) {
+        if (err instanceof SendRateLimitError || err instanceof SendNotStartedError) {
           // No provider send occurred. Keep the original message recoverable while
           // waiting and reuse the computed response without running the agent again.
           this.store.releaseRejectedSend(message);
+          if (err instanceof SendNotStartedError) return "pending";
           await wait(err.retryAfterMs, undefined, { signal }).catch(() => {});
           continue;
         }

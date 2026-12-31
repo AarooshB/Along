@@ -1,5 +1,5 @@
 import { setTimeout as wait } from "node:timers/promises";
-import type { OutboundFile } from "./messaging.ts";
+import { SendNotStartedError, type OutboundFile } from "./messaging.ts";
 
 export type TelegramAccount = {
   id: string; username: string; aliases?: readonly string[];
@@ -132,7 +132,15 @@ export class TelegramApi implements TelegramTransport {
     }
     // Only Telegram's explicit rate-limit rejection is safe to repeat automatically.
     for (let attempt = 1; ; attempt++) {
-      await this.pace(target.chatId, signal);
+      // Only an interruption before the POST can safely release a receipt.
+      // An abort inside post() still has an unknown delivery outcome.
+      try {
+        await this.pace(target.chatId, signal);
+        signal.throwIfAborted();
+      } catch (error) {
+        if (signal.aborted) throw new SendNotStartedError();
+        throw error;
+      }
       // /stop can arrive during rate limiting or after a rejected first attempt.
       if (permitted && !permitted()) throw new TelegramError(403);
       try {

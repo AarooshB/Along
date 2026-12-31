@@ -255,16 +255,18 @@ export class WhatsAppMessagingProvider implements MessagingProvider {
 
   private deliver({ chatId, message }: StoredInbound): void {
     // Re-check after restart as well. A contact may have left the team or an alias been corrected.
-    const validChat = message.chatType === "group"
+    const isCurrent = () => this.options.allowedPhoneNumbers.has(message.senderId) && (message.chatType === "group"
       ? GROUP.test(chatId) && message.conversationId === groupConversation(chatId)
-      : this.knownPhone(chatId) === message.senderId && message.conversationId === directConversation(message.senderId);
-    if (!validChat || !this.options.allowedPhoneNumbers.has(message.senderId)) {
+      : this.knownPhone(chatId) === message.senderId && message.conversationId === directConversation(message.senderId));
+    if (!isCurrent()) {
       this.store.finished(chatId, message.messageId);
       return;
     }
     if (message.chatType === "group") this.store.receipts.rememberGroup(message.conversationId, this.account.phone ?? this.account.lid ?? "");
     this.handler?.({
       message,
+      isCurrent,
+      retryPending: true,
       unreadable: /^\{\{SWE\d{3}\}\}$/.test(message.text),
       done: () => this.store.finished(chatId, message.messageId),
       send: (text) => this.reply(chatId, message, text),

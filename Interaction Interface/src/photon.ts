@@ -325,6 +325,9 @@ export class PhotonMessagingProvider implements MessagingProvider {
           }
           this.handler?.({
             message,
+            // Staff receipts are replayable even if Spectrum never redelivers the event.
+            retryPending: allowGroups,
+            isCurrent: () => this.allowedPhoneNumbers.has(message.senderId),
             canSend: () => connected,
             send: (text) => sendReply(space, message, text),
             ...(space.sendFile ? { sendFile: (file: OutboundFile) => sendFileReply(space, file) } : {}),

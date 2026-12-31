@@ -1,6 +1,6 @@
 import { setTimeout as wait } from "node:timers/promises";
 import type { HarnessOutbox, OutboxMessage, OutboxResult } from "./harness.ts";
-import { addressedText, SendRateLimitError, type IncomingMessage, type Log, type MessagingProvider, type SendResult } from "./messaging.ts";
+import { addressedText, SendNotStartedError, SendRateLimitError, type IncomingMessage, type Log, type MessagingProvider, type SendResult } from "./messaging.ts";
 import { runOutbox } from "./outbox.ts";
 import { TELEGRAM_BATCH_SIZE, TelegramError, type TelegramAccount, type TelegramTarget, type TelegramTransport } from "./telegramApi.ts";
 import type { TelegramInbound, TelegramMembership, TelegramStore } from "./telegramStore.ts";
@@ -49,11 +49,15 @@ function membership(raw: unknown, bot: TelegramAccount, opts: TelegramOptions): 
   return {};
 }
 
+const COMMAND = /^\/(\w+)(?:@(\w+))?(?:\s+([\s\S]*))?$/i;
+const botNames = (bot: TelegramAccount) => [bot.username, ...(bot.aliases ?? [])];
+const forBot = (name: string | undefined, bot: TelegramAccount) =>
+  !name || botNames(bot).some(alias => name.toLowerCase() === alias.toLowerCase());
+
 function commandOrText(raw: string, bot: TelegramAccount, wake: string, group: boolean, reply: boolean) {
-  const names = [bot.username, ...(bot.aliases ?? [])];
-  const command = /^\/(\w+)(?:@(\w+))?(?:\s+([\s\S]*))?$/i.exec(raw);
+  const command = COMMAND.exec(raw);
   if (command) {
-    if (command[2] && !names.some(name => command[2].toLowerCase() === name.toLowerCase())) return;
+    if (!forBot(command[2], bot)) return;
     const args = command[3] ?? "";
     switch (command[1].toLowerCase()) {
       case "start": return group ? addressedText("/help", wake) : "/start";
@@ -67,7 +71,7 @@ function commandOrText(raw: string, bot: TelegramAccount, wake: string, group: b
   }
   if (!group) return raw;
   // Telegram usernames consist of ASCII letters, digits and underscores. Match the full name.
-  const mention = new RegExp("(?<![\\p{L}\\p{N}_@.])@(?:" + names.join("|") + ")(?![\\p{L}\\p{N}_])", "giu");
+  const mention = new RegExp("(?<![\\p{L}\\p{N}_@.])@(?:" + botNames(bot).join("|") + ")(?![\\p{L}\\p{N}_])", "giu");
   const text = raw.replace(mention, () => "@" + wake);
   return reply ? addressedText(text, wake) : text;
 }
@@ -97,7 +101,7 @@ export function readTelegramSetupId(raw: unknown, bot: TelegramAccount) {
   const src = telegramSource(raw, bot);
   if (!src) return;
   const text = src.text.toLowerCase();
-  if (text !== "/id" && ![bot.username, ...(bot.aliases ?? [])].some(name => text === "/id@" + name.toLowerCase())) return;
+  if (text !== "/id" && !botNames(bot).some(name => text === "/id@" + name.toLowerCase())) return;
   return { userId: src.userId, groupId: src.group ? src.chatId : undefined };
 }
 
@@ -217,7 +221,7 @@ export class TelegramMessagingProvider implements MessagingProvider {
 
   private async groupSetup(src: NonNullable<ReturnType<typeof telegramSource>>, bot: TelegramAccount, signal: AbortSignal) {
     const cmd = /^\/(setup|disconnect)(?:@(\w+))?$/i.exec(src.text);
-    if (cmd?.[2] && cmd[2].toLowerCase() !== bot.username.toLowerCase()) return false;
+    if (!forBot(cmd?.[2], bot)) return false;
     const manager = this.options.contacts.get(src.userId) === "crunch-manager";
     if (!cmd && (!manager || this.options.groupIds.has(src.chatId))) return false;
     if (!cmd) {
@@ -252,24 +256,31 @@ export class TelegramMessagingProvider implements MessagingProvider {
     const src = telegramSource(raw, bot);
     if (!src) return false;
     if (src.group) return this.groupSetup(src, bot, signal);
-    const match = /^\/(onboard|join|add|remove|team|id)(?:@(\w+))?(?:\s+([a-z0-9_-]{1,32}))?$/i.exec(src.text);
-    if (match?.[2] && match[2].toLowerCase() !== bot.username.toLowerCase()) return false;
-    const op = match?.[1].toLowerCase(), sender = src.userId;
-    if (+src.date < Date.now() - 900000) return !!match;
+    const command = COMMAND.exec(src.text);
+    if (!forBot(command?.[2], bot)) return false;
+    const verb = command?.[1].toLowerCase(), arg = command?.[3] ?? "", sender = src.userId;
+    const op = verb && /^(onboard|join|add|remove|team|id)$/.test(verb) && /^[a-z0-9_-]{0,32}$/i.test(arg) ? verb : undefined;
+    if (+src.date < Date.now() - 900000) return !!op;
     const from = object(src.m.from);
     const name = [from.first_name, from.last_name].filter(v => typeof v === "string").join(" ").trim();
-    const step = this.onboarding.read(sender, op ? "/" + op : src.text, name, this.options.contacts.get(sender) === "crunch-manager");
-    if (!step && !match) return false;
+    // Let /stop and /start (including bot-addressed forms) end the draft and
+    // continue to the ordinary subscription path, even with an invite payload.
+    const formCommand = op ?? (verb === "start" || verb === "stop" || verb === "cancel" ? verb : undefined);
+    const step = this.onboarding.read(sender, formCommand ? "/" + formCommand : src.text, name, this.options.contacts.get(sender) === "crunch-manager");
+    if (!step && !op) return false;
     let answer: string;
     try {
-      answer = step ? ("reply" in step ? step.reply : await this.teamRequest({ op: "join", sender, ...step.details }, signal))
-        : op === "id" ? "Your Telegram user ID is " + sender + "."
-        : await this.teamRequest({ op, sender, arg: match?.[3] ?? "" }, signal);
-      this.store.bindContacts(this.options.contacts, Math.ceil(Date.now() / 1000) * 1000);
+      if (step && "reply" in step) answer = step.reply;
+      else if (op === "id") answer = "Your Telegram user ID is " + sender + ".";
+      else {
+        answer = await this.teamRequest(step ? { op: "join", sender, ...step.details } : { op, sender, arg }, signal);
+        this.store.bindContacts(this.options.contacts, Math.ceil(Date.now() / 1000) * 1000);
+      }
     } catch {
       answer = "I couldn’t check team access. Please retry or ask the manager to check /team.";
     }
-    try { await this.api.send({ chatId: sender }, answer.slice(0, 4096), signal); }
+    const target = { chatId: sender, topicId: positive(src.topicId) ? src.topicId : undefined };
+    try { await this.api.send(target, answer.slice(0, 4096), signal); }
     catch { this.log("Could not confirm Telegram team command."); }
     return true;
   }
@@ -407,6 +418,7 @@ export class TelegramMessagingProvider implements MessagingProvider {
             timestamp: sent.date, messageId: chatId + ":" + sent.id,
           } };
         } catch (error) {
+          if (error instanceof SendNotStartedError) throw error;
           if (error instanceof TelegramError && error.code === 429) throw new SendRateLimitError(error.retryAfterMs);
           noteBlock(error, subscription);
           return { status: failure(error) === "uncertain" ? "uncertain" : "failed" };
@@ -452,7 +464,7 @@ export class TelegramMessagingProvider implements MessagingProvider {
       });
       return "accepted";
     } catch (error) {
-      if (paused) return "retry";
+      if (paused || error instanceof SendNotStartedError) return "retry";
       if (m.toTelegramUserId && error instanceof TelegramError && error.code === 403 && permitted?.()) {
         this.store.revoke(m.toTelegramUserId);
       }

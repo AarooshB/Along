@@ -12,6 +12,9 @@ export interface NormalizedMessage {
   readonly telegramReady?: readonly string[];
 }
 
+/** Shutdown interrupted local pacing, before the provider request began. */
+export class SendNotStartedError extends Error {}
+
 /** A provider explicitly rejected this send before delivery. Never use for a timeout or lost response. */
 export class SendRateLimitError extends Error {
   readonly retryAfterMs: number;

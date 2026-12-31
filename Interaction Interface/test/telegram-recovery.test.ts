@@ -412,3 +412,60 @@ test("shutdown while waiting after a definite rejection preserves a replayable r
   assert.equal(leftovers.length, 1);
   assert.equal(store.recordInbound(leftovers[0].message, true), true);
 });
+
+for (const phase of ["cooldown", "HTTP request"]) {
+  test("shutdown during Telegram " + phase + " preserves the correct reply receipt", { timeout: 3000 }, async t => {
+    const store = new ConversationStore(":memory:", { keepContext: false });
+    t.after(() => store.close());
+    const inbox = store.telegramInbox(), control = new AbortController();
+    const signal = AbortSignal.any([control.signal, t.signal]);
+    const engine = new InteractionEngine(store, { mode: "harness", harness: { relay: async () => "answer" } }, () => {});
+    let posts = 0;
+    const client = new TelegramApi("123:fixture", async (_url, init) => {
+      posts++;
+      if (phase === "HTTP request") {
+        control.abort();
+        init?.signal?.throwIfAborted();
+      }
+      return Response.json({ ok: true, result: { chat: { id: 411 }, message_id: 10 } });
+    });
+    if (phase === "cooldown") await client.send({ chatId: "411" }, "prior reply", signal);
+    const api = offlineApi([[{ update_id: 1, message: dm(1, "next") }]], async (...args) => {
+      const sending = client.send(...args);
+      if (phase === "cooldown") control.abort();
+      return sending;
+    });
+    const provider = new TelegramMessagingProvider(api, inbox, options, () => {});
+    provider.onMessage(item => engine.receive(item));
+    await provider.start(signal);
+    await engine.drain();
+    assert.equal(posts, 1);
+    const [leftover] = inbox.unfinished();
+    assert.equal(store.recordInbound(leftover.message, true), phase === "cooldown");
+  });
+}
+
+test("an outbox send interrupted during a Telegram cooldown can be reclaimed", { timeout: 3000 }, async t => {
+  const store = new ConversationStore(":memory:", { keepContext: false });
+  t.after(() => store.close());
+  const inbox = store.telegramInbox(), control = new AbortController();
+  const signal = AbortSignal.any([control.signal, t.signal]);
+  let posts = 0;
+  const client = new TelegramApi("123:fixture", async () => {
+    posts++;
+    return Response.json({ ok: true, result: { chat: { id: 411 }, message_id: 10 } });
+  });
+  await client.send({ chatId: "411" }, "prior reply", signal);
+  const api = offlineApi([[{ update_id: 1, message: dm(1, "/start") }]], async (...args) => {
+    const sending = client.send(...args);
+    control.abort();
+    return sending;
+  });
+  const message = { id: 10, toTelegramUserId: "411", text: "reminder" };
+  const outbox: HarnessOutbox = { claimOutbox: async () => [message], reportOutbox: async () => {} };
+  const provider = new TelegramMessagingProvider(api, inbox, { ...options, outbox }, () => {});
+  provider.onMessage(item => item.done?.());
+  await provider.start(signal);
+  assert.equal(posts, 1);
+  assert.equal(await inbox.receipts.deliver(message, async () => "accepted"), "accepted");
+});

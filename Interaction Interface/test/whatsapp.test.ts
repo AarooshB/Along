@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { ConfigError, readWhatsAppConfig } from "../src/config.ts";
 import { InteractionEngine } from "../src/engine.ts";
 import { GreenApiClient, GreenApiError, phoneFromWhatsAppId } from "../src/greenApi.ts";
-import { type HarnessOutbox, type HarnessReply, HttpHarnessRelay, type OutboxMessage } from "../src/harness.ts";
+import { type HarnessOutbox, type HarnessReply, HttpHarnessRelay, TurnPendingError, type OutboxMessage } from "../src/harness.ts";
 import type { NormalizedMessage } from "../src/messaging.ts";
 import { ConversationStore } from "../src/store.ts";
 import { readTextNotification, WhatsAppConnectionError, WhatsAppMessagingProvider } from "../src/whatsapp.ts";
@@ -540,4 +540,19 @@ test("CheckWhatsapp confirms the requested alias and rejects conflicting address
   assert.deepEqual(await client.lookUp(MAYA_LID, signal), {});
   assert.deepEqual(await client.lookUp(MAYA_LID, signal), {});
   assert.deepEqual(await client.lookUp(id(MAYA), signal), {});
+});
+
+test("a busy WhatsApp turn gets one final receipt lookup before the next text is processed", async t => {
+  let attempts = 0;
+  const r = run({ relay: async m => {
+    if (++attempts === 1) throw new TurnPendingError();
+    return "done " + m.text;
+  } });
+  t.after(() => r.stop());
+  r.api.push(incoming("first"), incoming("second"));
+  await until(() => r.api.sent().some(([, text]) => text === "done second") && r.api.queue.length === 0, "second answer");
+  assert.deepEqual(r.seen.map(m => m.text), ["first", "first", "second"]);
+  assert.deepEqual(r.seen[0], r.seen[1]);
+  assert.deepEqual(r.api.sent(), [[id(ALEX), "done first"], [id(ALEX), "done second"]]);
+  await until(() => !r.store.unfinished().length, "completed receipts");
 });

@@ -371,3 +371,58 @@ test("manager enables a staff group without IDs, survives restart, then disconne
   assert.equal(received.length, 2);
   assert.deepEqual(inbox.staffGroups(bot.id, "411"), []);
 });
+
+async function pollTeam(lines: string[]) {
+  const store = new ConversationStore(":memory:", { keepContext: false });
+  const inbox = store.telegramInbox(), stop = new AbortController();
+  const replies: { topicId?: number; text: string }[] = [], messages: string[] = [];
+  let bindings = 0;
+  const bind = inbox.bindContacts.bind(inbox);
+  inbox.bindContacts = (...args) => { bindings++; bind(...args); };
+  const provider = new TelegramMessagingProvider(api({
+    connect: async () => ({ ...bot, aliases: ["OtherAlong"], privateTopics: true }),
+    updates: async offset => {
+      if (offset) { stop.abort(); return []; }
+      return lines.map((text, i) => ({ update_id: i + 1, message: {
+        ...dm, text, message_id: i + 1, date: Math.floor(Date.now() / 1000), is_topic_message: true, message_thread_id: 42,
+      } }));
+    },
+    send: async (to, text) => {
+      replies.push({ topicId: to.topicId, text: String(text) });
+      return { id: "7", date: new Date().toISOString() };
+    },
+  }), inbox, { ...config, team: { telegramTeam: async () => ({ contacts: [], reply: "Team" }) } }, () => {});
+  provider.onMessage(item => { messages.push(item.message.text); item.done?.(); });
+  try {
+    await provider.start(stop.signal);
+    return { replies, messages, bindings, active: inbox.subscribed("411", "crunch-manager") };
+  } finally { store.close(); }
+}
+
+test("team commands and onboarding replies stay in the original private Telegram topic", async () => {
+  const { replies } = await pollTeam(["/id", "/team", "/onboard", "/cancel"]);
+  assert.deepEqual(replies.map(reply => reply.topicId), [42, 42, 42, 42]);
+});
+
+test("a bot-addressed /stop or /start interrupts onboarding and updates the DM subscription", async () => {
+  const stopped = await pollTeam(["hello", "/onboard", "/stop@AlongWork_bot", "next message"]);
+  assert.equal(stopped.active, false);
+  assert.deepEqual(stopped.messages, ["hello", "/stop", "next message"]);
+  const restarted = await pollTeam(["/stop", "/onboard", "/start@OtherAlong invite", "next message"]);
+  assert.equal(restarted.active, true);
+  assert.deepEqual(restarted.messages, ["/start", "next message"]);
+});
+
+test("local onboarding steps and /id avoid rewriting the roster in SQLite", async () => {
+  const { replies, bindings } = await pollTeam(["/id", "/onboard", "Alex", "Math", "skip", "/cancel"]);
+  assert.equal(replies.length, 6);
+  assert.equal(bindings, 1, "bind once when connecting");
+});
+
+test("team commands recognize bot aliases and ignore commands addressed to other bots during onboarding", async () => {
+  const { replies, messages } = await pollTeam(["/onboard@OtherAlong", "/stop@OtherBot", "/cancel@OtherAlong", "hello"]);
+  assert.equal(replies.length, 2);
+  assert.match(replies[0].text, /Welcome/);
+  assert.match(replies[1].text, /No changes saved/);
+  assert.deepEqual(messages, ["hello"]);
+});

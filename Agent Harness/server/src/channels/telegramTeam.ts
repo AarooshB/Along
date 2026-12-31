@@ -25,12 +25,27 @@ const company = "crunch-tutor";
 
 /** Dedicated Telegram server only. The manager mapping is configured outside chat. */
 export class TelegramTeam {
+  private readonly configured = new Map<string, string>();
+
   constructor(private db: DB, private directory: LocalDirectory, private owner: string, private clock: () => Date) {
     db.exec(`CREATE TABLE IF NOT EXISTS telegram_staff (
       handle TEXT PRIMARY KEY, name TEXT NOT NULL, account TEXT UNIQUE NOT NULL, details TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS telegram_join (
       handle TEXT PRIMARY KEY, name TEXT NOT NULL, code TEXT UNIQUE NOT NULL, expires INTEGER NOT NULL, details TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS telegram_owner (handle TEXT PRIMARY KEY, details TEXT NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS telegram_owner (handle TEXT PRIMARY KEY, details TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS telegram_linked_profiles (
+        handle TEXT PRIMARY KEY, account TEXT NOT NULL, details TEXT NOT NULL);`);
+    // The operator's roster is rebuilt on every launch. A profile may update
+    // an existing link, but must never create one or follow a reassigned ID.
+    const linked = db.prepare(`SELECT substr(c.phone, 4) AS handle, c.user_id AS account, p.details
+      FROM phone_contacts c LEFT JOIN telegram_linked_profiles p
+        ON p.handle = substr(c.phone, 4) AND p.account = c.user_id
+      WHERE c.company_id = ? AND c.phone GLOB 'tg:*' AND c.user_id GLOB 'staff-*'`)
+      .all(company) as { handle: string; account: string; details: string | null }[];
+    for (const { handle, account, details } of linked) {
+      this.configured.set(handle, account);
+      if (details) this.update(account, profile.parse(JSON.parse(details)));
+    }
     const saved = db.prepare("SELECT details FROM telegram_owner WHERE handle=?").get(owner) as { details: string } | undefined;
     if (saved) this.update("crunch-manager", profile.parse(JSON.parse(saved.details)));
     for (const member of this.members()) this.install(member);
@@ -53,7 +68,8 @@ export class TelegramTeam {
       id: manager ? "ct-owner" : account, role: manager ? "Owner/Manager" : details.role });
   }
   private members() {
-    return this.db.prepare("SELECT * FROM telegram_staff ORDER BY name").all() as Member[];
+    const rows = this.db.prepare("SELECT * FROM telegram_staff ORDER BY name").all() as Member[];
+    return rows.filter(m => m.handle !== this.owner && !this.configured.has(m.handle));
   }
   private install(m: Member) {
     this.directory.addUser({ companyId: company, userId: m.account, employeeId: m.account, role: "employee", displayName: m.name });
@@ -70,17 +86,19 @@ export class TelegramTeam {
     if (command.op === "join") {
       const { op: _op, sender: _sender, ...details } = command;
       const manager = sender === this.owner;
-      const prior = this.members().find(m => m.handle === sender);
+      const linked = this.configured.get(sender);
+      const account = manager ? "crunch-manager" : linked ?? this.members().find(m => m.handle === sender)?.account;
       if (!manager && /owner|manager|supervisor|director|admin|lead|boss|founder|ceo|principal/i.test(details.role))
         return respond("Management access cannot be requested here.");
-      const ownId = manager ? "ct-owner" : prior?.account;
+      const ownId = manager ? "ct-owner" : account;
       if (roster.some(e => e.id !== ownId && e.name.toLowerCase() === details.name.toLowerCase()))
         return respond("That name is in use. Send /onboard and include your last name.");
       const json = JSON.stringify(details);
-      if (manager || prior) {
+      if (account) {
         if (manager) this.db.prepare("INSERT OR REPLACE INTO telegram_owner VALUES (?,?)").run(sender,json);
+        else if (linked) this.db.prepare("INSERT OR REPLACE INTO telegram_linked_profiles VALUES (?,?,?)").run(sender,account,json);
         else this.db.prepare("UPDATE telegram_staff SET name=?, details=? WHERE handle=?").run(details.name,json,sender);
-        this.update(manager ? "crunch-manager" : prior!.account, details);
+        this.update(account, details);
         return respond("Saved your Crunch Tutor profile. Your access level is unchanged.");
       }
       const code = randomBytes(5).toString("hex").toUpperCase();
@@ -105,6 +123,7 @@ export class TelegramTeam {
     }
     const request = this.db.prepare("SELECT handle,name,details FROM telegram_join WHERE code=?").get(command.arg.toUpperCase()) as Omit<Member,"account"> | undefined;
     if (!request) return respond("Code expired or already used. Check /team or ask them to send /onboard again.");
+    if (request.handle === this.owner || this.configured.has(request.handle)) return respond("Already linked. Ask them to send /onboard again.");
     if (roster.length >= 30 || roster.some(e => e.name.toLowerCase() === request.name.toLowerCase())) {
       return respond("The name is already on the team or the 30-person pilot is full. Check /team.");
     }

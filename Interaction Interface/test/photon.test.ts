@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { SpectrumCloudError } from "spectrum-ts";
 import { readConfig } from "../src/config.ts";
 import { InteractionEngine } from "../src/engine.ts";
-import type { HarnessOutbox, OutboxMessage } from "../src/harness.ts";
+import { type HarnessOutbox, type OutboxMessage, TurnPendingError } from "../src/harness.ts";
 import type { IncomingMessage, SendResult } from "../src/messaging.ts";
 import { normalizePhotonMessage, PhotonMessagingProvider, type PhotonEvent } from "../src/photon.ts";
 import { ConversationStore } from "../src/store.ts";
@@ -451,4 +451,35 @@ test("instant iMessage reminders reach one allowed DM or the exact observed grou
   assert.deepEqual(channels, Array(5).fill("imessage"));
   assert.deepEqual(reports.map(([, status]) => status), ["accepted", "accepted", "failed", "failed", "accepted", "accepted", "failed", "failed", "failed"]);
   assert.deepEqual(reports[4], [first.id, "accepted", 2, first.deliveryId]);
+});
+
+test("a busy Photon staff turn can recover its original receipt before a redelivery", { timeout: 3000 }, async t => {
+  const store = new ConversationStore(":memory:", { keepContext: false });
+  const sent: string[] = [], requests: string[] = [];
+  const engine = new InteractionEngine(store, { mode: "harness", harness: {
+    async relay(message) {
+      requests.push(message.messageId);
+      if (requests.length === 1) throw new TurnPendingError();
+      return "Saved";
+    },
+  } }, () => {});
+  const event = photonEvent({}, { send: async text => {
+    sent.push(text);
+    return { id: "reply", timestamp: TIMESTAMP, isSent: true };
+  } });
+  const stream = mockStream([event]);
+  const provider = new PhotonMessagingProvider(CREDENTIALS, ALLOWED, () => {}, async () => stream.connection, { allowGroups: true });
+  const stop = new AbortController();
+  provider.onMessage(item => engine.receive(item));
+  const listening = provider.start(AbortSignal.any([t.signal, stop.signal]));
+  try {
+    await stream.consumed;
+    await engine.drain();
+    assert.deepEqual(requests, ["received-1", "received-1"]);
+    assert.deepEqual(sent, ["Saved"]);
+  } finally {
+    stop.abort();
+    await listening;
+    store.close();
+  }
 });

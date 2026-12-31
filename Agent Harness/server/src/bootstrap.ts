@@ -148,9 +148,9 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
   const local = createLocalServices(config, db, clock, profileSource, overrides.companySeeds,
     !overrides.managerOnly && config.imessage.contactsOnly);
   if (!overrides.managerOnly) applyContactOverrides(local.directory, config.imessage.contacts, config.staffChannel);
-  const manager = /(?:^|,)tg:(\d+)=crunch-manager(?:,|$)/.exec(config.imessage.contacts)?.[1];
-  const telegramTeam = config.staffChannel === "telegram" && config.telegramRoster === "crunch-tutor" &&
-    config.imessage.contactsOnly && manager ? new TelegramTeam(db, local.directory, manager, clock) : undefined;
+  const manager = config.staffChannel === "telegram" && config.telegramRoster === "crunch-tutor" &&
+    config.imessage.contactsOnly && telegramUserId(local.directory.phoneFor("crunch-tutor", { userId: "crunch-manager" }) ?? "");
+  const telegramTeam = manager ? new TelegramTeam(db, local.directory, manager, clock) : undefined;
   const services: Services = {
     ...local.services,
     ...(config.adapters.action === "http" ? { scheduling: http.scheduling, tickets: http.tickets, employees: http.employees } : {}),

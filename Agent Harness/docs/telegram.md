@@ -79,3 +79,5 @@ Set `TELEGRAM_ROSTER=crunch-tutor` in telegram.env. Map the verified owner to `c
 4. The manager can use `/team` to check membership and `/remove ID` to remove an employee added this way. Approved profiles persist in the private Telegram harness database. Removing access does not erase historical work records. Remove former staff from staff group chats separately.
 
 The Crunch Tutor pilot allows 30 people including the manager. Keep the owner configured in the private file. Use onboarding for all other employees. Only authorized staff groups share the staff workspace.
+
+If an employee already has a configured `staff-*` ID, saving the form updates that employee in place. No new invitation is needed. The saved profile is restored on restart only when the Telegram user and configured staff ID still match. Use `/cancel` to discard an unfinished form. The `/stop` and `/start` commands also end an unfinished form and apply the requested DM preference.

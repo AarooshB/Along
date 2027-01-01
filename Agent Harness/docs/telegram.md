@@ -2,16 +2,16 @@
 
 **Open demo**. Set `TELEGRAM_OPEN_DEMO=true` in the private telegram.env or harness .env. Leave IDs blank for open chat. Anyone can DM or use `/along@YourBotName` in any group. Unlinked users and unlisted rooms use local Ollama with `qwen3.5:4b`, six recent turns per sender and topic, no paid calls or staff data. DM `/id` to see your numeric ID. Verify each roster mapping separately. Only link the verified owner to the manager account. Set the flag to false to close the demo. The rest of this guide covers staff access.
 
-A single bot can answer staff DMs, join approved groups, and post later even when nobody is texting. Along can remind a team to close up, ask a coworker about coverage, carry the answer back privately and notify a manager about a booking request. This connector is for **verified staff only**.
+A single bot can answer staff DMs, join approved groups, and post later even when nobody is texting. Along can remind a team to close up, ask a coworker about coverage, carry the answer back privately and notify a manager about a booking request. Staff workflows require a verified account link.
 
 The [Telegram bot platform](https://core.telegram.org/bots) is free for ordinary use. A bot needs each person to open a private conversation first. Adding the bot to a group alone does **not** authorize private messages. Along uses regular [Bot API](https://core.telegram.org/bots/api) calls, with long polling and no paid broadcasts. Hosting, model calls and optional web searches have their own costs.
 
 ## First run on this Mac
 
-Use the `multi-channel` branch's launcher. In the examples below the terminal is in the folder **above** the checkout, alongside `.along-env/` and `Along-whatsapp/`. The older `./launch.sh` shortcut may point to a branch without Telegram support.
+Use the launcher from your checkout. The examples use `main` for a new test service. For an existing pilot, use its current worktree and branch to retain its data. The private `.along-env/` folder is alongside the main clone. See the [launcher guide](../../LAUNCH.md) for paired Photon and Telegram setup.
 
-1. [Create a dedicated bot](https://core.telegram.org/bots/tutorial#obtain-your-bot-token) with `/newbot` in [@BotFather](https://t.me/BotFather). Put its token in `TELEGRAM_BOT_TOKEN` in the private file `.along-env/telegram.env`. If the file is missing, running `./Along-whatsapp/launch.sh telegram-ids` creates a blank template. Keep the token out of chat, git, screenshots and command history.
-2. Add the bot to a private staff-only group where it can post. Have each tester DM it `/id`. In the group, send `/id@YourBotName`, using the actual bot username. Run `./Along-whatsapp/launch.sh telegram-ids` **before** starting the listener. The terminal displays pending IDs. It sends no replies, changes no webhook and grants no access. It reads one batch, so use a new bot without a backlog. Verify each numeric ID with its owner, for example by having one person at a time send the command.
+1. [Create a dedicated bot](https://core.telegram.org/bots/tutorial#obtain-your-bot-token) with `/newbot` in [@BotFather](https://t.me/BotFather). Put its token in `TELEGRAM_BOT_TOKEN` in the private file `.along-env/telegram.env`. If the file is missing, running `./launch.sh telegram-ids` creates a blank template. Keep the token out of chat, git, screenshots and command history.
+2. Add the bot to a private staff-only group where it can post. Have each tester DM it `/id`. In the group, send `/id@YourBotName`, using the actual bot username. Run `./launch.sh telegram-ids` **before** starting the listener. The terminal displays pending IDs. It sends no replies, changes no webhook and grants no access. It reads one batch, so use a new bot without a backlog. Verify each numeric ID with its owner, for example by having one person at a time send the command.
 3. Map each Telegram user once and list the approved negative group IDs. Leave `TELEGRAM_GROUP_IDS` empty for DMs only. Display names, @usernames and phone numbers cannot claim accounts. Keep only members who should see **everything posted in the group**, including replies and reminders. The sender list cannot prevent other group members from reading them.
 4. Choose **one** roster for this bot. With the standard Crunch Tutor demo, the remaining lines in `.along-env/telegram.env` might look like this. Replace every example number.
 
@@ -21,11 +21,11 @@ Use the `multi-channel` branch's launcher. In the examples below the terminal is
    ```
 
    For the [Willow Bike Service example](../examples/service-business/README.md) use `123456789=willow-manager,234567890=willow-nia` instead. Set `COMPANIES_DIR=examples/service-business/companies` in the branch's `Agent Harness/.env` or prefix the launch command with that setting every time. The launcher copies `.along-env/agent-harness.env` only if the branch has no harness file yet. Use a separate test bot and database when switching businesses. Keep account and employee IDs stable.
-5. Start the staff service when ready to **replace the previously running mode**. `multi-channel` is the Git branch name. `telegram` selects the provider.
+5. Start the staff service when ready to **replace the previously running mode**. `main` is the Git branch. `telegram` selects the provider. For a configured pilot that uses both providers, select `paired` with the pilot's existing branch and worktree.
 
    ```sh
-   ./Along-whatsapp/launch.sh multi-channel telegram
-   ./Along-whatsapp/launch.sh status
+   ./launch.sh main telegram
+   ./launch.sh status
    ```
 
    Startup checks the roster and bot before stopping the old stack. The bot must have no webhook and no other poller. The launcher uses a loopback staff API with an automatically provisioned channel key. See [dependencies and paths](../../LAUNCH.md). For a local model, start Ollama with `qwen3.5:4b` installed and set `LLM_PROVIDER=ollama`, `MEMORY_ENRICH=off` and `WEB=off` in the branch's harness file. A hosted model may receive staff text. Review that choice with staff before use.
@@ -77,14 +77,14 @@ To look up a scheduled reminder in a DM, text `reminder #3` or ask `what was the
 
 For document uploads, the dedicated Telegram harness needs `BUSINESS_ENABLED=true` and a private `BUSINESS_API_TOKEN`. The launcher forwards that token to the listener alongside the separate channel key. The listener checks manager access before downloading a file. The server checks again on upload. Only linked manager DMs can add files this way. The workspace is shared with authorized company managers.
 
-Send a [supported document or photo](business-integrations.md#reading-a-file) up to 5 MiB. Add a caption of up to 400 characters, such as “What is the total on page 3?” or “Propose tasks from this file”. Keep follow-ups and approvals in the same DM topic. Review the amount and date of an invoice before sending any suggested reminder. See [approving follow-up work](business-integrations.md#approving-follow-up-work).
+Send a [supported document or photo](business-integrations.md#reading-a-file) up to 5 MiB. Add a caption of up to 400 characters, such as “What is the total on page 3?” or “Propose tasks from this file”. Short follow-ups reuse recent verified context in the same DM topic. An exact, tabular source can also be used to [preview and approve a spreadsheet append](business-integrations.md#appending-from-an-email-or-file). Review the amount and date of an invoice before sending any suggested reminder. Along does not make payments.
 
 ## Keeping it running
 
 - Keep the Mac awake and the listener online for prompt delivery. Use `./launch.sh logs listener` for standalone Telegram and `./launch.sh logs telegram-listener` for paired mode. `./launch.sh stop` stops the current stack. Use the same launch command and roster to resume. For recipients who stay subscribed, a repeated reminder catches up once after downtime, then returns to its local clock time. Telegram [retains incoming updates for up to 24 hours](https://core.telegram.org/bots/api#getting-updates).
 - Preserve both `Agent Harness/server/data/telegram-<botID>.db` and `Interaction Interface/.data/telegram-<botID>.sqlite`, including SQLite journals during backups. They hold business data, opt-outs and replay protection. Restrict access and protect backups. Revoke lost tokens in BotFather. Remove departing staff from the mapping **and** from the Telegram group. Restart after an edit to the private file. Recheck IDs if Telegram upgrades a group to a supergroup.
 - A queued message or an API acceptance can't prove a person read it. Along retries explicit rate limits, reuses delivery receipts and avoids blindly repeating a send after an ambiguous timeout. Verify uncertain handoffs directly with the recipient. [Delivery and evaluation notes](agent-reliability.md) explain the trade-offs.
-- For an offline end-to-end check, install both projects' dependencies and run `npm run test:channels` inside `Agent Harness`. It uses a real local staff HTTP server, temporary databases and simulated provider traffic. It needs no provider token.
+- For an offline end-to-end check, run `./tests/check.sh` from the repository root after installing the Node packages and Python test environment. `npm run test:channels` inside `Agent Harness` runs just the simulated channel integration against a local staff HTTP server and temporary databases. Both use simulated providers.
 
 
 The owner’s pilot uses `TELEGRAM_GROUP_MEMORY=company`. Tell staff before adding the bot that teammates can recall group discussions in a private chat. Removing the bot or removing a room from its allowlist invalidates old delivery targets once the listener sees the change. After rejoining, speak to the bot in each topic and recreate group reminders. Along skips deliveries that came due during a `/stop` pause. Use `my reminders` to see the recurring reminders still scheduled after `/start`.

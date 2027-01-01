@@ -1,9 +1,9 @@
 # Along: read this first
 
-Along is a text-message assistant for small businesses. A manager or staff member texts it from an iPhone
-through **Photon** (Spectrum). It files tasks, builds schedules, answers company questions and, on newer
-branches, makes documents and spreadsheets. A small local model (Qwen 3.5 4B on Ollama) only picks tools
-and writes the reply. Code does the real work. See [README.md](README.md) for the full picture.
+Along is an agent harness for small businesses. Staff can text it through Photon iMessage, Telegram or WhatsApp.
+Managers can also use the browser workspace to check work, read files and review proposed changes. Code handles
+permissions, calculations and execution. A local Qwen model or configured Claude model handles open-ended requests.
+See [README.md](README.md).
 
 ## The owner's rules (always)
 
@@ -52,7 +52,7 @@ Each branch has its own folder (a git worktree). **Edit and commit in the folder
 | `full-optimization` | Understands each text before acting, questions and answers between people, access levels, better memory |
 | `haiku` | Runs on Claude Haiku 5.5 (or the local model), plus fixes from two realistic weeks of texts |
 | `multi-channel` | Telegram, WhatsApp through GREEN-API and iMessage, messages sent first, timed reminders |
-| `main` | Local integration of `multi-channel` with the existing main history and the December 31 fixes |
+| `main` | Current integration of the multichannel pilot, work checks and alerts, sourced file answers, private approvals and the browser workspace |
 
 Other GitHub branches (`along-evals`, `milestone-t-tickets`, `codex/interaction-interface`) are separate
 experiments: Router Evals and Along Platform work. Leave them alone unless asked.
@@ -81,10 +81,12 @@ Each project has its own guide. Follow it when you edit:
 - [Agent Harness/CLAUDE.md](Agent%20Harness/CLAUDE.md): tenant isolation, permissions at execution,
   no invented facts, solver-only schedules, replay every live failure as a test.
 - `Interaction Interface/`: Node 24. Run tests with `npx -y -p node@24 npm test`.
-- Tests: `npm test` and `npm run typecheck` in `Agent Harness/`. Tests ignore `.env`.
+- Offline verification: run `./tests/check.sh` from the repository root after installing the harness, solver and listener dependencies. It uses an isolated temporary workspace and ignores live configuration.
 
 ## Current state
 
+- 2027-01-01. This release adds [private completion and overdue alerts](Agent%20Harness/docs/task-alerts.md), grounded staff reads and separate updates to two numbered tasks, date-checked schedule drafts, [sourced file conversations and reviewed appends](Agent%20Harness/docs/business-integrations.md), and streamed progress in the browser workspace.
+- Planned local cutover after the merge is `./Along-whatsapp/launch.sh pilot-20270101 paired` from `~/Desktop/HarnessPlaygroundAlong`. Prepare `pilot-20270101` in the existing `Along-whatsapp` worktree first. That checkout holds the pilot's Photon and Telegram databases. The launcher creates a separate worktree for a branch it cannot find in an existing one. Check `status` and both listener logs after startup, then verify with the authorized testers.
 - 2027-01-01. `./launch.sh <branch> paired` runs Photon staff and Telegram together. Each keeps its
   configured identities and database, and both use the same local scheduling solver. Use
   `./launch.sh logs telegram-listener` for the Telegram connection. See [Launching Along](LAUNCH.md).

@@ -56,6 +56,10 @@ The model's reading is a suggestion. What the person actually wrote decides:
   In “give Maya a task to call Jordan”, Maya owns the task and Jordan is the person to call.
   Closing a task cannot silently change its owner, title or deadline. If two open tasks match a
   completion, the assistant asks for the task number. In groups only tasks shared in that room qualify.
+- In a private chat, “Mark #7 done and move #9 to Friday at noon” names two separate task updates. Along
+  checks both task IDs, permissions and the deadline before applying them. An ambiguous target or conditional
+  date needs clarification. After a verified assignment, a short correction in the same conversation can
+  change the named assignee or deadline on that task.
 - With several people waiting, a bare "yes" is asked about unless the text or the last reply singles one out.
 - "Make a doc", "make the schedule" and "email …" are never filed as tasks. "Delete" never marks a task done.
 

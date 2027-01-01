@@ -1,15 +1,14 @@
 # Launching Along
 
-Use the launcher **from the checkout with the capabilities shown below**. The shortcut one folder up
-points to `Along/launch.sh` on another branch. Starting a mode replaces the current launch.
+Use the launcher in a current checkout. `main` contains the features below. The checkout selected by the branch argument supplies its own configuration and data. Check `./launch.sh status` before switching. Starting a mode replaces the current launch. Use the pilot's existing checkout and branch when you intend to keep using its data.
 
 ```bash
 ./launch.sh <branch>               # manager mode: text the Photon number as the manager
 ./launch.sh <branch> staff         # staff iMessage channel (DMs + group chats)
 ./launch.sh telegram-ids           # print IDs from pending /id commands, without sending texts
-./launch.sh multi-channel telegram      # staff Telegram bot, group topics, reminders and proactive DMs
 ./launch.sh <branch> paired        # Photon staff and Telegram together
-./launch.sh multi-channel whatsapp      # the same over WhatsApp (GREEN-API); see Agent Harness/docs/whatsapp.md
+./launch.sh <branch> telegram      # staff Telegram bot, group topics, reminders and proactive DMs
+./launch.sh <branch> whatsapp      # WhatsApp staff mode (GREEN-API); see Agent Harness/docs/whatsapp.md
 ./launch.sh <branch> playground    # browser playground at http://localhost:5173, no Photon
 
 ./launch.sh status                 # what's running, from which folder
@@ -29,6 +28,7 @@ Photon uses the branch's staff `DB_PATH` (default `Agent Harness/server/data/har
 uses `Agent Harness/server/data/telegram-<botID>.db`. The listeners keep their existing provider-specific
 databases under `Interaction Interface/.data/`. Each worktree has its own databases. Launch from the
 worktree that holds the pilot data you intend to use, or select that worktree's branch as `<branch>`.
+The two APIs keep separate staff identities, conversation history, pending approvals and reminders. A reply or approval belongs in its original conversation and channel.
 
 The launcher checks both channels before stopping the previous launch. If either channel fails to
 start, it stops the new processes. `./launch.sh status` shows the solver, each API and each listener.
@@ -47,7 +47,7 @@ Try `/remind@YourBotName us in 2 minutes to check the front desk` in an approved
 Staff mode uses the real channel API on loopback and disables the playground and testing identities on
 that server. The launcher checks the roster, solver and provider configuration first. If a later step fails
 after switching services it stops the partial stack. Restart the earlier mode explicitly, for example
-`./launch.sh haiku staff`. Keep the database files when switching.
+from the earlier pilot worktree. Keep the database files when switching. See the historical branch list in the [README](README.md#branches).
 
 ## Several people texting one number (staff mode)
 
@@ -67,7 +67,7 @@ is only for manager mode, which needs a single phone). `BUSINESS_API_TOKEN` (alr
 to the listener so files work when business tools are on.
 
 ```bash
-./launch.sh reliability-autonomy staff
+./launch.sh <branch> staff
 ```
 
 If this branch was already launched in another mode, its `.env` files won't be refreshed from
@@ -130,11 +130,9 @@ assistant once first.
 - **Manager thread binding.** The manager API locks onto the *first* conversation it receives
   (stored in `Agent Harness/.data/crunch-tutor.db`). Never send fake test messages to
   `/api/manager/messages`, or your real iPhone thread gets rejected. Use `scripts/live-manager.ts` to test in isolation.
-- **Files over iMessage.** Documents and spreadsheets the agent creates are sent to your phone as
-  attachments. "send it here" or "send me the PDF" re-sends the latest file.
-- **Tests** never read `.env` (the harness skips it under Vitest). Run them from `Agent Harness/`:
-  `npm test`, `npm run typecheck`, `npm run test:solver`, `npm run test:channels`. Run `npm test` and `npm run typecheck` in `Interaction Interface/` with Node 24.15 or newer in the 24 series.
-- `bash tests/launch-paired.sh` exercises the launcher with temporary fixtures and simulated services.
+- **Sending and waiting.** On reply-only Photon, private relays, alerts and due checks wait until the recipient next texts Along. On Telegram they can arrive without a new text after the recipient opens a DM and enables proactive delivery. `/stop` pauses proactive DMs. `/start` resumes future updates. An accepted provider send is not a read receipt. See [Telegram delivery](Agent%20Harness/docs/telegram.md#keeping-it-running).
+- **Files and approvals.** Generated files can come back as attachments in an authorized manager DM. Use the browser workspace or a linked Telegram manager DM for uploads. A Telegram caption can ask for a read or proposal. Approve an exact change from the preview in the same private chat or topic. See [supported sources and approvals](Agent%20Harness/docs/business-integrations.md#reading-a-file).
+- **Offline tests.** Run `./tests/check.sh` from the repository root with Node 24.15 or later in the 24 series, both projects' packages installed, and the harness Python test environment. The script checks the solver, harness, browser, listeners and paired launcher with temporary files and simulated services. It ignores live `.env` files and does not send provider traffic. For just the launcher fixture, run `bash tests/launch-paired.sh`.
 - The top-level `server/`, `web/`, `docs/` in `HarnessPlaygroundAlong/` are an **old copy**. Don't run or edit them.
 
 ## First-time setup on a new Mac for Photon manager mode
@@ -147,4 +145,4 @@ assistant once first.
    - `interaction-interface.env`: `SPECTRUM_PROJECT_ID`, `SPECTRUM_PROJECT_SECRET` (Photon Stable dashboard),
      `ALLOWED_PHONE_NUMBERS` (same phone), `PHOTON_AGENT_API_KEY` (same secret)
 3. Install Ollama and `ollama pull qwen3.5:4b`, and install Python 3.12.
-4. `Along/launch.sh reliability-autonomy`
+4. `Along/launch.sh main`

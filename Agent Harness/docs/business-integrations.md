@@ -47,7 +47,7 @@ Generated and uploaded files live in the company's SQLite artifact workspace (`b
 
 ### Reading a file
 
-Try “What does this file say about cancellations?”, “Read page 6 of estimate.pdf” or “What does slide 4 of briefing.pptx say?”. “This file” follows the latest upload in that conversation for 24 hours. Name a file explicitly to select another one. If names collide, attach the intended copy again. The `file_read` tool also accepts a file ID, a one-based `page` for PDFs or decks, and an `offset` from the previous result's `nextOffset`. Keep other arguments unchanged.
+Try “What does this file say about cancellations?”, “Read page 6 of estimate.pdf” or “What does slide 4 of briefing.pptx say?”. A short follow-up such as “Which day?” can reuse the last verified file context for up to 15 minutes in the same private conversation. A new topic ends that implicit context. “This file” can still refer to the latest focused upload for 24 hours. Name another file or attach the intended copy if names collide. For tool calls, `file_read` also accepts a file ID, a one-based PDF page or slide number and the `nextOffset` from the previous result.
 
 - PDF extraction reads up to 80 pages or 180,000 characters. Selectable text works without OCR. Older PDF and Word indexes refresh on the next explicit read.
 - Printed English scans use local Tesseract with English language data. Scanned PDFs also need Poppler's `pdftoppm` on the server PATH. The server considers up to 12 scan pages, with 7.5 seconds for OCR and up to two OCR jobs at once. Images have a 20-megapixel limit and a 10,000-pixel side limit. Check OCR amounts and names against the original. A warning identifies unread or skipped pages when possible.
@@ -56,7 +56,7 @@ Try “What does this file say about cancellations?”, “Read page 6 of estima
 
 ### Analyzing a spreadsheet
 
-Use a CSV or XLSX with column headings in row 1. Ask “Add up Quantity in this spreadsheet”, “What is the total for invoice orders?” or “How many orders are missing a delivery method?”. Include a tab name when there are several tabs. The answer cites the workbook, revision, tab and rows and shows which filters were applied. A related data question can reuse a recently read upload in the same private conversation when its terms match that workbook.
+Use a CSV or XLSX with column headings in row 1. Ask “Add up Quantity in this spreadsheet”, “What is the total for invoice orders?” or “How many orders are missing a delivery method?”. Include a tab name when there are several tabs. The answer cites the workbook, revision, tab and rows and shows which filters were applied. Use “And for North?” to change a previously verified filter value or “And the average?” to change the measure while keeping a single verified filter. A more complex filter can require clarification.
 
 Straightforward totals and blank counts run against the stored values without a model. For more detailed questions, the model proposes one read-only query from the column names. The spreadsheet tool computes across all matching records and can rank grouped results. For numerical metrics, the answer identifies blank cells it excluded. A spreadsheet error or missing saved formula value can block a calculation that depends on that cell. Recalculate or correct those cells in the workbook and upload it again. Along reads saved formula results and does not run workbook formulas.
 
@@ -64,7 +64,7 @@ Straightforward totals and blank counts run against the stored values without a 
 
 In a manager DM or playground chat, ask “Propose tasks from this file” or “Propose tasks from this message: Maya will order paper. Jordan will check stock.” Along shows up to five proposed tasks with the source and assignee. Clear lines and bullets work best. A unique roster name selects that person. Otherwise review the proposed assignment to yourself. Date wording stays in the title. Set a deadline separately if needed.
 
-Use **Approve** or **Cancel** beside each item in the playground. In the same private chat or DM topic, say “Show my pending approvals” and then “Approve the second one” or “Cancel item 2” using its displayed number. A receipt names the chosen item and reports the outcome. To take another look, say “What’s still pending?” Items retain their numbers when you approve, cancel or re-list, and an expired number stays unavailable. “Cancel all remaining proposals” applies to the outstanding items from the review.
+Open **Work → Approvals** to inspect proposed actions in the browser, then use **Approve** or **Cancel**. In the same private chat or DM topic, say “Show my pending approvals” and then “Approve the second one” or “Cancel item 2” using its displayed number. A receipt names the chosen item and reports the outcome. Decisions in the browser chat also update the corresponding preview. To take another look, say “What’s still pending?” Items retain their numbers when you approve, cancel or re-list, and an expired number stays unavailable. “Cancel all remaining proposals” applies to the outstanding items from the review.
 
 You can also send `APPROVE <code>`, `CANCEL <code>`, `DENY <code>` or `REJECT <code>` within 15 minutes. Use the original code when an action's full preview is too long for the numbered list. A single unambiguous pending action accepts a bare `APPROVE` or `CANCEL`.
 
@@ -74,7 +74,7 @@ For a clear, outstanding invoice with an explicit future due date and amount, Al
 
 In a private manager chat, ask “Add the details from the email from billing@example.com to Payments” or “Append rows from Orders.csv to Payments.xlsx”. If a sender has several messages, name the exact subject or message ID. You can also attach a file with the caption “Append to Payments.xlsx”.
 
-Use an existing editable workspace workbook. Along matches the destination headers to the headers of one source table or to explicit labels like `Student: Ada, Amount: $125.00, Paid: No`. Every destination column needs a source value. The preview shows the source, workbook, tab, revision, column order and exact values for every proposed row. For a larger batch, provide a smaller extract so every row fits the preview.
+Use an existing single-tab, editable workspace workbook. The source can be an uploaded value-only CSV or XLSX, structured TXT or Markdown, a Word table, a readable text PDF, or a message in the enabled local mock mailbox. Along matches destination columns to one source table or to explicit fields such as `Student: Ada, Amount: $125.00, Paid: No`. Every destination column needs a source value. The preview shows the source, workbook, tab, revision, column order and exact values for each row. Use a smaller extract if the rows cannot all fit in the preview. For scans or formula-based data, first provide a verified text or value-only extract.
 
 Approve in the same private conversation or Telegram topic. The append fails if the workbook revision or source changed after review. Request a new preview to inspect the current records. A completed import from the same source can be checked again without duplicating rows. The original source remains available unchanged.
 
@@ -84,7 +84,7 @@ A `GmailEmailProvider` would implement `EmailProvider` with OAuth 2.0 and the na
 
 ## Permissions
 
-The defaults are in `PermissionPolicy`. Managers have every access level. Employees have `public_read`, `internal_read` and `business_write`, so tickets keep their current behavior. Employees don't get drafting, external communication or destructive actions. Every business tool is also restricted to managers by `allowedRoles` at execution, so company policy can narrow access but never widen it to employees. iMessage sessions don't get business tools yet. Operators can tighten this per company with `BUSINESS_TOOL_POLICIES`:
+The defaults are in `PermissionPolicy`. Managers have every access level. Employees have `public_read`, `internal_read` and `business_write` for permitted staff records such as tickets. Business file, spreadsheet and mailbox actions require a manager in an authorized private session. Operators can narrow access per company with `BUSINESS_TOOL_POLICIES`.
 
 ```json
 { "crunch-tutor": { "deniedTools": ["browser_fill"], "requireApproval": ["sheet_update"],
@@ -162,7 +162,7 @@ The fresh failure that remains is S05 ("figure out how much is still outstanding
 - Multi-step workflows that chain 3 or more tools are the weakest area for the 4B model. They pass in the benchmark (12/12 with dynamic selection, 0/12 without it) because code covers what the model misses. A requested write that the model skips gets one reminder and one extra round. File names resolve to IDs. Email drafts link to the matching thread. Workflows that go outside these patterns can still stop after the reads or ask for confirmation they don't need.
 - The browser is a prototype. Fixture mode is tested. Playwright mode works with a local Chromium (`scripts/smoke-browser.ts`) but hasn't been evaluated on live sites. JavaScript-heavy pages and logins are out of scope.
 - Email is mock-only. There's no Gmail or IMAP provider yet.
-- Business tools aren't offered on iMessage staff sessions, and the Photon channel doesn't send attachments yet.
+- Private manager sessions can use enabled business tools. File upload entry points are the browser workspace and linked Telegram manager DMs. Generated files can return as manager DM attachments over Photon or Telegram.
 - Approvals are in-process (SQLite-backed per runtime). There is no multi-approver or delegated approval.
 
 ## Recommended next steps
@@ -170,7 +170,6 @@ The fresh failure that remains is S05 ("figure out how much is still outstanding
 1. Make multi-step workflows code-orchestrated where the fresh suite shows the model skipping a read (S05: compute the total before drafting). A requested "with the total" or "from the sheet" should pre-route the read.
 2. Add `reconcileKey` to sheet writes (workbook + row identity) and `recover` hooks to every remaining write.
 3. Grow the fresh suite with each release, run it once per arm, and never tune against it.
-4. Return artifacts in Photon (link or attachment) and enable read-only business tools for the manager thread.
-5. Add a Gmail provider behind `EmailProvider` with `gmail.readonly` and `gmail.compose`, and run its live tests separately from the mock suite.
-6. Split the weakest workflows into code-orchestrated stages (`--mode staged`) where the benchmark shows a gain, instead of relying on the model to chain tools.
-7. Add a Google Sheets `SpreadsheetProvider` that uses the same revision checks (`spreadsheets.values` with a fixed range and value-input option `RAW` to prevent formulas).
+4. Add a Gmail provider behind `EmailProvider` with `gmail.readonly` and `gmail.compose`, and run its live tests separately from the mock suite.
+5. Split the weakest workflows into code-orchestrated stages (`--mode staged`) where the benchmark shows a gain.
+6. Add a Google Sheets `SpreadsheetProvider` that uses the same revision checks (`spreadsheets.values` with a fixed range and value-input option `RAW` to prevent formulas).

@@ -318,6 +318,8 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     memory,
     messenger,
     reminders,
+    helpChannels: { replyOnly, telegramUploads: config.staffChannel === "telegram" &&
+      !!config.imessage.apiKey?.trim() && !!config.business?.apiToken?.trim() },
     bookings,
     registry,
     db,

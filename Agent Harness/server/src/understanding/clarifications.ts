@@ -53,13 +53,20 @@ export class Clarifications {
     return JSON.parse(row.clarification_json) as Clarification;
   }
 
+  /** End a short-lived follow-up without loading its task, recipient or text. */
+  discard({ actor, channel, conversationId }: Thread, sentAt?: string): void {
+    const through = sentAt ? Math.floor(Date.parse(sentAt) / 1000) : Number.MAX_SAFE_INTEGER;
+    this.db.prepare(`
+      DELETE FROM channel_clarifications
+      WHERE company_id = ? AND user_id = ? AND channel = ? AND conversation_id = ?
+        AND employee_id = ? AND prompted_at / 1000 <= ?
+    `).run(actor.companyId, actor.userId, channel, conversationId, actor.employeeId ?? "", through);
+  }
+
   finish({ actor, channel, conversationId }: Thread, turn: ClarificationTurn, now: number): void {
     const scope = [actor.companyId, actor.userId, channel, conversationId];
     if (!turn.next) {
-      if (turn.previous) this.db.prepare(`
-        DELETE FROM channel_clarifications
-        WHERE company_id = ? AND user_id = ? AND channel = ? AND conversation_id = ?
-      `).run(...scope);
+      if (turn.previous) this.discard({ actor, channel, conversationId });
       return;
     }
     this.db.prepare("DELETE FROM channel_clarifications WHERE expires_at <= ?").run(now);

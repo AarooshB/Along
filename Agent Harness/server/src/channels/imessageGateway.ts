@@ -61,6 +61,7 @@ import { monthAvailabilityLines } from "../scheduling/intake/staffHistory";
 import type { QueueBookingNotice, StaffBookings } from "../bookings";
 import { answerTaskQuestion, taskQuestion } from "./taskAnswers";
 import { answerCompanyQuestion, answerRosterQuestion, companyQuestion } from "./companyAnswers";
+import { staffHelp, staffHelpTopic } from "./staffHelp";
 
 export const imessageInboundSchema = z.strictObject({
   /** Provider conversation (Photon space) id. One agent session per conversation and sender. */
@@ -128,6 +129,7 @@ export interface ImessageGatewayOptions {
   messenger: PeopleMessenger;
   /** Timed reminders and queued relays. Absent in manager-only mode. */
   reminders?: Reminders;
+  helpChannels: { replyOnly: boolean; telegramUploads: boolean };
   bookings?: StaffBookings;
   registry: ToolRegistry;
   db: DB;
@@ -202,6 +204,20 @@ export class ImessageGateway {
   }
 
   private async processTurn(msg: Message, handle: string, actor: Actor, key: string): Promise<ImessageOutcome> {
+    const help = msg.chatType === "dm" ? staffHelpTopic(msg.text) : undefined;
+    if (help) {
+      // Examples do not need the inbox, pending notices, conversation focus or another model turn.
+      const reply = this.helpReply(help, msg, actor);
+      const outcome: ImessageOutcome = { reply, route: "understood", sender: { known: true, handle, actor } };
+      this.opts.db.transaction(() => {
+        const thread = { actor, channel: msg.channel, conversationId: msg.conversationId };
+        // Help ends the immediately preceding follow-up. A later "yes" cannot confirm an older draft.
+        this.clarifications.discard(thread, msg.sentAt);
+        this.opts.reminders?.consumeFocus(thread);
+        this.receipts.finish(actor.companyId, key, outcome);
+      }).immediate();
+      return outcome;
+    }
     const waiting = msg.chatType === "dm" && actor.employeeId ? this.opts.messenger.collect(actor) : [];
     const held: QueuedRelay[] = [];
     let chars = 0;
@@ -286,6 +302,30 @@ export class ImessageGateway {
       }
     }
     return outcome;
+  }
+
+  private helpReply(topic: NonNullable<ReturnType<typeof staffHelpTopic>>, msg: Message, actor: Actor): string {
+    const { registry, helpChannels } = this.opts;
+    const manager = actor.role === "manager";
+    const linkedStaff = !!actor.employeeId;
+    const trusted = { ...actor, directMessage: true as const };
+    const available = (name: string) => registry.isAvailable(name) && registry.allowsWithoutApproval(name, trusted, sessionFor(msg));
+    const taskRead = available("list_tickets");
+    const reminders = !!this.opts.reminders && linkedStaff && (msg.channel === "imessage" || !helpChannels.replyOnly);
+    const workspace = manager && !!this.opts.harness.fileRequests;
+    const fileRead = workspace && available("file_read");
+    const fileUpload = fileRead && msg.channel === "telegram" && helpChannels.telegramUploads &&
+      registry.allowsAccess("upload_file", { access: "business_write", effect: "local_write", approval: "never" }, trusted);
+    return staffHelp(topic, {
+      channel: msg.channel, replyOnly: helpChannels.replyOnly, manager, linkedStaff,
+      teamTasks: can(actor, "tasks.view_team"), taskRead, taskWrite: available("create_ticket"),
+      scheduleRead: available("get_schedule"), scheduleDraft: manager && available("schedule_from_staff_texts"),
+      companyRead: available("get_company_profile"), messages: available("message_person"),
+      reminders, taskAlerts: reminders && taskRead, workspace, fileRead, fileUpload,
+      fileChecks: workspace && available("file_list"),
+      reviewEmail: manager && registry.isAvailable("email_send") && registry.isAllowed("email_send", trusted, sessionFor(msg))
+        && !available("email_send"),
+    });
   }
 
   /** A verified assignment can notify its assignee. Never forward group text, model prose

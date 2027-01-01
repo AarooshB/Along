@@ -45,6 +45,7 @@ const PERSON = "([\\p{L}\\p{M}][\\p{L}\\p{M}.'’ -]{0,79})";
 const ACTIVE_DONE = new RegExp(`^${PERSON} (?:completes|finishes|closes) ${ID}$`, "iu");
 const MARKS_DONE = new RegExp(`^${PERSON} marks ${ID} (?:as )?(?:done|complete|completed|closed)$`, "iu");
 const DIRECT = /^(?:let me know|(?:notify|alert|remind|tell) me|send me an? (?:task )?alert) (?:if|when|once|as soon as) (.+)$/i;
+const WATCH_LIST = /^(?:what am i watching|which tasks are you watching for me)$/i;
 
 function taskNumber(raw: string): number | undefined {
   const n = Number(raw);
@@ -55,7 +56,8 @@ function parse(raw: string): Command | undefined {
   const normalized = raw.trim().replace(/\s+/g, " ").replace(/[?.!]+$/, "")
     .replace(/^(?:(?:hi|hey|hello)[, !]+)?(?:@?along[ ,:!]+)?(?:(?:can|could|would) you )?(?:please )?/i, "");
   const single = !/[\r\n]/.test(raw);
-  if (single && /^(?:\/alerts|(?:(?:show(?: me)?|list) (?:my )?|my |what are my )(?:task )?alerts|what (?:task )?alerts do i have(?: (?:active|set up))?)$/i.test(normalized)) {
+  if (single && (WATCH_LIST.test(normalized) ||
+      /^(?:\/alerts|(?:(?:show(?: me)?|list) (?:my )?|my |what are my )(?:task )?alerts|what (?:task )?alerts do i have(?: (?:active|set up))?)$/i.test(normalized))) {
     return { kind: "list" };
   }
   const edit = /^(show(?: me)?|cancel|stop|remove) (?:my )?(?:task )?alert *#? *(\d+)$/i.exec(normalized);

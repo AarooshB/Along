@@ -60,6 +60,8 @@ const MAX_EXCERPT = 850;
 const MAX_MATCHES = 6;
 const MAX_LIST = 12;
 const READER_VERSION = 2;
+const SUMMARY_EXCERPTS = 12;
+type ReadPurpose = "answer" | "summary" | "review";
 
 export interface PreparedFile {
   name: string;
@@ -80,7 +82,7 @@ export interface FileProvider {
   list(actor: HarnessActor, limit?: number): FileList | Promise<FileList>;
   search(actor: HarnessActor, query: string, limit?: number, fileId?: string): FileMatches | Promise<FileMatches>;
   read(actor: HarnessActor, fileId: string, query?: string, signal?: AbortSignal, page?: number, offset?: number,
-    purpose?: "summary" | "review"): Promise<FileMatches>;
+    purpose?: ReadPurpose): Promise<FileMatches>;
   resolveName?(actor: HarnessActor, name: string): string;
 }
 
@@ -218,7 +220,9 @@ function matchQuery(text: string): string | undefined {
   const words = (text.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((word) => !stopTerms.has(word));
   const terms = [...new Set(words.map(singular))].slice(0, 12);
   // No stemmer in unicode61: singular prefix terms let "sick days" find "sick day" and "sessions" find "session".
-  return terms.length ? terms.map((word) => `"${word.slice(0, 80)}"${word.length >= 4 ? "*" : ""}`).join(" OR ") : undefined;
+  // Words ending in y also need the plural spelling: "facility" is not a prefix of "facilities".
+  const inflected = terms.flatMap((word) => word.length > 4 && word.endsWith("y") ? [word, word.slice(0, -1) + "ies"] : [word]);
+  return inflected.length ? inflected.map((word) => `"${word.slice(0, 80)}"${word.length >= 4 ? "*" : ""}`).join(" OR ") : undefined;
 }
 
 // For a known document, the filename is identical on every page. Search only
@@ -325,7 +329,7 @@ export class LocalFileProvider implements FileProvider {
   }
 
   async read(actor: HarnessActor, fileId: string, query?: string, signal?: AbortSignal, page?: number, offset = 0,
-    purpose?: "summary" | "review"): Promise<FileMatches> {
+    purpose?: ReadPurpose): Promise<FileMatches> {
     const { ref } = this.workspace.read(actor, fileId);
     const row = this.db.prepare(`SELECT file_id AS id, revision, sha256, metadata FROM business_file_indexes
       WHERE company_id = ? AND file_id = ?`).get(actor.companyId, fileId) as IndexRow | undefined;
@@ -342,14 +346,32 @@ export class LocalFileProvider implements FileProvider {
       if (page > count) throw new ToolInputError(`That file has only ${count} ${metadata.slides ? "slides" : "pages"}.`);
       location = `${metadata.slides ? "Slide" : "Page"} ${page}`;
     }
-    // Read the index once for local review. The model tool always uses the four-excerpt default.
-    const batch = purpose === "review" ? MAX_CHUNKS : purpose === "summary" ? 16 : 4;
+    // Broad overviews get excerpts from the full document. Targeted answers use
+    // the whole index for retrieval, with complete content only for short files.
+    if (purpose === "summary" && !page && !query && !offset && metadata.indexedChunks > SUMMARY_EXCERPTS) {
+      const selected = Array.from({ length: SUMMARY_EXCERPTS }, (_, i) =>
+        Math.round(i * (metadata.indexedChunks - 1) / (SUMMARY_EXCERPTS - 1)));
+      const sample = this.retrieve(actor, [ref], entries, undefined, SUMMARY_EXCERPTS, undefined, 0, true, selected);
+      return { ...sample, metadata, truncated: true };
+    }
+    const batch = purpose === "review" ? MAX_CHUNKS : purpose === "summary" ? SUMMARY_EXCERPTS : purpose === "answer" ? MAX_MATCHES : 4;
     const get = (keywords?: string, start = offset) => this.retrieve(actor, [ref], entries, keywords, batch, location, start, true);
-    let found = get(query);
-    // If keywords miss, stay on the requested page. Never replace it with page one.
-    if (query && !found.matches.length &&
+    let found = get(purpose === "answer" && metadata.indexedChunks <= batch ? undefined : query);
+    // Preserve the explicit model tool's pagination and page fallback. A long
+    // document with no topic hit should never present its first page as evidence.
+    if (purpose !== "answer" && query && !found.matches.length &&
         (!offset || !get(query, 0).matches.length)) found = get();
-    if (location && !found.matches.length && !offset) throw new ToolInputError(`${location} has no indexed text. It may be blank, hidden or outside the reading limit.`);
+    if (location && !found.matches.length && !offset && (purpose !== "answer" || !query)) {
+      throw new ToolInputError(`${location} has no indexed text. It may be blank, hidden or outside the reading limit.`);
+    }
+    if (purpose === "answer" && query && metadata.format === "docx") {
+      const matched = new Set(found.matches.map((match) => match.location));
+      const headings = [...new Set(found.matches.flatMap(({ location: label }) => {
+        const match = /^(.*\bTable \d+) row (\d+)$/.exec(label);
+        return match ? [match[1] + " row 1"] : [];
+      }))].filter((label) => !matched.has(label)).slice(0, 2);
+      if (headings.length) found.matches.push(...this.retrieve(actor, [ref], entries, undefined, headings.length, headings, 0, true).matches);
+    }
     return { ...found, metadata };
   }
 
@@ -367,19 +389,22 @@ export class LocalFileProvider implements FileProvider {
   }
 
   private retrieve(actor: HarnessActor, refs: ArtifactRef[], entries: Map<string, FileMetadata>, query: string | undefined, limit: number,
-    location?: string, offset = 0, reading = false): FileMatches {
+    location?: string | string[], offset = 0, reading = false, ordinals?: number[]): FileMatches {
     const ids = refs.filter((ref) => entries.has(ref.id));
     const ranked = query ? (reading ? readingQuery(query) : matchQuery(query)) : undefined;
     if (!ids.length || (query && !ranked)) return { untrusted: true, matches: [], truncated: false };
     const byId = new Map(ids.map((ref) => [ref.id, ref]));
     const limitHits = Math.min(reading ? MAX_CHUNKS : MAX_MATCHES, Math.max(1, limit));
+    const locations = typeof location === "string" ? [location] : location;
     const rows = this.db.prepare(`
       SELECT file_id AS id, location, content AS excerpt FROM business_file_chunks
       WHERE company_id = ? AND file_id IN (${ids.map(() => "?").join(", ")})
-      ${location ? "AND location = ?" : ""}
+      ${locations ? `AND location IN (${locations.map(() => "?").join(", ")})` : ""}
+      ${ordinals ? `AND ordinal IN (${ordinals.map(() => "?").join(", ")})` : ""}
       ${ranked ? "AND business_file_chunks MATCH ? ORDER BY bm25(business_file_chunks, 0, 0, 0, 0, 0.4, 1), ordinal" : "ORDER BY ordinal"}
       LIMIT ? OFFSET ?
-    `).all(actor.companyId, ...ids.map(({ id }) => id), ...(location ? [location] : []), ...(ranked ? [ranked] : []), limitHits + 1, offset) as ChunkRow[];
+    `).all(actor.companyId, ...ids.map(({ id }) => id), ...(locations ?? []), ...(ordinals ?? []),
+      ...(ranked ? [ranked] : []), limitHits + 1, offset) as ChunkRow[];
     const matches = rows.slice(0, limitHits).map(({ id, location, excerpt }) => ({
       fileId: id, name: clean(byId.get(id)!.name), location, excerpt,
     }));

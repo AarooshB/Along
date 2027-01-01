@@ -1,0 +1,185 @@
+import JSZip from "jszip";
+import { afterEach, describe, expect, it } from "vitest";
+import { createRuntime, type Runtime } from "../src/bootstrap";
+import { encodeSpreadsheet } from "../src/business/spreadsheetWrite";
+import { config } from "../src/config";
+import type { ToolContext } from "../src/harness/types";
+import { MockLLMClient, callTools, say } from "../src/llm/mockLlmClient";
+
+const now = new Date("2027-01-01T19:00:00Z");
+let rt: Runtime | undefined;
+afterEach(() => rt?.db.close());
+
+async function setup(llm = new MockLLMClient([])) {
+  const runtime = rt = createRuntime({
+    ...config, dbPath: ":memory:", traceLog: false,
+    memory: { ...config.memory, enabled: false },
+    adapters: { ...config.adapters, action: "mock", memory: "mock" },
+    business: { ...config.business, enabled: true, browser: "off", email: "off" },
+    external: { ...config.external, disabledTools: [], search: { ...config.external.search, enabled: false, provider: "none" },
+      fetch: { ...config.external.fetch, enabled: false } },
+  }, { companySeeds: [], interpreter: null, llm, clock: () => now });
+  const { manager: actor } = await runtime.createOnboardingCompany({ businessName: "Beacon Equipment Hire", timezone: "America/Los_Angeles" });
+  const business = runtime.business!;
+  const files = runtime.harness.fileRequests!;
+  const ctx: ToolContext = { actor, sessionId: "work", source: "direct", now };
+  const put = async (name: string, body: string | Buffer, focus = false) => {
+    const bytes = Buffer.from(body);
+    const prepared = await business.files.prepare(name, bytes);
+    const ref = business.workspace.put(actor, { name, bytes, mimeType: prepared.mimeType, kind: "upload" });
+    business.files.commitIndex(actor, ref.id, prepared);
+    if (focus) files.focus(actor, ctx.sessionId, ref.id, ctx.now);
+    return ref;
+  };
+  const ask = (text: string, sessionId = ctx.sessionId) => runtime.chat({ userId: actor.userId, sessionId, message: text });
+  return { runtime, actor, business, files, ctx, put, ask, llm };
+}
+
+async function twoTabs() {
+  const first = await JSZip.loadAsync(await encodeSpreadsheet("xlsx", [["Units"], [5], [11]]));
+  const second = await JSZip.loadAsync(await encodeSpreadsheet("xlsx", [["Units"], [125], [275]]));
+  const workbook = await first.file("xl/workbook.xml")!.async("string");
+  const relationships = await first.file("xl/_rels/workbook.xml.rels")!.async("string");
+  first.file("xl/workbook.xml", workbook.replace('name="Sheet1"', 'name="Dispatch"')
+    .replace("</sheets>", '<sheet name="Returns" sheetId="2" r:id="rId2"/></sheets>'));
+  first.file("xl/_rels/workbook.xml.rels", relationships.replace("</Relationships>",
+    '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>'));
+  first.file("xl/worksheets/sheet2.xml", await second.file("xl/worksheets/sheet1.xml")!.async("string"));
+  return first.generateAsync({ type: "nodebuffer" });
+}
+
+describe("business answers from uploaded records", () => {
+  it("calculates an explicitly named whole-file total in code and preserves tool history for a follow-up", async () => {
+    const llm = new MockLLMClient([
+      (request) => {
+        expect(request.messages).toContainEqual(expect.objectContaining({ role: "tool", toolName: "sheet_query" }));
+        expect(request.messages).toContainEqual(expect.objectContaining({ role: "assistant", content: expect.stringContaining("Source: Hire Book.csv") }));
+        return callTools(["sheet_query", { workbook: "Hire Book.csv", filters: [{ column: "Branch", op: "eq", value: "Canal" }],
+          metrics: [{ column: "Revenue", op: "sum" }] }]);
+      }, say("Canal total 830."),
+    ]);
+    const { put, ask } = await setup(llm);
+    await put("Hire Book.csv", "Branch,Revenue\nCanal,830\nHarbor,62");
+    await put("Other Book.csv", "Branch,Revenue\nCanal,99999");
+    const total = await ask("What is the total revenue in Hire Book.csv?");
+    expect(total.reply).toContain("Total of Revenue 892");
+    expect(total.reply).toContain("Source: Hire Book.csv · Hire Book · revision 1 · rows 2–3");
+    expect(total.toolResults).toMatchObject([{ tool: "sheet_query", ok: true, output: { aggregates: [{ value: 892 }] } }]);
+    expect(llm.callCount).toBe(0);
+    const filtered = await ask("And how much for Canal?");
+    expect(filtered.toolResults[0]).toMatchObject({ tool: "sheet_query", ok: true, output: { aggregates: [{ value: 830 }] } });
+    expect(filtered.reply).toContain("830");
+  });
+
+  it("uses every uploaded row for a caption and focused follow-ups including a literal filter and a blank count", async () => {
+    const { files, put, ctx, ask, llm } = await setup();
+    const rows = Array.from({ length: 90 }, () => "Canal,tap,10," + "routine rental ".repeat(17));
+    const ref = await put("Branch takings.csv", ["Branch,Tender,Revenue,Notes", ...rows, "Forge,voucher,42220,last row", "Forge,,30,end"].join("\n"));
+    const caption = await files.handle("Add up the revenue for this spreadsheet", ctx, ref);
+    expect(caption).toContain("43,150");
+    expect(caption).toContain("rows 2–93");
+    const vouchers = await ask("What is the total for just voucher transactions?");
+    expect(vouchers.reply).toContain("Total of Revenue 42,220");
+    expect(vouchers.reply).toContain("Tender = voucher");
+    const blanks = await ask("How many orders are missing a tender?");
+    expect(blanks.reply).toMatch(/^1 matching row · Tender = blank/);
+    const ranked = await ask("Which branch generated the most revenue?");
+    expect(ranked.reply).toMatch(/^Forge · Total of Revenue 42,250/);
+    expect(llm.callCount).toBe(0);
+    expect(await files.handle("Which shifts have the most open hours?", ctx)).toBeUndefined();
+    expect(await files.handle("How many orders are missing a tender?", { ...ctx, sessionId: "other" })).toBeUndefined();
+    expect(await files.handle("How many orders are missing a tender?", { ...ctx, now: new Date(+now + 16 * 60_000) })).toBeUndefined();
+  });
+
+  it("offers one read-only planner call with no row previews and pins the executed source", async () => {
+    const llm = new MockLLMClient([(request) => {
+      expect(request.tools?.map(({ name }) => name)).toEqual(["sheet_query"]);
+      expect(request.messages.at(-1)?.content).not.toContain("Private fixture contact");
+      expect(request.messages.at(-1)?.content).toContain('"untrustedHeaders":["Depot","Method","Quantity","Contact"]');
+      return callTools(["sheet_query", { workbook: "Unrelated.csv", tab: "Wrong tab", groupBy: "Depot", groupOrder: "highest", groupLimit: 1,
+        filters: [{ column: "Method", op: "eq", value: "collect" }], metrics: [{ column: "Quantity", op: "sum" }] }]);
+    }]);
+    const { put, files, ctx } = await setup(llm);
+    await put("Unrelated.csv", "Depot,Method,Quantity,Contact\nA,collect,90000,Other");
+    const ref = await put("Stock dispatch.csv", "Depot,Method,Quantity,Contact\nA,collect,5,Private fixture contact\nB,collect,31,Other\nA,deliver,87,Other");
+    const answer = await files.handle("For collection orders, show the depot with the highest quantity", ctx, ref);
+    expect(answer).toMatch(/^B · Total of Quantity 31/);
+    expect(answer).toContain("2 matching rows · Method = collect");
+    expect(answer).toContain("Source: Stock dispatch.csv");
+    expect(answer).not.toContain("90000");
+    expect(llm.callCount).toBe(1);
+  });
+
+  it("asks for a tab and preserves explicit tab selection for subsequent questions", async () => {
+    const { put, ask, runtime, ctx, llm } = await setup();
+    const ref = await put("Stock Workbook.xlsx", await twoTabs(), true);
+    const generic = await runtime.registry.execute("sheet_query", { workbook: ref.id, metrics: [{ op: "sum", column: "Units" }] }, ctx);
+    expect(generic).toMatchObject({ ok: false, errorType: "validation_error", message: expect.stringMatching(/Dispatch.*Returns/) });
+    const choice = await ask("What is the total units in this workbook?");
+    expect(choice.reply).toMatch(/Which tab.*Dispatch.*Returns/);
+    expect((await ask("What is the total units in the Returns tab of this workbook?")).reply).toMatch(/Total of Units 400.*\n.*\nSource: .*Returns/s);
+    expect((await ask("How many units in the Dispatch tab?")).reply).toMatch(/Total of Units 16.*\n.*\nSource: .*Dispatch/s);
+    expect(llm.callCount).toBe(0);
+  });
+
+  it("distinguishes blanks, missing formula results, and spreadsheet errors in calculation columns", async () => {
+    const { put, ask, ctx, runtime } = await setup();
+    const bytes = await encodeSpreadsheet("xlsx", [["Depot", "Revenue"], ["Canal", 75], ["Canal", null], ["Forge", 200], ["Ridge", 900]]);
+    const zip = await JSZip.loadAsync(bytes);
+    const body = await zip.file("xl/worksheets/sheet1.xml")!.async("string");
+    zip.file("xl/worksheets/sheet1.xml", body.replace("<v>200</v>", "<f>8*25</f>")
+      .replace('<c r="B5"><v>900</v></c>', '<c r="B5" t="e"><v>#N/A</v></c>'));
+    const ref = await put("Till counts.xlsx", await zip.generateAsync({ type: "nodebuffer" }), true);
+    const metric = { workbook: ref.id, metrics: [{ op: "sum", column: "Revenue" }] };
+    expect((await ask("What is the total revenue in this spreadsheet?")).reply).toMatch(/Sheet1!B4.*recalculate/);
+    const forge = await runtime.registry.execute("sheet_query", { ...metric, filters: [{ column: "Depot", op: "eq", value: "Ridge" }] }, ctx);
+    expect(forge).toMatchObject({ ok: false, message: expect.stringContaining("Sheet1!B5") });
+    const canal = await ask("What is the total revenue for Canal?");
+    expect(canal.reply).toMatch(/Total of Revenue 75 \(1 blank cell excluded\)/);
+    const raw = await runtime.registry.execute("sheet_query", { workbook: ref.id, select: ["Revenue"] }, ctx);
+    expect(raw).toMatchObject({ ok: true, output: { rows: expect.arrayContaining([
+      { row: 3, values: [null] }, { row: 4, values: [null], unavailable: ["Revenue"] },
+    ]) } });
+  });
+});
+
+describe("answers from document evidence", () => {
+  it("searches the whole index for a targeted question and handles an unrelated topic without a model call", async () => {
+    const llm = new MockLLMClient([(request) => {
+      const { untrustedExcerpts } = JSON.parse(request.messages.at(-1)!.content);
+      const hit = untrustedExcerpts.find(({ excerpt }: { excerpt: string }) => excerpt.includes("63 calendar days"));
+      expect(hit.location).toBe("Lines 30–31");
+      return say(JSON.stringify({ answer: "The replacement window is 63 calendar days.", sources: [hit.id] }));
+    }]);
+    const { put, ask } = await setup(llm);
+    const filler = Array.from({ length: 30 }, (_, i) => `Regular depot servicing ${i} ` + "oil and tool checklist ".repeat(25));
+    await put("Field Handbook.txt", [...filler, "Replacement window for faulty reference gauges is 63 calendar days."].join("\n"), true);
+    const result = await ask("What does this file say about the replacement window for faulty gauges?");
+    expect(result.reply).toBe("The replacement window is 63 calendar days.\nSource: Field Handbook.txt · Lines 30–31");
+    expect((await ask("What does the file say about helicopter costs?")).reply).toMatch(/couldn't find relevant text/);
+    expect(llm.callCount).toBe(1);
+  });
+
+  it("reads a matching Word table row together with its header and rejects unsupported cited values", async () => {
+    const llm = new MockLLMClient([(request) => {
+      const { untrustedExcerpts } = JSON.parse(request.messages.at(-1)!.content);
+      const row = untrustedExcerpts.find(({ location }: { location: string }) => location === "Table 1 row 26");
+      const header = untrustedExcerpts.find(({ location }: { location: string }) => location === "Table 1 row 1");
+      expect(row.excerpt).toContain("8153");
+      expect(header.excerpt).toContain("Desk extension");
+      return say(JSON.stringify({ answer: "The Facilities desk extension is 9999.", sources: [header.id, row.id] }));
+    }]);
+    const { put, ask } = await setup(llm);
+    const zip = new JSZip();
+    zip.file("[Content_Types].xml", "<Types/>");
+    const row = (a: string, b: string) => `<w:tr><w:tc><w:p><w:r><w:t>${a}</w:t></w:r></w:p></w:tc>` +
+      `<w:tc><w:p><w:r><w:t>${b}</w:t></w:r></w:p></w:tc></w:tr>`;
+    zip.file("word/document.xml", "<w:document><w:body><w:tbl>" + row("Department", "Desk extension") +
+      Array.from({ length: 24 }, (_, i) => row(`Team ${i}`, String(1000 + i))).join("") + row("Facilities", "8153") + "</w:tbl></w:body></w:document>");
+    await put("Contact Directory.docx", await zip.generateAsync({ type: "nodebuffer" }), true);
+    const result = await ask("What's the Facilities desk extension in this document?");
+    expect(result.reply).not.toContain("9999");
+    expect(result.reply).toContain("8153");
+    expect(result.reply).toContain("Table 1 row 26");
+  });
+});

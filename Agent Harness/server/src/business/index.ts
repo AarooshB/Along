@@ -1,5 +1,6 @@
 import type { AppConfig } from "../config";
 import type { ToolRegistry } from "../harness/toolRegistry";
+import type { RoutedCall } from "../harness/agent";
 import type { DB } from "../local/db";
 import { LocalDocumentProvider, registerDocumentTools } from "./documents";
 import { LocalFileProvider, mentionedFiles, mentionsFile, registerFileTools } from "./files";
@@ -10,6 +11,7 @@ import type { BrowserProvider } from "./browser";
 import { ArtifactWorkspace } from "./workspace";
 import { contentTerms } from "../harness/probeTerms";
 import { requestsOutstandingTotal, totalWorkbook, unpaidListWorkbook } from "./billing";
+import { namedSheetAggregateRoute } from "./sheetAnswers";
 
 export interface BusinessOverrides {
   documents?: import("./documents").DocumentProvider;
@@ -35,12 +37,15 @@ export function createBusinessIntegrations(
   registerSelectionProbes(registry, { workspace, files, email }, clock);
   const routeFile = namedFileRoute(workspace);
   const routeSender = namedSenderRoute(email, clock);
+  const routeSheetAggregate = namedSheetAggregateRoute(spreadsheet, clock);
   /** Pre-read only unambiguous, authorized sources before asking the model to draft from them. */
-  const routeNamedSource = async (input: Parameters<typeof routeFile>[0]): Promise<Array<{ name: string; arguments: unknown }> | undefined> => {
+  const routeNamedSource = async (input: Parameters<typeof routeFile>[0]): Promise<RoutedCall[] | undefined> => {
     try {
       const { text, actor, offeredTools } = input;
       const recent = recentEmailRoute(email, input);
       if (recent) return recent;
+      const aggregate = await routeSheetAggregate(input);
+      if (aggregate) return aggregate;
       const file = routeFile(input);
       if (file) {
         // A policy document and the original email are separate inputs to a reply.

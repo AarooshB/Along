@@ -47,11 +47,18 @@ Generated and uploaded files live in the company's SQLite artifact workspace (`b
 
 ### Reading a file
 
-Try “What is the total in this file?”, “Read page 6 of estimate.pdf” or “What does slide 4 of briefing.pptx say?”. “This file” follows the latest upload in that conversation for 24 hours. Name a file explicitly to select another one. If names collide, attach the intended copy again. The `file_read` tool also accepts a file ID, a one-based `page` for PDFs or decks, and an `offset` from the previous result's `nextOffset`. Keep other arguments unchanged.
+Try “What does this file say about cancellations?”, “Read page 6 of estimate.pdf” or “What does slide 4 of briefing.pptx say?”. “This file” follows the latest upload in that conversation for 24 hours. Name a file explicitly to select another one. If names collide, attach the intended copy again. The `file_read` tool also accepts a file ID, a one-based `page` for PDFs or decks, and an `offset` from the previous result's `nextOffset`. Keep other arguments unchanged.
 
 - PDF extraction reads up to 80 pages or 180,000 characters. Selectable text works without OCR. Older PDF and Word indexes refresh on the next explicit read.
 - Printed English scans use local Tesseract with English language data. Scanned PDFs also need Poppler's `pdftoppm` on the server PATH. The server considers up to 12 scan pages, with 7.5 seconds for OCR and up to two OCR jobs at once. Images have a 20-megapixel limit and a 10,000-pixel side limit. Check OCR amounts and names against the original. A warning identifies unread or skipped pages when possible.
-- Word extraction includes table rows and linked headers and footers. PowerPoint uses visible slide text in presentation order. Export an image-only deck to PDF first. For a long file ask about a specific page or topic. A direct summary uses at most 16 excerpts. Local task extraction can scan the entire bounded index without sending it to a model.
+- Word extraction includes table rows and linked headers and footers. A focused Word table lookup can include the matching row and its headings. PowerPoint uses visible slide text in presentation order. Export an image-only deck to PDF first.
+- A question about a topic searches the full bounded index for relevant text and cites the passages used. A general overview uses up to 12 excerpts from across the file and flags partial coverage. Local task extraction can scan the entire bounded index without sending it to a model.
+
+### Analyzing a spreadsheet
+
+Use a CSV or XLSX with column headings in row 1. Ask “Add up Quantity in this spreadsheet”, “What is the total for invoice orders?” or “How many orders are missing a delivery method?”. Include a tab name when there are several tabs. The answer cites the workbook, revision, tab and rows and shows which filters were applied. A related data question can reuse a recently read upload in the same private conversation when its terms match that workbook.
+
+Straightforward totals and blank counts run against the stored values without a model. For more detailed questions, the model proposes one read-only query from the column names. The spreadsheet tool computes across all matching records and can rank grouped results. For numerical metrics, the answer identifies blank cells it excluded. A spreadsheet error or missing saved formula value can block a calculation that depends on that cell. Recalculate or correct those cells in the workbook and upload it again. Along reads saved formula results and does not run workbook formulas.
 
 ### Approving follow-up work
 

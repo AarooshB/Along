@@ -57,6 +57,8 @@ const GROUNDING_TURNS = 20;
 export interface RoutedCall {
   name: string;
   arguments: unknown;
+  /** For a standalone read whose result already answers the entire request. */
+  renderAnswer?: (result: ToolResultSummary) => string | undefined;
 }
 
 export interface AgentHarnessOptions {
@@ -604,6 +606,9 @@ export class AgentHarness {
         // Keep the next step beside the evidence. No text from a file or web page
         // is promoted to instructions, and all proposed writes still go through the registry.
         const pending = pendingRequestedWrite(this.registry, offered, toolResults, userText);
+        if (!pending && routed.length === 1 && toolResults.length === 1 && toolResults[0].status !== "awaiting_approval") {
+          reply = routed[0].renderAnswer?.(toolResults[0]) || undefined;
+        }
         const balances = toolResults.some((r) => {
           if (r.tool !== "sheet_query" || !r.ok) return false;
           const list = r.output as { unpaidListTotal?: number; matches?: number; rows?: unknown[] } | null;
@@ -629,7 +634,7 @@ export class AgentHarness {
         turnMessages.push({ role: "system", content: `The user asked for ${pending.replaceAll("_", " ")}. Call ${pending} now using the results above. Do not answer in text first.` });
         return true;
       };
-      for (let round = 1; round <= this.maxIterations + bonusRounds; round++) {
+      for (let round = 1; reply === undefined && round <= this.maxIterations + bonusRounds; round++) {
         iterations++;
         const request = buildRequest();
         record({

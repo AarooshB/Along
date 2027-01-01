@@ -19,8 +19,9 @@ import { resolveRelativeDate } from "../utility/dateTime";
 import { datesIn, decisionIn, implicitLeaveRequest, needsDecisionClarification, relayTextFor, saidIn, wordsToPass } from "./grounding";
 import { coverageQuestion, FINISHED_AND_NOTIFY, needsCover, negatedTask, referencesExistingTask, retractedInstruction, safeCompletion, unrelatedDecision } from "./staffIntent";
 import { isSimpleAcknowledgement } from "../harness/toolSelection";
-import type { Clarification } from "./clarifications";
-import { statesAvailability } from "./requestParts";
+import { operationDigest } from "../harness/executionLedger";
+import type { Clarification, TaskFocus } from "./clarifications";
+import { assignmentCorrection, numberedTaskPair, statesAvailability } from "./requestParts";
 import { deadlineReply, requestedDeadline } from "./taskDeadline";
 import { NOT_ON_TEAM } from "./interpret";
 import type { Act, Topic } from "./types";
@@ -43,12 +44,18 @@ export interface ActionContext {
   topic?: Topic;
   /** Questions whose answer is delivered with this reply, so it isn't said twice. */
   delivered?: number[];
+  taskFocus?: TaskFocus;
 }
 
 /** `handled: false` hands this part of the text to the agent. */
 type HandledAction = { handled: true; reply: string; outbound?: Outbound[]; absorbs?: boolean; clarification?: Clarification };
 export type ActionResult = HandledAction | { handled: false; topic?: Topic };
 
+const taskStamp = (ticket: Ticket) => operationDigest([
+  ticket.updatedAt, ticket.status, ticket.assigneeEmployeeId, ticket.title, ticket.description, ticket.dueDate, ticket.dueTime,
+]);
+const taskFocus = (ticket: Ticket): TaskFocus | undefined => ticket.assigneeEmployeeId
+  ? { kind: "task_focus", ticketId: ticket.id, assigneeId: ticket.assigneeEmployeeId, stamp: taskStamp(ticket) } : undefined;
 const reply = (text: string, ...outbound: (Outbound | undefined)[]): HandledAction =>
   ({ handled: true, reply: text, outbound: outbound.filter((o): o is Outbound => !!o) });
 const clarify = (text: string, clarification: Clarification): HandledAction => ({ ...reply(text), clarification });
@@ -86,6 +93,7 @@ const WHEN_CAN = /\b(?:when|what (?:days?|hours|times?))\s+(?:(?:can|could)\b.{0
 const WHO_OFF = /\b(?:who(?:['’]?s|\s+is|\s+has|\s+all)?|any(?:one|body)|is|does|has|when(?:['’]?s| is)?)\b.{0,40}\b(?:off|on (?:vacation|leave|pto))\b/i;
 const CANCEL_CLARIFICATION = /^(?:(?:actually|wait|sorry)[\s,]+)*(?:no(?:[, ]+thanks)?|nevermind|never mind|nvm|cancel(?: (?:it|that|this|the request))?|scratch (?:it|that|this)|(?:don['’]?t|do not) (?:send|change|rename)(?: (?:it|that|this))?)[\s.!]*$/i;
 const SEND_CONFIRMED = /^(?:yes|yep|yeah|sure|send it|go ahead|yes,? (?:please|send it))[\s.!]*$/i;
+const RELAY_STATUS = /^(?:did (?:it|that|the message) (?:go through|get sent|send)|did you send (?:it|that|the message)|(?:was|has) (?:it|that|the message) (?:been )?(?:sent|delivered))[\s.?!]*$/i;
 const MESSAGE_START = /^(?:(?:hey|hi|ok(?:ay)?|please|pls|can you|could you|would you)[\s,]+)*(?:tell|text|message|notify|inform|let)(?:\s+|$)/i;
 const RENAME_REQUEST = /\b(?:rename|(?:call|name)\s+(?:it|that|this|task|#)|(?:change|new) (?:the )?(?:title|name))\b/i;
 const DUE_REQUEST = /\b(?:due|deadline|move|reschedule|postpone|push (?:it|that|this|back|out))\b/i;
@@ -98,12 +106,67 @@ export class Actions {
     return this.deps.registry.allowsWithoutApproval("message_person", ctx.actor, ctx.sessionId);
   }
 
+  async runNumberedTaskPair(ctx: ActionContext): Promise<HandledAction | undefined> {
+    if (negatedTask(ctx.text)) return;
+    const pair = numberedTaskPair(ctx.text);
+    if (!pair) return;
+    if (pair.conditional) return reply("I left both tasks unchanged. Tell me which changes to make once the condition is met.");
+    const { updates } = pair;
+    if (updates[0].ticketId === updates[1].ticketId) {
+      return reply(`Both changes point to #${updates[0].ticketId}. Which change should I make first?`);
+    }
+    const plan = updates.map((update) => ({ ...update, deadline: update.due ? deadlineReply(update.due, ctx.today) : undefined }));
+    const invalidDue = plan.find((item) => item.deadline && !item.deadline.date && !item.deadline.time);
+    if (invalidDue) return reply(`I left both tasks unchanged. What date or time should #${invalidDue.ticketId} be due?`);
+    const results: HandledAction[] = [];
+    for (const [index, update] of plan.entries()) {
+      const act: Act = {
+        intent: "change_task", text: update.text, task: "", person: "", answer: "none",
+        change: update.due ? "due" : "done", due: update.due ?? "",
+      };
+      const fallback = reply(`I couldn’t verify a change to #${update.ticketId}.`);
+      try {
+        const result = await this.changeTask(act, { ...ctx, text: update.text, only: true, earlier: [], replies: [], taskFocus: undefined },
+          index, { ticketId: update.ticketId, due: update.deadline });
+        results.push(result.handled ? result : fallback);
+      } catch {
+        results.push(fallback);
+      }
+    }
+    return reply(results.map((result) => result.reply).join("\n\n"), ...results.flatMap((result) => result.outbound ?? []));
+  }
+
+  async correctAssignment(ctx: ActionContext): Promise<HandledAction | undefined> {
+    const correction = assignmentCorrection(ctx.text);
+    if (!correction) return;
+    const focus = ctx.taskFocus;
+    if (!focus) return reply("Which task should I reassign? Send the task number and who should take it.");
+    if (!can(ctx.actor, "tasks.edit_team")) return reply("A lead or manager can reassign a task. I left it unchanged.");
+    const people = await this.deps.messenger.team(ctx.actor);
+    const exact = (name: string) => people.filter((p) =>
+      [p.fullName, firstName(p.fullName)].some((label) => label.toLowerCase() === name.toLowerCase()));
+    const to = exact(correction.to);
+    const from = exact(correction.from);
+    if (to.length !== 1 || from.length !== 1) {
+      return clarify(`I couldn’t match both names to one teammate each. Please use their full names for task #${focus.ticketId}.`, focus);
+    }
+    if (from[0].employeeId !== focus.assigneeId || to[0].employeeId === focus.assigneeId) {
+      return reply(`That doesn’t match the last assignment I verified for #${focus.ticketId}. I left it unchanged.`);
+    }
+    const recipient = to[0];
+    const act: Act = { intent: "change_task", text: ctx.text, task: "", person: recipient.fullName, answer: "none", change: "assign", due: "" };
+    const result = await this.changeTask(act, ctx, 0, { ticketId: focus.ticketId, assignment: { recipient, focus } });
+    return result.handled ? result : undefined;
+  }
+
   /** Resume only the exact slot the previous reply asked for. An unmarked message body needs confirmation. */
   async resume(pending: Clarification, ctx: ActionContext): Promise<HandledAction | undefined> {
     const text = ctx.text.trim();
+    if (pending.kind === "task_focus") return;
     if (CANCEL_CLARIFICATION.test(text)) return reply("Okay, I dropped that request.");
 
     if (pending.kind === "relay_recipient") {
+      if (RELAY_STATUS.test(text)) return clarify("Nothing has been sent. Who should I tell?", pending);
       const target = text.replace(/^(?:(?:send (?:it|that) to|tell|to)\s+)/i, "")
         .replace(/^@|[.!]+$|,?\s+(?:please|pls)$/gi, "").trim();
       // Resolve a whole name as written, never a name merely mentioned in a sentence.
@@ -118,6 +181,11 @@ export class Actions {
       return clarify(`What should I tell ${who.person.name}?`, { kind: "relay_body", recipientId: who.person.employeeId });
     }
     if (pending.kind === "relay_body" || pending.kind === "relay_confirm") {
+      if (RELAY_STATUS.test(text)) {
+        return clarify(pending.kind === "relay_confirm"
+          ? "Nothing has been sent. Reply yes to send the message, or cancel to drop it."
+          : "Nothing has been sent. I’m still waiting for the message you want me to pass on.", pending);
+      }
       const explicit = /^(?:say\s*[,:]?\s+|the message is\s*[:,]?\s*|message\s*:\s*)(\S[\s\S]*)$/i.exec(text)?.[1]
         ?? /^(?:"([^"]+)"|“([^”]+)”)$/u.exec(text)?.slice(1).find(Boolean);
       const confirmed = SEND_CONFIRMED.test(text);
@@ -702,12 +770,18 @@ export class Actions {
       : undefined;
     const warning = told?.reached === false ? " " + this.deps.messenger.unavailable(name) : "";
     const added = reply(`Added ${name === "you" ? "" : `for ${name}: `}${taskLabel(ticket, ctx.today)}.${note}${warning}`, told?.outbound);
-    return note ? { ...added, clarification: { kind: "task_deadline", ticketId: ticket.id } } : added;
+    if (note) return { ...added, clarification: { kind: "task_deadline", ticketId: ticket.id } };
+    return can(ctx.actor, "tasks.edit_team") ? { ...added, clarification: taskFocus(ticket) } : added;
   }
 
   private async changeTask(
     act: Act, ctx: ActionContext, index: number,
-    continuation?: { ticketId: number; title?: string; due?: { date?: string; time?: string } },
+    continuation?: {
+      ticketId: number;
+      title?: string;
+      due?: { date?: string; time?: string };
+      assignment?: { recipient: Person; focus: TaskFocus };
+    },
   ): Promise<ActionResult> {
     if (negatedTask(continuation?.title !== undefined ? continuation.title : ctx.text)) return reply("I haven't changed any tasks.");
     const numbers = [...ctx.text.matchAll(/#\s*(\d+)|\b(?:task|ticket|number)\s+(\d+)\b/gi)].map((m) => m[1] ?? m[2]);
@@ -715,6 +789,10 @@ export class Actions {
     const pool = act.change === "reopen" ? await this.ticketPage(ctx, 100, "done")
       : (await this.tickets(ctx)).filter((t) => t.status !== "done");
     const picked = continuation ? pool.find((t) => t.id === continuation.ticketId) ?? "none" : this.pickTask(act, pool, ctx);
+    if (continuation?.assignment && (picked === "none" || Array.isArray(picked) ||
+        picked.assigneeEmployeeId !== continuation.assignment.focus.assigneeId || taskStamp(picked) !== continuation.assignment.focus.stamp)) {
+      return reply(`Task #${continuation.ticketId} changed since the last update I showed you. Please check it before reassigning it.`);
+    }
     if (picked === "none") return reply("I don't see a matching open task. Which one do you mean?");
     if (Array.isArray(picked)) return reply(`Which one: ${picked.slice(0, 5).map((t) => `#${t.id} ${t.title}`).join(", ")}?`);
 
@@ -766,6 +844,11 @@ export class Actions {
         break;
       }
       case "assign": {
+        if (continuation?.assignment) {
+          person = continuation.assignment.recipient;
+          change.assignee = person.employeeId;
+          break;
+        }
         if (isSelf(act.person)) { change.assignee = ctx.actor.employeeId; break; }
         // "move priyas grading to lucas" names two people: the one after "to" gets it.
         const named = await this.namedIn(ctx);
@@ -783,7 +866,7 @@ export class Actions {
     if (person && picked.assigneeEmployeeId === person.employeeId) return reply(`${taskLabel(picked, ctx.today)} is now ${person.name}'s.`);
     const result = await this.deps.registry.execute("update_ticket", change, this.toolContext(ctx, `change${index}`));
     if (!result.ok) {
-      const above = person && picked.assigneeEmployeeId === ctx.actor.employeeId && result.errorType === "permission_denied"
+      const above = person && !continuation?.assignment && picked.assigneeEmployeeId === ctx.actor.employeeId && result.errorType === "permission_denied"
         ? await this.deps.messenger.find(ctx.actor, "the manager") : undefined;
       // Staff can't move a task themselves, so the person who can is asked. Their yes moves it.
       if (person && above?.status === "found") {
@@ -814,7 +897,10 @@ export class Actions {
       due: `Updated: ${taskLabel(ticket, ctx.today)}.`,
       assign: `${taskLabel(ticket, ctx.today)} is now ${person ? `${person.name}'s` : "yours"}.`,
     };
-    return reply(done[act.change], told?.outbound, ...settled);
+    const updated = reply(done[act.change], told?.outbound, ...settled);
+    return can(ctx.actor, "tasks.edit_team") && ticket.status !== "done" &&
+      (ctx.taskFocus?.ticketId === ticket.id || act.change === "assign")
+      ? { ...updated, clarification: taskFocus(ticket) } : updated;
   }
 
   // ── Schedule ──

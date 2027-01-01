@@ -57,6 +57,17 @@ describe("Follow-up slots in staff DMs", () => {
     expect(interpret).toHaveBeenCalledTimes(1);
   });
 
+  it("answers whether a relay went through without sending it or losing the preview", async () => {
+    const { send, relays, interpret } = fixture();
+    await send("Tell Maya", [act("pass_message", { person: "Maya" })]);
+    await send("The front desk keys are on the hook.");
+    expect((await send("Did that go through?")).reply).toBe("Nothing has been sent. Reply yes to send the message, or cancel to drop it.");
+    expect(relays()).toEqual([]);
+    await send("yes");
+    expect(relays()).toEqual([{ recipient: "ct-t1", text: "The front desk keys are on the hook." }]);
+    expect(interpret).toHaveBeenCalledTimes(1);
+  });
+
   it("lets a new request take over, and drops a preview on cancellation", async () => {
     const { send, relays, tickets } = fixture();
     const prompt = () => send("Tell Maya", [act("pass_message", { person: "Maya" })]);
@@ -135,7 +146,109 @@ describe("Follow-up slots in staff DMs", () => {
   });
 });
 
+describe("Explicit corrections to the most recent verified assignment", () => {
+  it("changes the named assignee without creating a second task or changing the deadline", async () => {
+    const { send, tickets, interpret } = fixture();
+    await send("Give Jordan a task to reset the classroom by Thursday at 4pm", [
+      act("create_task", { person: "Jordan", task: "reset the classroom", due: "Thursday at 4pm" }),
+    ]);
+    const out = await send("Actually I meant Maya, not Jordan.", [act("other")]);
+    expect(out.reply).toMatch(/#1 reset the classroom.*now Maya's/);
+    expect((await send("What's the deadline now?")).reply).toMatch(/#1 reset the classroom.*Thu Nov 19 at 4pm/);
+    expect((await send("Show me that task.")).reply).toMatch(/#1 reset the classroom.*Maya Patel/);
+    expect(await tickets()).toMatchObject([{ id: 1, assigneeEmployeeId: "ct-t1", dueDate: "2026-11-19", dueTime: "16:00" }]);
+    expect(interpret).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the verified task reference through a deadline correction", async () => {
+    const { send, tickets } = fixture();
+    await send("Give Maya a task to order red binders by tomorrow at 8am", [
+      act("create_task", { person: "Maya", task: "order red binders", due: "tomorrow at 8am" }),
+    ]);
+    await send("Actually make that 11am.", [act("change_task", { change: "due", task: "order red binders", due: "11am" })]);
+    await send("Sorry, that's for Jordan, not Maya.");
+    expect(await tickets()).toMatchObject([{ id: 1, assigneeEmployeeId: "ct-t2", dueDate: "2026-11-19", dueTime: "11:00" }]);
+  });
+
+  it("declines a correction from the wrong thread or after the referenced task changed or expired", async () => {
+    const { send, tickets, advance } = fixture();
+    const create = (title: string) => send(`Give Jordan a task to ${title}`, [act("create_task", { person: "Jordan", task: title })]);
+    const correction = "Actually I meant Maya, not Jordan.";
+    await create("reset the classroom");
+    expect((await send(correction, undefined, { conversationId: "different" })).reply).toMatch(/Which task/);
+    expect((await send(correction, undefined, { channel: "whatsapp" })).reply).toMatch(/Which task/);
+    expect((await send(correction, undefined, { sender: maya })).reply).toMatch(/Which task/);
+    await rt.services.tickets.updateTicket({ companyId: company, actor: { userId: "crunch-manager", role: "manager" } },
+      { ticketId: 1, title: "reset the lab" });
+    expect((await send(correction)).reply).toMatch(/changed since/);
+    await create("reset the printer");
+    advance(16);
+    expect((await send(correction)).reply).toMatch(/Which task/);
+    expect(await tickets()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 1, title: "reset the lab", assigneeEmployeeId: "ct-t2" }),
+      expect.objectContaining({ id: 2, title: "reset the printer", assigneeEmployeeId: "ct-t2" }),
+    ]));
+  });
+
+  it("does not reassign when the old name is wrong or a new request has taken over", async () => {
+    const { send, tickets } = fixture();
+    await send("Give Jordan a task to reset the classroom", [
+      act("create_task", { person: "Jordan", task: "reset the classroom" }),
+    ]);
+    expect((await send("Actually I meant Maya, not Priya.")).reply).toMatch(/left it unchanged/);
+    await send("What are my tasks?");
+    expect((await send("Actually I meant Maya, not Jordan.")).reply).toMatch(/Which task/);
+    expect(await tickets()).toMatchObject([{ id: 1, assigneeEmployeeId: "ct-t2" }]);
+  });
+});
+
 describe("Independent requests in a single staff text", () => {
+  it.each([
+    ["Can you move #1 to tomorrow and mark #5 done?", 1, "2026-11-19", null, 5],
+    ["Can you mark task #2 as done and move #5 to Friday at noon?", 5, "2026-11-20", "12:00", 2],
+  ] as const)("updates the two explicitly numbered tasks in %s without the interpreter", async (text, moved, day, time, completed) => {
+    const { send, add, tickets, interpret, llm } = fixture();
+    for (const title of ["Count cups", "Check float", "Order pads", "Call suppliers", "Order pens"]) await add(title);
+    const result = await send(text, [act("change_task", { change: "done", text: "mismatched interpreter result" })]);
+    expect(result.reply).toMatch(new RegExp(`#${completed} .* is done`));
+    const all = await tickets();
+    expect(all.find((ticket) => ticket.id === moved)).toMatchObject({ dueDate: day, dueTime: time, status: "open" });
+    expect(all.find((ticket) => ticket.id === completed)).toMatchObject({ status: "done", dueDate: null });
+    expect(all.filter((ticket) => ticket.id !== moved && ticket.id !== completed).every((ticket) => ticket.status === "open" && !ticket.dueDate)).toBe(true);
+    expect(interpret).toHaveBeenCalledTimes(5);
+    expect(llm.callCount).toBe(0);
+  });
+
+  it("requires a clear deadline and independent targets before taking the numbered shortcut", async () => {
+    const { send, add, tickets } = fixture();
+    await add("Count cups");
+    await add("Check float");
+    expect((await send("Mark #1 done and move #2 to Friday or Saturday")).reply).toMatch(/left both tasks unchanged/i);
+    expect((await send("Mark #1 done and move #2 to Friday if Jordan confirms")).reply).toMatch(/left both tasks unchanged/i);
+    expect((await send("Move #2 to Friday and mark #1 done if we get approval.")).reply).toMatch(/left both tasks unchanged/i);
+    expect((await send("Mark #1 done and move #1 to Friday")).reply).toMatch(/Both changes point to #1/);
+    await send("Don't mark #1 done and move #2 to Friday", [
+      act("change_task", { change: "done", text: "mark #1 done" }),
+      act("change_task", { change: "due", text: "move #2 to Friday", due: "Friday" }),
+    ]);
+    expect(await tickets()).toEqual(expect.arrayContaining([1, 2].map((id) =>
+      expect.objectContaining({ id, status: "open", dueDate: null }))));
+  });
+
+  it("applies per-task staff permissions on the numbered path", async () => {
+    const { send, tickets } = fixture();
+    for (const title of ["Count cups", "Check float"]) await send(`Give Maya a task to ${title}`, [
+      act("create_task", { person: "Maya", task: title }),
+    ]);
+    const result = await send("Can you mark task #1 as done and move #2 to Friday at noon?", undefined, { sender: maya });
+    expect(result.reply).toMatch(/#1 Count cups is done/);
+    expect(result.reply).toMatch(/can't change #2/i);
+    expect(await tickets()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 1, status: "done" }),
+      expect.objectContaining({ id: 2, status: "open", dueDate: null }),
+    ]));
+  });
+
   it("applies each of two explicit task updates to the task named in its own clause", async () => {
     const { send, add, tickets } = fixture();
     await add("Count cups");

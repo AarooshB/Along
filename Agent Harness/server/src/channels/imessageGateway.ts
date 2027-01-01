@@ -46,7 +46,7 @@ import { Actions, taskLabel, type ActionContext } from "../understanding/actions
 import { Clarifications, type Clarification, type ClarificationTurn } from "../understanding/clarifications";
 import { asksThroughAssistant, saidIn } from "../understanding/grounding";
 import { FINISHED_AND_NOTIFY, isShiftSwap, needsCover, negatedTask, retractedInstruction } from "../understanding/staffIntent";
-import { explicitTaskPart, groundRequestPart, readOnlyPart, requestParts } from "../understanding/requestParts";
+import { assignmentCorrection, explicitTaskPart, groundRequestPart, numberedTaskPair, readOnlyPart, REQUEST_CONDITION, requestParts, taskFocusQuestion } from "../understanding/requestParts";
 import { recapPeriod, staffRecap } from "./recap";
 import { toolsForTopic } from "../understanding/topics";
 import type { Act, Interpreter, Topic } from "../understanding/types";
@@ -501,7 +501,8 @@ export class ImessageGateway {
       const factual = await this.factRead(msg, actor, sender, sentAt, held, clarification);
       if (factual) return factual;
     }
-    if (msg.chatType === "dm" && (this.opts.interpreter || clarification?.previous || DIRECT_ANSWER.test(text)) && (!command || managerDm)) {
+    if (msg.chatType === "dm" && (this.opts.interpreter || clarification?.previous || DIRECT_ANSWER.test(text)
+        || numberedTaskPair(text) || assignmentCorrection(text)) && (!command || managerDm)) {
       const understood = await this.understand(msg, actor, sender, sentAt, held, clarification);
       if ("outcome" in understood) return understood.outcome;
       topic = understood.topic;
@@ -561,6 +562,10 @@ export class ImessageGateway {
 
   private async factRead(msg: Message, actor: Actor, sender: ImessageOutcome["sender"], sentAt: string, held: PendingRelay[],
     clarification?: ClarificationTurn): Promise<ImessageOutcome | undefined> {
+    if (clarification?.previous?.kind === "task_focus" && taskFocusQuestion(msg.text)) {
+      clarification.next = clarification.previous;
+      return this.taskRead(msg, actor, sender, { kind: "detail", id: clarification.previous.ticketId });
+    }
     const now = this.opts.clock();
     const recent = this.opts.memory?.transcript.list(actor.companyId, msg.conversationId, {
       channel: msg.channel, chatType: "dm", limit: 12, viewer: actor,
@@ -568,7 +573,7 @@ export class ImessageGateway {
     }).filter(m => m.sentAt <= sentAt) ?? [];
     const own = recent.filter(m => m.senderKind === "person" && m.senderUserId === actor.userId);
     // Exact reads can stand alone. A short follow-up never competes with an active clarification.
-    const earlier = clarification?.previous ? [] : own.slice(-6).map(m => m.text);
+    const earlier = clarification?.previous && clarification.previous.kind !== "task_focus" ? [] : own.slice(-6).map(m => m.text);
     const task = taskQuestion(msg.text, earlier);
     if (task) return this.taskRead(msg, actor, sender, task);
     const company = companyQuestion(msg.text, earlier);
@@ -707,7 +712,14 @@ export class ImessageGateway {
       ...base, text: msg.text, earlier: fromSender, timezone, today: dateInTimezone(now, timezone),
       delivered: held.flatMap((r) => (r.requestId ? [r.requestId] : [])),
       replies: recent.filter((m) => m.senderKind === "assistant").map((m) => m.text),
+      taskFocus: clarification?.previous?.kind === "task_focus" ? clarification.previous : undefined,
     };
+    const direct = await this.actions.correctAssignment({ ...context, only: true }) ??
+      await this.actions.runNumberedTaskPair({ ...context, only: false });
+    if (direct) {
+      if (clarification) clarification.next = direct.clarification;
+      return finish(direct.reply, { outbound: direct.outbound });
+    }
     if (clarification?.previous) {
       const resumed = await this.actions.resume(clarification.previous, { ...context, only: true });
       if (resumed) {
@@ -771,8 +783,7 @@ export class ImessageGateway {
     const needsRepeat = new Set<string>();
     const covered = new Set<string>();
     // An independent clause can narrow a task without dropping a message-wide veto or condition.
-    const scopedWrites = !negatedTask(msg.text) && !retractedInstruction(msg.text)
-      && !/(?:^|[.!?;,\n])\s*(?:if|unless|once|provided|subject to)\b/i.test(msg.text);
+    const scopedWrites = !negatedTask(msg.text) && !retractedInstruction(msg.text) && !REQUEST_CONDITION.test(msg.text);
     let agentTopic = reading.topic;
     let staffText: ImessageOutcome["staffText"];
     let absorbed = false;

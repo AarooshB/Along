@@ -1,12 +1,15 @@
 import type { Actor } from "../contracts";
 import type { DB } from "../local/db";
 
+export type TaskFocus = { kind: "task_focus"; ticketId: number; assigneeId: string; stamp: string };
+
 export type Clarification =
   | { kind: "relay_recipient"; body: string }
   | { kind: "relay_body"; recipientId: string }
   | { kind: "relay_confirm"; recipientId: string; body: string }
   | { kind: "task_rename"; ticketId: number }
-  | { kind: "task_deadline"; ticketId: number; date?: string };
+  | { kind: "task_deadline"; ticketId: number; date?: string }
+  | TaskFocus;
 
 export interface ClarificationTurn {
   previous?: Clarification;

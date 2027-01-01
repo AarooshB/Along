@@ -10,6 +10,10 @@ const RELAY = /^(?:tell|ask|text|message|notify|inform|let)\s+\S/i;
 const CHATTER = /^(?:(?:ok(?:ay)?|got it|sounds good|will do|thanks?(?: you)?|thx|hey|hi|hello|great|cool)[\s,.!]+)*?(?:ok(?:ay)?|got it|sounds good|will do|thanks?(?: you)?|thx|hey|hi|hello|great|cool)[\s.!]*$/i;
 const QUOTES = /"[^"]*"|“[^”]*”|(?<![\p{L}\p{N}])'[^'\n]+'(?![\p{L}\p{N}])|‘[^’\n]+’|^>.*$/gmu;
 const BOUNDARY = /[;.!?\n]+[ \t]*|(?:,\s*|\s+)(?:and|also|then|plus)\b[\s,]+|,\s*/gi;
+const TICKET_REF = String.raw`(?:#\s*|(?:task|ticket)\s+#?\s*)([1-9]\d{0,11})`;
+const MARK_DONE = new RegExp(String.raw`^mark\s+(?:the\s+)?${TICKET_REF}\s+(?:as\s+)?(?:done|complete[ds]?|finished)$`, "i");
+const MOVE_DEADLINE = new RegExp(String.raw`^(?:move|reschedule)\s+(?:the\s+)?${TICKET_REF}\s+(?:to|until)\s+(.+)$`, "i");
+export const REQUEST_CONDITION = /\b(?:if|unless|once|provided|subject to|depending on|after approval)\b/i;
 
 function start(part: string): string {
   return part.trim().replace(LEAD, "");
@@ -70,4 +74,37 @@ export function readOnlyPart(part: string): boolean {
 
 export function statesAvailability(part: string): boolean {
   return AVAILABILITY.test(start(part));
+}
+
+type NumberedUpdate = { ticketId: number; text: string; due?: string };
+
+/** The whole text must be two well-formed, affirmative numbered updates. */
+export function numberedTaskPair(text: string): { updates: [NumberedUpdate, NumberedUpdate]; conditional: boolean } | undefined {
+  const parts = requestParts(text);
+  if (parts.length !== 2) return;
+  const conditional = REQUEST_CONDITION.test(text);
+  const parse = (source: string): NumberedUpdate | undefined => {
+    const part = conditional ? source.replace(/^(?:if|unless|once|provided|subject to|depending on)\b[^,:]+[,:]\s*/i, "")
+      .split(REQUEST_CONDITION, 1)[0] : source;
+    const clause = start(part).replace(/[,\s]+(?:please|pls)(?=[.?!]?$)/i, "").replace(/[.!?]+$/, "").trim();
+    const done = MARK_DONE.exec(clause);
+    if (done) return { ticketId: Number(done[1]), text: clause };
+    const move = MOVE_DEADLINE.exec(clause);
+    if (move) return { ticketId: Number(move[1]), text: clause, due: move[2] };
+  };
+  const first = parse(parts[0]), second = parse(parts[1]);
+  if (first && second) return { updates: [first, second], conditional };
+}
+
+const NAME = String.raw`[\p{L}][\p{L}\p{M}'’-]*(?:[ \t]+[\p{L}][\p{L}\p{M}'’-]*){0,3}`;
+const ASSIGNMENT_CORRECTION = new RegExp(String.raw`^(?:(?:actually|sorry|wait)[, \t]+)*(?:i meant|(?:that|it)(?:['’]s| is) for)\s+(${NAME}),?\s+not\s+(${NAME})[.!]*$`, "iu");
+
+export function assignmentCorrection(text: string): { to: string; from: string } | undefined {
+  const match = ASSIGNMENT_CORRECTION.exec(text.trim());
+  return match ? { to: match[1], from: match[2] } : undefined;
+}
+
+export function taskFocusQuestion(text: string): boolean {
+  return /^(?:(?:(?:show|check|pull up)(?: me)?|tell me about) (?:that|this|the last) (?:task|ticket)|what(?:'s| is) (?:the|its|that task's) (?:deadline|due date)(?: now)?|when (?:is|was) (?:it|that|(?:this|that|the) task) due(?: now)?)$/
+    .test(canonical(text));
 }

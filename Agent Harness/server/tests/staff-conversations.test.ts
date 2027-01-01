@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ImessageInbound } from "../src/channels/imessageGateway";
+import { config } from "../src/config";
 import { MockLLMClient, say } from "../src/llm/mockLlmClient";
 import type { Act, Understanding } from "../src/understanding/types";
 import { COMPANIES, FIXED_NOW, testRuntime, type TestRuntime } from "./helpers";
@@ -13,16 +14,20 @@ const act = (intent: Act["intent"], fields: Partial<Act> = {}): Act =>
 let rt: TestRuntime;
 afterEach(() => { vi.restoreAllMocks(); rt?.db.close(); });
 
-function fixture() {
+function fixture(delivery: "pending" | "instant" = "pending") {
   let seq = 0;
   let now = FIXED_NOW;
   let reading: Understanding | null = null;
   const interpret = vi.fn(async () => reading);
   const llm = new MockLLMClient([say("On Saturday and Sunday we open at 9am."), say("How can I help?")]);
-  rt = testRuntime(llm, { clock: () => now, interpreter: { interpret }, memoryAutoConsolidate: false });
+  rt = testRuntime(llm, {
+    clock: () => now, interpreter: { interpret }, memoryAutoConsolidate: false,
+    config: { imessage: { ...config.imessage, relay: delivery } },
+  });
   async function send(text: string, acts?: Act[], extra: Partial<ImessageInbound> = {}) {
     reading = acts ? { acts, topic: "tasks" } : null;
-    return rt.imessage.handle({ conversationId: "support-thread", messageId: `staff-${++seq}`, sender: alex, text, ...extra });
+    return rt.imessage.handle({ conversationId: "support-thread", messageId: `staff-${++seq}`, sender: alex, text, ...extra },
+      { queueRelays: delivery === "instant" });
   }
   const relays = () => rt.db.prepare(
     "SELECT to_employee_id AS recipient, text FROM pending_relays WHERE company_id = ? AND delivered_at IS NULL ORDER BY id",
@@ -65,6 +70,11 @@ describe("Follow-up slots in staff DMs", () => {
     expect(relays()).toEqual([]);
     await send("yes");
     expect(relays()).toEqual([{ recipient: "ct-t1", text: "The front desk keys are on the hook." }]);
+    expect((await send("Did that go through?")).reply).toMatch(/held for their next DM/);
+    expect((await send("Has she seen it?")).reply).toMatch(/held for their next DM/);
+    await send("hi", undefined, { sender: maya, conversationId: "maya-private" });
+    expect((await send("Did Maya get it?")).reply).toBe("I included it in a reply to them. I can’t tell whether they received or read that reply.");
+    expect(relays()).toEqual([]);
     expect(interpret).toHaveBeenCalledTimes(1);
   });
 
@@ -143,6 +153,68 @@ describe("Follow-up slots in staff DMs", () => {
     expect(await tickets()).toMatchObject([{ dueDate: "2026-11-20", dueTime: "15:00" }]);
     await send("Move #1 to Friday, actually Monday", [act("change_task", { change: "due", due: "Friday" })]);
     expect(await tickets()).toMatchObject([{ dueDate: "2026-11-23", dueTime: "15:00" }]);
+  });
+});
+
+describe("Private status of the last direct relay", () => {
+  it("uses the most recent exact relay record without exposing the message or resending it", async () => {
+    const { send, relays, interpret, llm } = fixture();
+    await send("Tell Maya the first key was found", [act("pass_message", { person: "Maya", text: "the first key was found" })]);
+    await send("hi", undefined, { sender: maya, conversationId: "maya-private" });
+    await send("Tell Maya the second key was found", [act("pass_message", { person: "Maya", text: "the second key was found" })]);
+    const status = await send("Has Maya seen my message?");
+    expect(status.reply).toMatch(/held for their next DM/);
+    expect(status.reply).not.toMatch(/key|\+1/);
+    expect(relays()).toEqual([{ recipient: "ct-t1", text: "the second key was found" }]);
+    expect(interpret).toHaveBeenCalledTimes(2);
+    expect(llm.callCount).toBe(0);
+  });
+
+  it("never links a different sender, person, app, thread or an expired message", async () => {
+    const { send, advance } = fixture();
+    const sent = () => send("Tell Maya the code is in the vault", [act("pass_message", { person: "Maya", text: "the code is in the vault" })]);
+    const check = (text: string, extra?: Partial<ImessageInbound>) => send(text, [act("check_messages")], extra);
+    const exact = /held for their next DM|included it in a reply|code is in the vault/;
+    await sent();
+    for (const extra of [{ sender: "+13105550404" }, { channel: "whatsapp" }, { conversationId: "somewhere-else" }, { chatType: "group" }] as const) {
+      expect((await check("Did that go through?", extra)).reply ?? "").not.toMatch(exact);
+    }
+    expect((await check("Did Jordan get it?")).reply).not.toMatch(exact);
+    await sent();
+    advance(16);
+    expect((await check("Has Maya seen it?")).reply).not.toMatch(exact);
+  });
+
+  it.each([
+    ["accepted", /provider accepted it.*can’t tell whether/],
+    ["failed", /send failed/],
+    ["uncertain", /send result was uncertain.*can’t verify/],
+  ] as const)("reports the exact outbox state after %s without claiming anyone read it", async (settled, expected) => {
+    const { send, relays, interpret } = fixture("instant");
+    const extra = { channel: "whatsapp" } as const;
+    await send("Tell Maya the first key was found", [act("pass_message", { person: "Maya", text: "the first key was found" })], extra);
+    expect((await send("Did that go through?", undefined, extra)).reply).toMatch(/queued to send/);
+    expect(relays()).toEqual([]);
+    const [item] = await rt.imessage.outbox("whatsapp");
+    expect(item).toBeDefined();
+    expect((await send("Did that go through?", undefined, extra)).reply).toMatch(/send is in progress/);
+    await rt.imessage.outboxResult(item.id, settled);
+    const outboxState = () => rt.db.prepare("SELECT id, kind, status, attempts FROM outbox ORDER BY id").all();
+    const before = outboxState();
+    const checked = await send("Has Maya seen it?", undefined, extra);
+    expect(checked.reply).toMatch(expected);
+    expect(checked.reply).not.toMatch(/first key|\+1/);
+    expect(outboxState()).toEqual(before);
+    expect(interpret).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves an outstanding question in its own reply workflow", async () => {
+    const { send } = fixture();
+    await send("Ask Jordan if they can open this Friday", [
+      act("ask_person", { person: "Jordan", text: "if they can open this Friday" }),
+    ]);
+    expect((await send("Who am I waiting to hear back from?", [act("check_messages", { person: "Jordan" })])).reply)
+      .toMatch(/Jordan hasn’t answered|Jordan hasn't answered/);
   });
 });
 

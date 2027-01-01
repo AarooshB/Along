@@ -1,7 +1,9 @@
 import type { Actor } from "../contracts";
+import type { RelayReceipt } from "../channels/messenger";
 import type { DB } from "../local/db";
 
 export type TaskFocus = { kind: "task_focus"; ticketId: number; assigneeId: string; stamp: string };
+export type RelayFocus = { kind: "relay_status"; recipientId: string; receipt: RelayReceipt; until: number };
 
 export type Clarification =
   | { kind: "relay_recipient"; body: string }
@@ -9,7 +11,8 @@ export type Clarification =
   | { kind: "relay_confirm"; recipientId: string; body: string }
   | { kind: "task_rename"; ticketId: number }
   | { kind: "task_deadline"; ticketId: number; date?: string }
-  | TaskFocus;
+  | TaskFocus
+  | RelayFocus;
 
 export interface ClarificationTurn {
   previous?: Clarification;

@@ -20,6 +20,8 @@ export interface Person {
   fullName: string;
 }
 
+export type RelayReceipt = { kind: "held" | "outbox"; id: number };
+
 export type PersonLookup =
   | { status: "found"; person: Person }
   | { status: "self" }
@@ -50,17 +52,21 @@ export class PeopleMessenger {
   // across those async paths, but never between two different texts or companies.
   private readonly turn = new AsyncLocalStorage<{
     delivered: Set<string>;
-    enqueue?: (relay: HeldRelay) => void;
+    enqueue?: (relay: HeldRelay) => number;
     telegramReady?: ReadonlySet<string>;
   }>();
 
   constructor(private readonly opts: MessengerOptions) {}
 
-  inTurn<T>(run: () => Promise<T>, enqueue?: (relay: HeldRelay) => void, telegramReady?: ReadonlySet<string>): Promise<T> {
+  inTurn<T>(run: () => Promise<T>, enqueue?: (relay: HeldRelay) => number, telegramReady?: ReadonlySet<string>): Promise<T> {
     return this.turn.run({ delivered: new Set(), enqueue, telegramReady }, run);
   }
 
   get requests(): RequestStore { return this.opts.requests; }
+
+  heldRelayStatus(companyId: string, recipientId: string, id: number): "held" | "included" | undefined {
+    return this.opts.pendingRelays.status(companyId, recipientId, id);
+  }
 
   private get queued(): boolean { return this.opts.delivery === "instant" && !!this.turn.getStore()?.enqueue; }
 
@@ -133,7 +139,7 @@ export class PeopleMessenger {
   }
 
   /** Hands over a message. `reached` is false when the person has no number: nothing is promised then. */
-  deliver(companyId: string, relay: HeldRelay): { reached: boolean; outbound?: Outbound } {
+  deliver(companyId: string, relay: HeldRelay): { reached: boolean; outbound?: Outbound; receipt?: RelayReceipt } {
     const phone = this.readyHandle(companyId, relay.toEmployeeId);
     if (!phone) return { reached: false };
     const scope = this.turn.getStore();
@@ -142,14 +148,14 @@ export class PeopleMessenger {
     scope?.delivered.add(key);
     if (this.opts.delivery === "instant") {
       if (scope?.enqueue) {
-        scope.enqueue(relay);
-        return { reached: true };
+        const id = scope.enqueue(relay);
+        return { reached: true, receipt: { kind: "outbox", id } };
       }
       if (relay.kind === "asked" && relay.requestId) this.opts.requests.markSeen(companyId, [relay.requestId]);
       return { reached: true, outbound: { toPhone: phone, text: renderRelay(relay) } };
     }
-    this.opts.pendingRelays.record(companyId, relay);
-    return { reached: true };
+    const id = this.opts.pendingRelays.record(companyId, relay);
+    return { reached: true, receipt: { kind: "held", id } };
   }
 
   /** "Sent" or "they'll get it next time they text": the sender is told which one is true. */
@@ -157,7 +163,7 @@ export class PeopleMessenger {
     return this.opts.delivery === "instant" ? "" : ` ${name} will see it next time they text me.`;
   }
 
-  async say(actor: HarnessActor, to: Person, text: string): Promise<{ reached: boolean; reply: string; outbound?: Outbound }> {
+  async say(actor: HarnessActor, to: Person, text: string): Promise<{ reached: boolean; reply: string; outbound?: Outbound; receipt?: RelayReceipt }> {
     const sent = this.deliver(actor.companyId, { toEmployeeId: to.employeeId, toName: to.name, fromName: firstName(actor.displayName), text, kind: "said" });
     const prefix = this.queued ? "Queued for" : this.opts.delivery === "instant" ? "Sent to" : "Got it, I'll tell";
     return { ...sent, reply: sent.reached ? `${prefix} ${to.name}: "${text}".${this.promise(to.name)}` : this.unavailable(to.name) };

@@ -102,6 +102,15 @@ export class OutboxStore {
     return toItem(this.db.prepare(`SELECT * FROM outbox WHERE company_id = ? AND source_key = ?`).get(item.companyId, item.sourceKey) as Row);
   }
 
+  /** A scoped status lookup returns no message contents or provider address. */
+  relayStatus(actor: { companyId: string; userId: string; employeeId: string }, channel: Channel, recipientId: string, id: number): OutboxStatus | undefined {
+    const row = this.db.prepare(`SELECT status FROM outbox WHERE id = ? AND company_id = ? AND channel = ?
+      AND to_employee_id = ? AND to_conversation_id IS NULL AND kind = 'relay'
+      AND created_by_user_id = ? AND created_by_employee_id = ?`)
+      .get(id, actor.companyId, channel, recipientId, actor.userId, actor.employeeId) as { status: OutboxStatus } | undefined;
+    return row?.status;
+  }
+
   /** What is due now, oldest first, marked as being sent. */
   claim(channel: Channel, limit = 10, legacyWhatsapp = false): OutboxItem[] {
     if (legacyWhatsapp && channel !== "whatsapp") return [];

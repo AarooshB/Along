@@ -30,7 +30,8 @@ export interface HeldRelay extends PendingRelay {
 
 export interface PendingRelayStore {
   /** Hold a message for a person (by employee id) in their company. */
-  record(companyId: string, relay: HeldRelay): void;
+  record(companyId: string, relay: HeldRelay): number;
+  status(companyId: string, employeeId: string, id: number): "held" | "included" | undefined;
   /** Read without draining the inbox. A crash before saving the reply must not lose these. */
   pending(companyId: string, employeeId: string, manager?: boolean): QueuedRelay[];
   acknowledge(companyId: string, employeeId: string, ids: number[]): void;
@@ -42,13 +43,20 @@ export interface PendingRelayStore {
 export class InMemoryPendingRelayStore implements PendingRelayStore {
   private rows: (HeldRelay & { companyId: string; id: number })[] = [];
   private nextId = 1;
-  record(companyId: string, relay: HeldRelay): void {
-    this.rows.push({ companyId, ...relay, id: this.nextId++ });
+  record(companyId: string, relay: HeldRelay): number {
+    const id = this.nextId++;
+    this.rows.push({ companyId, ...relay, id });
+    return id;
+  }
+  status(companyId: string, employeeId: string, id: number): "held" | "included" | undefined {
+    // This fallback discards acknowledged messages. It cannot verify status afterward.
+    if (this.rows.some((r) => r.companyId === companyId && r.toEmployeeId === employeeId && r.id === id && r.kind === "said")) {
+      return "held";
+    }
   }
   pending(companyId: string, employeeId: string, manager = false): QueuedRelay[] {
-    const mine = (r: HeldRelay & { companyId: string }) => r.companyId === companyId && r.toEmployeeId === employeeId &&
-      (manager || r.kind !== "manager_review");
-    const hits = this.rows.filter(mine).slice(0, RELAY_PAGE + 1);
+    const hits = this.rows.filter((r) => r.companyId === companyId && r.toEmployeeId === employeeId &&
+      (manager || r.kind !== "manager_review")).slice(0, RELAY_PAGE + 1);
     return hits.map(({ id, fromName, text, kind, requestId, bookingReviewId }) =>
       ({ id, fromName, text, kind, ...(requestId ? { requestId } : {}), ...(bookingReviewId ? { bookingReviewId } : {}) }));
   }
@@ -65,12 +73,20 @@ export class InMemoryPendingRelayStore implements PendingRelayStore {
 export class SqlitePendingRelayStore implements PendingRelayStore {
   constructor(private readonly db: DB, private readonly clock: () => Date) {}
 
-  record(companyId: string, relay: HeldRelay): void {
-    this.db
+  record(companyId: string, relay: HeldRelay): number {
+    const result = this.db
       .prepare(`INSERT INTO pending_relays (company_id, to_employee_id, from_name, text, kind, request_id, booking_review_id, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(companyId, relay.toEmployeeId, relay.fromName, relay.text, relay.kind, relay.requestId ?? null,
         relay.bookingReviewId ?? null, this.clock().toISOString());
+    return Number(result.lastInsertRowid);
+  }
+
+  status(companyId: string, employeeId: string, id: number): "held" | "included" | undefined {
+    const row = this.db.prepare(`SELECT delivered_at FROM pending_relays
+      WHERE company_id = ? AND to_employee_id = ? AND id = ? AND kind = 'said'`)
+      .get(companyId, employeeId, id) as { delivered_at: string | null } | undefined;
+    if (row) return row.delivered_at ? "included" : "held";
   }
 
   withdrawAnswer(companyId: string, requestId: number): number {

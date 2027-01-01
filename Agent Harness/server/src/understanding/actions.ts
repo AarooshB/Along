@@ -7,6 +7,7 @@ import { can } from "../access/levels";
 import { shortDate, shortTime } from "../channels/classifyStaffText";
 import { firstName, type PeopleMessenger, type Person } from "../channels/messenger";
 import type { Outbound } from "../channels/relays";
+import type { Channel, OutboxStatus } from "../channels/outbox";
 import type { StaffTextStore } from "../channels/staffTexts";
 import type { GroupShiftQuestion } from "../channels/groups";
 import { reviewAvailabilityUpdates } from "../scheduling/intake/staffHistory";
@@ -20,7 +21,7 @@ import { datesIn, decisionIn, implicitLeaveRequest, needsDecisionClarification, 
 import { coverageQuestion, FINISHED_AND_NOTIFY, needsCover, negatedTask, referencesExistingTask, retractedInstruction, safeCompletion, unrelatedDecision } from "./staffIntent";
 import { isSimpleAcknowledgement } from "../harness/toolSelection";
 import { operationDigest } from "../harness/executionLedger";
-import type { Clarification, TaskFocus } from "./clarifications";
+import type { Clarification, RelayFocus, TaskFocus } from "./clarifications";
 import { assignmentCorrection, numberedTaskPair, statesAvailability } from "./requestParts";
 import { deadlineReply, requestedDeadline } from "./taskDeadline";
 import { NOT_ON_TEAM } from "./interpret";
@@ -45,6 +46,7 @@ export interface ActionContext {
   /** Questions whose answer is delivered with this reply, so it isn't said twice. */
   delivered?: number[];
   taskFocus?: TaskFocus;
+  channel?: Channel;
 }
 
 /** `handled: false` hands this part of the text to the agent. */
@@ -94,13 +96,28 @@ const WHO_OFF = /\b(?:who(?:['’]?s|\s+is|\s+has|\s+all)?|any(?:one|body)|is|do
 const CANCEL_CLARIFICATION = /^(?:(?:actually|wait|sorry)[\s,]+)*(?:no(?:[, ]+thanks)?|nevermind|never mind|nvm|cancel(?: (?:it|that|this|the request))?|scratch (?:it|that|this)|(?:don['’]?t|do not) (?:send|change|rename)(?: (?:it|that|this))?)[\s.!]*$/i;
 const SEND_CONFIRMED = /^(?:yes|yep|yeah|sure|send it|go ahead|yes,? (?:please|send it))[\s.!]*$/i;
 const RELAY_STATUS = /^(?:did (?:it|that|the message) (?:go through|get sent|send)|did you send (?:it|that|the message)|(?:was|has) (?:it|that|the message) (?:been )?(?:sent|delivered))[\s.?!]*$/i;
+const RELAY_RECIPIENT_STATUS = /^(?:did|has)\s+([\p{L}][\p{L}\p{M}'’-]*(?:[ \t]+[\p{L}][\p{L}\p{M}'’-]*){0,3})\s+(?:get|got|receive[ds]?|read|see|seen)\s+(?:it|that|(?:(?:my|the|that) )message)[\s.?!]*$/iu;
+const RELAY_FOCUS_MS = 15 * 60_000;
+const RELAY_STATE_TEXT = {
+  held: "It’s held for their next DM with me. I haven’t included it in a reply yet.",
+  included: "I included it in a reply to them. I can’t tell whether they received or read that reply.",
+  scheduled: "It’s queued to send. The channel hasn’t confirmed a send.",
+  sending: "A send is in progress. The channel hasn’t confirmed it yet.",
+  sent: "The messaging provider accepted it. I can’t tell whether they received or read it.",
+  failed: "The send failed.",
+  uncertain: "The send result was uncertain. I can’t verify whether they received it.",
+  cancelled: "The queued send was cancelled.",
+} satisfies Record<OutboxStatus | "held" | "included", string>;
 const MESSAGE_START = /^(?:(?:hey|hi|ok(?:ay)?|please|pls|can you|could you|would you)[\s,]+)*(?:tell|text|message|notify|inform|let)(?:\s+|$)/i;
 const RENAME_REQUEST = /\b(?:rename|(?:call|name)\s+(?:it|that|this|task|#)|(?:change|new) (?:the )?(?:title|name))\b/i;
 const DUE_REQUEST = /\b(?:due|deadline|move|reschedule|postpone|push (?:it|that|this|back|out))\b/i;
 const NEW_REQUEST = /^(?:(?:hey|hi|ok(?:ay)?|actually|instead|and|also|please|pls)[\s,.]+)*(?:\/\w+|(?:who|what|when|where|why|how|can|could|would|should|do|does|did|is|are|am)\b|(?:my|our)\s+(?:tasks?|schedule|day|shifts?|messages?|bookings?|reminders?)\b|(?:show|list|check|read)\s+(?:me\s+)?(?:my|our|the|all)\s+(?:tasks?|schedule|shifts?|messages?|bookings?|reminders?|hours|files?|email|inbox)\b|(?:add|create|make|start|stop|draft|write|generate|move|rename|reopen|mark|assign|close|complete|finish|approve)\b.{0,35}(?:#\s*\d+|\b(?:tasks?|tickets?|reminders?|briefings?|bookings?|shifts?|schedules?|emails?|documents?|spreadsheets?)\b)|(?:ask|tell|text|message|notify|inform|remind|book|reschedule|send)\b)/i;
 
 export class Actions {
-  constructor(private readonly deps: { messenger: PeopleMessenger; registry: ToolRegistry; staffTexts?: StaffTextStore; employees?: (actor: Actor) => Promise<Employee[]> }) {}
+  constructor(private readonly deps: {
+    messenger: PeopleMessenger; registry: ToolRegistry; staffTexts?: StaffTextStore; employees?: (actor: Actor) => Promise<Employee[]>;
+    outboxRelayStatus?: (actor: Actor, channel: Channel, recipientId: string, id: number) => OutboxStatus | undefined;
+  }) {}
 
   private mayMessage(ctx: ActionContext): boolean {
     return this.deps.registry.allowsWithoutApproval("message_person", ctx.actor, ctx.sessionId);
@@ -163,6 +180,7 @@ export class Actions {
   async resume(pending: Clarification, ctx: ActionContext): Promise<HandledAction | undefined> {
     const text = ctx.text.trim();
     if (pending.kind === "task_focus") return;
+    if (pending.kind === "relay_status") return this.relayStatus(pending, ctx);
     if (CANCEL_CLARIFICATION.test(text)) return reply("Okay, I dropped that request.");
 
     if (pending.kind === "relay_recipient") {
@@ -220,7 +238,34 @@ export class Actions {
 
   private async resumedRelay(to: Person, body: string, ctx: ActionContext): Promise<HandledAction> {
     const sent = await this.deps.messenger.say(ctx.actor, to, body);
-    return reply(sent.reply, sent.outbound);
+    const result = reply(sent.reply, sent.outbound);
+    if (!sent.receipt || !ctx.only || !ctx.actor.employeeId) return result;
+    return { ...result, clarification: {
+      kind: "relay_status", recipientId: to.employeeId, receipt: sent.receipt, until: ctx.now.getTime() + RELAY_FOCUS_MS,
+    } };
+  }
+
+  private async relayStatus(focus: RelayFocus, ctx: ActionContext): Promise<HandledAction | undefined> {
+    const target = RELAY_RECIPIENT_STATUS.exec(ctx.text.trim())?.[1];
+    if (!target && !RELAY_STATUS.test(ctx.text.trim())) return;
+    if (!ctx.actor.employeeId || !ctx.channel || focus.until <= ctx.now.getTime()) {
+      return reply("I don’t have a current status for that message.");
+    }
+    try {
+      if (target && !/^(?:he|she|they)$/i.test(target)) {
+        const matches = (await this.deps.messenger.team(ctx.actor)).filter((person) =>
+          [person.fullName, firstName(person.fullName)].some((label) => label.toLowerCase() === target.toLowerCase()));
+        if (matches.length !== 1 || matches[0].employeeId !== focus.recipientId) return;
+      }
+      const { kind, id } = focus.receipt;
+      const state = kind === "held"
+        ? this.deps.messenger.heldRelayStatus(ctx.actor.companyId, focus.recipientId, id)
+        : this.deps.outboxRelayStatus?.(ctx.actor, ctx.channel, focus.recipientId, id);
+      if (state) return clarify(RELAY_STATE_TEXT[state], focus);
+    } catch {
+      // A transient lookup failure doesn't affect the original relay or authorize a retry.
+    }
+    return clarify("I couldn’t verify the status of that message.", focus);
   }
 
   async run(act: Act, ctx: ActionContext, index: number): Promise<ActionResult> {
@@ -454,8 +499,7 @@ export class Actions {
     if (!stems(words).size && words.split(/\s+/).length < 2 && /^(?:that|this|it|him|her|them)$/i.test(words)) {
       return reply(`What should I tell ${who.person.name}?`);
     }
-    const sent = await this.deps.messenger.say(ctx.actor, who.person, words);
-    return reply(sent.reply, sent.outbound);
+    return this.resumedRelay(who.person, words, ctx);
   }
 
   private async tellEveryone(act: Act, ctx: ActionContext): Promise<ActionResult> {

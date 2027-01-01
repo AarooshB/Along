@@ -177,6 +177,7 @@ export class ImessageGateway {
     this.clarifications = new Clarifications(opts.db);
     this.actions = new Actions({
       messenger: opts.messenger, registry: opts.registry, staffTexts: opts.staffTexts, employees: (actor) => opts.employees.listEmployees(contextOf(actor)),
+      outboxRelayStatus: (actor, channel, recipient, id) => opts.reminders?.relayStatus(actor, channel, recipient, id),
     });
   }
 
@@ -578,7 +579,8 @@ export class ImessageGateway {
     }).filter(m => m.sentAt <= sentAt) ?? [];
     const own = recent.filter(m => m.senderKind === "person" && m.senderUserId === actor.userId);
     // Exact reads can stand alone. A short follow-up never competes with an active clarification.
-    const earlier = clarification?.previous && clarification.previous.kind !== "task_focus" ? [] : own.slice(-6).map(m => m.text);
+    const active = clarification?.previous;
+    const earlier = active && active.kind !== "task_focus" && active.kind !== "relay_status" ? [] : own.slice(-6).map(m => m.text);
     const task = taskQuestion(msg.text, earlier);
     if (task) return this.taskRead(msg, actor, sender, task);
     const company = companyQuestion(msg.text, earlier);
@@ -714,7 +716,7 @@ export class ImessageGateway {
     const fromSender = recent.filter((m) => m.senderKind === "person").map((m) => m.text);
     const base = { actor, now, sessionId, messageKey: `channel:${receiptKey(msg)}` };
     const context = {
-      ...base, text: msg.text, earlier: fromSender, timezone, today: dateInTimezone(now, timezone),
+      ...base, text: msg.text, earlier: fromSender, timezone, channel: msg.channel, today: dateInTimezone(now, timezone),
       delivered: held.flatMap((r) => (r.requestId ? [r.requestId] : [])),
       replies: recent.filter((m) => m.senderKind === "assistant").map((m) => m.text),
       taskFocus: clarification?.previous?.kind === "task_focus" ? clarification.previous : undefined,

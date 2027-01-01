@@ -83,16 +83,21 @@ export class Reminders {
   }
 
   /** The authenticated listener polls this queue. It is the only sender for instant relay turns. */
-  enqueueRelay(actor: Actor, channel: Channel, messageKey: string, relay: HeldRelay): void {
+  enqueueRelay(actor: Actor, channel: Channel, messageKey: string, relay: HeldRelay): number {
     const text = renderRelay(relay);
     const key = createHash("sha256").update(JSON.stringify([messageKey, relay.toEmployeeId, relay.kind, text])).digest("hex");
-    this.opts.outbox.add({
+    return this.opts.outbox.add({
       channel, companyId: actor.companyId, employeeId: relay.toEmployeeId, toName: relay.toName ?? "your teammate",
       text, kind: ({ asked: "question", answered: "answer", said: "relay", manager_review: "manager_review" } as const)[relay.kind],
       requestId: relay.requestId, bookingReviewId: relay.bookingReviewId, sendAt: this.opts.clock(),
       createdByUserId: actor.userId, createdByEmployeeId: actor.employeeId,
       createdByName: firstName(actor.displayName), sourceKey: "relay:" + key,
-    });
+    }).id;
+  }
+
+  relayStatus(actor: Actor, channel: Channel, recipientId: string, id: number) {
+    if (!actor.employeeId) return;
+    return this.opts.outbox.relayStatus({ ...actor, employeeId: actor.employeeId }, channel, recipientId, id);
   }
 
   /** Run reads before the synchronous receipt transaction. Only consume the exact rows we checked. */

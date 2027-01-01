@@ -377,6 +377,7 @@ export class AgentHarness {
         const approvalDecision = resolution.state === "listed" ? undefined : {
           state: resolution.state,
           ...("number" in command && command.number !== undefined ? { number: command.number } : {}),
+          proposalIds: resolution.proposalIds ?? [],
         };
         return directAnswer(userText, resolution.reply, { approvalDecision });
       }

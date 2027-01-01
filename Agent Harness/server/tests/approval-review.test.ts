@@ -117,13 +117,59 @@ describe("pending approvals in a private review", () => {
 
   it.each(["DENY", "REJECT"])("%s an explicit code closes the proposal without executing it", async verb => {
     const { chat, tickets, pending, llm } = setup();
-    const code = codeFrom((await chat(another)).reply);
+    const preview = await chat(another);
+    const code = codeFrom(preview.reply);
+    const id = preview.fileReview?.proposals?.items[0].proposalId;
+    expect(id).toMatch(/^[a-f\d]{64}$/);
     const refused = await chat(`${verb} ${code}`);
-    expect(refused.approvalDecision?.state).toBe("cancelled");
+    expect(refused.approvalDecision).toEqual({ state: "cancelled", proposalIds: [id] });
+    expect(JSON.stringify(refused)).not.toContain(code);
     expect(refused.reply).toMatch(/canceled.*Maya Patel/is);
     expect(pending()).toHaveLength(0);
     expect(await tickets()).toHaveLength(0);
     expect(llm.callCount).toBe(0);
+  });
+
+  it("returns exact opaque receipts for scoped, replayed, and bulk playground decisions", async () => {
+    const { chat, runtime, tickets, pending } = setup();
+    const preview = await chat(handoff);
+    const [first, second] = preview.fileReview!.proposals!.items;
+    expect(first.proposalId).toMatch(/^[a-f\d]{64}$/);
+    expect(second.proposalId).toMatch(/^[a-f\d]{64}$/);
+    expect(first.proposalId).not.toBe(second.proposalId);
+    for (const proposal of [first, second]) {
+      expect(pending()).not.toContainEqual(expect.objectContaining({ token_hash: proposal.proposalId }));
+      expect(JSON.stringify(pending())).not.toContain(proposal.token);
+    }
+
+    await chat("Show my pending approvals");
+    const request = { userId: manager, sessionId: "desk", message: "Approve the second one", messageId: "approve-2" };
+    const approved = await runtime.chat(request);
+    expect(approved.approvalDecision).toEqual({ state: "completed", number: 2, proposalIds: [second.proposalId] });
+    const replayed = await runtime.chat(request);
+    expect(replayed.replayed).toBe(true);
+    expect(replayed.approvalDecision).toEqual(approved.approvalDecision);
+    expect(await tickets()).toHaveLength(1);
+
+    const wrongActor = await chat(`DENY ${first.token}`, "desk", USERS.crunchEmployee);
+    const wrongSession = await chat(`REJECT ${first.token}`, "other-desk");
+    for (const receipt of [wrongActor, wrongSession]) {
+      expect(receipt.approvalDecision).toEqual({ state: "missing", proposalIds: [] });
+    }
+
+    // A new duplicate-looking item is outside the previously reviewed set.
+    const extra = (await chat("Propose tasks from this message: Maya will review the handout."))
+      .fileReview!.proposals!.items[0];
+    expect(extra.summary).toBe(first.summary);
+    expect(extra.proposalId).not.toBe(first.proposalId);
+    const cancelled = await chat("Cancel all remaining proposals");
+    expect(cancelled.approvalDecision).toEqual({ state: "cancelled", proposalIds: [first.proposalId] });
+    expect(pending()).toHaveLength(1);
+
+    const bare = await chat("Reject it");
+    expect(bare.approvalDecision).toEqual({ state: "cancelled", proposalIds: [extra.proposalId] });
+    expect(pending()).toHaveLength(0);
+    expect(await tickets()).toHaveLength(1);
   });
 
   it("blocks malformed decisions and keeps explicit reminder commands out of the approval queue", async () => {

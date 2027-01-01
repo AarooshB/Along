@@ -1,9 +1,11 @@
 import { useLayoutEffect, useRef, useState, type ChangeEvent } from "react";
+import { redactApprovalCodes } from "../../../server/src/harness/approvalText";
 import { sourcesFromOutput, type CitedSource } from "../../../server/src/harness/citationGuard";
 import type { AgentTurnResult, ApprovalRequest, ArtifactRef } from "../api";
 import type { ChatProgress } from "../chatStream";
 import { AlongMark, WorkspaceIcon } from "./WorkspaceIcon";
 import { FILE_TYPES, fileQuestion } from "./BusinessArtifacts";
+import { SheetApprovalPreview } from "./SheetApprovalPreview";
 
 export type Proposal = NonNullable<NonNullable<AgentTurnResult["fileReview"]>["proposals"]>;
 
@@ -15,13 +17,39 @@ export interface ChatEntry {
   fileSource?: string;
   sources?: CitedSource[];
   files?: ArtifactRef[];
-  approvalDecision?: "completed" | "failed" | "cancelled" | "missing";
+  approvalDecision?: AgentTurnResult["approvalDecision"];
+  submittedApprovalId?: string;
+  replyTo?: string;
 }
 
-const decisionCommand = /^(approve|cancel)\s+([a-f0-9]{32})$/i;
-type DecisionState = NonNullable<ChatEntry["approvalDecision"]> | "sent" | "waiting";
+const decisionCommand = /^(?:please[ ,]+)?(approve|cancel|deny|reject)\s+([a-f0-9]{32})[.!]*(?:,? please)?[.!]*$/i;
+type DecisionState = NonNullable<ChatEntry["approvalDecision"]>["state"] | "sent" | "waiting";
 
-export function replyEntry(result: AgentTurnResult): ChatEntry {
+const legacyApprovalIds = new WeakMap<ApprovalRequest, string>();
+
+export function approvalKey(item: ApprovalRequest) {
+  if (item.proposalId) return item.proposalId;
+  const known = legacyApprovalIds.get(item);
+  if (known) return known;
+  const id = crypto.randomUUID();
+  legacyApprovalIds.set(item, id);
+  return id;
+}
+
+export function userEntry(id: string, text: string, messages: ChatEntry[]): ChatEntry {
+  const command = decisionCommand.exec(text.trim());
+  const code = command?.[2].toUpperCase();
+  const proposal = code ? messages.flatMap((entry) => entry.proposals?.items ?? [])
+    .find((item) => item.token.toUpperCase() === code) : undefined;
+  return {
+    id,
+    role: "user",
+    content: command ? command[1].charAt(0).toUpperCase() + command[1].slice(1).toLowerCase() : redactApprovalCodes(text),
+    submittedApprovalId: proposal ? approvalKey(proposal) : undefined,
+  };
+}
+
+export function replyEntry(result: AgentTurnResult, replyTo?: string): ChatEntry {
   const toolApprovals = result.toolResults.flatMap(({ approval }) => approval ? [approval] : []);
   const proposals = result.fileReview?.proposals ?? (toolApprovals.length ? {
     heading: "Waiting for your approval",
@@ -56,26 +84,34 @@ export function replyEntry(result: AgentTurnResult): ChatEntry {
   return {
     id: result.turnId,
     role: result.failed ? "error" : "assistant",
-    content,
+    content: redactApprovalCodes(content),
     proposals,
     fileSource: fileSource || undefined,
     sources: [...sources.values()].slice(0, 6),
     files: [...files.values()],
-    approvalDecision: result.approvalDecision?.state,
+    approvalDecision: result.approvalDecision,
+    replyTo,
   };
 }
 
 export function approvalDecisions(messages: ChatEntry[], waitingMessageId?: string) {
   const states = new Map<string, DecisionState>();
-  messages.forEach((message, index) => {
-    if (message.role !== "user") return;
-    const command = decisionCommand.exec(message.content);
-    if (!command) return;
-    const token = command[2].toUpperCase();
-    const receipt = messages[index + 1];
-    if (receipt?.role === "assistant") states.set(token, receipt.approvalDecision ?? "sent");
-    else if (message.id === waitingMessageId) states.set(token, "waiting");
-  });
+  const submitted = new Map<string, string>();
+  for (const message of messages) {
+    if (message.role === "user" && message.submittedApprovalId) {
+      submitted.set(message.id, message.submittedApprovalId);
+    }
+    const decision = message.approvalDecision;
+    if (decision?.proposalIds) {
+      for (const id of decision.proposalIds) states.set(id, decision.state);
+    } else if (message.role === "assistant" && message.replyTo) {
+      // An older server can acknowledge a click on an exact code without a structured receipt.
+      const target = submitted.get(message.replyTo);
+      if (target && !states.has(target)) states.set(target, decision?.state ?? "sent");
+    }
+  }
+  const waiting = waitingMessageId ? submitted.get(waitingMessageId) : undefined;
+  if (waiting && !states.has(waiting)) states.set(waiting, "waiting");
   return states;
 }
 
@@ -313,10 +349,7 @@ function Message({ entry, decisions, now, blocked, onSend, onAsk, onDownload }: 
 }) {
   const isUser = entry.role === "user";
   const isUpload = entry.role === "upload";
-  const openApproval = entry.proposals?.items.some((item) => !approvalExpired(item, now) && !decisions.has(item.token.toUpperCase()));
-  const userText = entry.content.replace(decisionCommand, (_, command: string) => (
-    command.charAt(0).toUpperCase() + command.slice(1).toLowerCase()
-  ));
+  const openApproval = entry.proposals?.items.some((item) => !approvalExpired(item, now) && !decisions.has(approvalKey(item)));
   return (
     <article className={`conversation-message conversation-${entry.role}`}
       data-open-approval={openApproval || undefined} tabIndex={openApproval ? -1 : undefined}>
@@ -324,11 +357,11 @@ function Message({ entry, decisions, now, blocked, onSend, onAsk, onDownload }: 
         {isUpload ? <span className="speaker-file"><WorkspaceIcon name="file" size={17} /></span> : <AlongMark />}
         <span>{isUpload ? "File uploaded" : "Along"}</span>
       </div>}
-      {entry.content && <div className="reply-text">{isUser ? <><span className="visually-hidden">You: </span>{userText}</> : entry.content}</div>}
+      {entry.content && <div className="reply-text">{isUser && <span className="visually-hidden">You: </span>}{entry.content}</div>}
       {entry.proposals && <section className="approval-group" aria-label="Actions for your approval">
         <h2>{entry.proposals.heading}</h2>
         <ul>{entry.proposals.items.map((item) => (
-          <ApprovalRow key={item.token} item={item} state={decisions.get(item.token.toUpperCase())}
+          <ApprovalRow key={approvalKey(item)} item={item} state={decisions.get(approvalKey(item))}
             expired={approvalExpired(item, now)} disabled={blocked} onSend={onSend} />
         ))}</ul>
         {entry.proposals.note && <p>{entry.proposals.note}</p>}
@@ -358,23 +391,25 @@ function Message({ entry, decisions, now, blocked, onSend, onAsk, onDownload }: 
 }
 
 function ApprovalRow({ item, state, expired, disabled, onSend }: {
-  item: ApprovalRequest; state?: DecisionState; expired: boolean; disabled: boolean; onSend: (command: string) => void;
+  item: Proposal["items"][number]; state?: DecisionState; expired: boolean; disabled: boolean; onSend: (command: string) => void;
 }) {
   const label = state ? {
     completed: "Approved and completed",
-    failed: "Action failed",
+    failed: "Check action outcome",
     cancelled: "Canceled",
     missing: "No longer pending",
     sent: "Decision sent",
     waiting: "Waiting for receipt",
   }[state] : expired ? "Approval expired" : "";
   return (
-    <li className="approval-row">
-      <span>{item.summary}</span>
+    <li className={`approval-row${item.sheetPreview || item.summary.includes("\n") ? " multiline" : ""}`}>
+      {item.sheetPreview ? <SheetApprovalPreview preview={item.sheetPreview} exactText={item.summary} /> :
+        <span className="approval-summary">{item.summary}</span>}
       {label ? <span className={`approval-status ${state ?? "expired"}`}>
         {state === "completed" && <WorkspaceIcon name="check" size={15} />} {label}
       </span> : (
-        <div className="approval-actions" role="group" aria-label={item.summary}>
+        <div className="approval-actions" role="group" aria-label={item.sheetPreview
+          ? `Spreadsheet append to ${item.sheetPreview.destination.name}` : item.summary}>
           <button type="button" onClick={() => onSend(`APPROVE ${item.token}`)} disabled={disabled}>Approve</button>
           <button type="button" className="quiet-button" onClick={() => onSend(`CANCEL ${item.token}`)} disabled={disabled}>Cancel</button>
         </div>

@@ -298,11 +298,27 @@ export interface ToolResultSummary {
   reconciled?: "already_applied" | "not_applied" | "unknown";
 }
 
+export interface SheetAppendPreview {
+  source: { kind: "file" | "email"; name: string; details: string };
+  destination: { name: string; tab: string; revision: number };
+  headers: string[];
+  rows: { number: number; cells: Array<import("../business/spreadsheetRead").SpreadsheetCell> }[];
+}
+
 export interface AgentTurnResult {
   /** Only the local file reviewer can attach controls. Never parse approvals from model prose. */
-  fileReview?: { proposals?: { heading: string; items: import("./permissions").ApprovalRequest[]; note: string } };
+  fileReview?: { proposals?: {
+    heading: string;
+    items: (ApprovalRequest & { sheetPreview?: SheetAppendPreview })[];
+    note: string;
+  } };
   /** Receipt from the deterministic approval route, without a confirmation code. */
-  approvalDecision?: { state: "completed" | "failed" | "cancelled" | "missing"; number?: number };
+  approvalDecision?: {
+    state: "completed" | "failed" | "cancelled" | "missing";
+    number?: number;
+    /** Identifies the exact proposals consumed by this decision. Older receipts may omit it. */
+    proposalIds?: string[];
+  };
   requestDigest?: string;
   sessionId: string;
   turnId: string;

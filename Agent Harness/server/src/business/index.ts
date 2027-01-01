@@ -12,6 +12,7 @@ import { ArtifactWorkspace } from "./workspace";
 import { contentTerms } from "../harness/probeTerms";
 import { requestsOutstandingTotal, totalWorkbook, unpaidListWorkbook } from "./billing";
 import { namedSheetAggregateRoute } from "./sheetAnswers";
+import { ReviewedSheetAppend } from "./reviewedSheetAppend";
 
 export interface BusinessOverrides {
   documents?: import("./documents").DocumentProvider;
@@ -33,6 +34,8 @@ export function createBusinessIntegrations(
   registerSpreadsheetTools(registry, spreadsheet);
   const email = overrides?.email ?? (config.email === "mock" ? new MockEmailProvider(db, workspace) : undefined);
   if (email) registerEmailTools(registry, email);
+  const reviewedSheetAppend = new ReviewedSheetAppend(registry, workspace,
+    spreadsheet instanceof LocalSpreadsheetProvider ? spreadsheet : undefined, email);
   const browser = createBrowserIntegration(config, registry, overrides?.browser);
   registerSelectionProbes(registry, { workspace, files, email }, clock);
   const routeFile = namedFileRoute(workspace);
@@ -68,7 +71,7 @@ export function createBusinessIntegrations(
       return mail;
     } catch { return undefined; }
   };
-  return { workspace, documents, files, spreadsheet, email, browser, routeNamedSource };
+  return { workspace, documents, files, spreadsheet, email, browser, reviewedSheetAppend, routeNamedSource };
 }
 
 export type BusinessIntegrations = ReturnType<typeof createBusinessIntegrations>;

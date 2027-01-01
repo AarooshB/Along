@@ -268,13 +268,18 @@ describe("playground NDJSON chat", () => {
     expect(execute).not.toHaveBeenCalled();
     const approval = proposal.toolResults[0].approval;
     assert(approval);
+    expect(approval.proposalId).toMatch(/^[a-f\d]{64}$/);
     const command = { ...body, messageId: "approval", message: `APPROVE ${approval.token}` };
     const wrong = final(await frames(await request({ ...command, userId: USERS.cafeEmployee }, { token })));
     expect(wrong.reply).toContain("no pending action");
+    expect(wrong.approvalDecision).toEqual({ state: "missing", proposalIds: [] });
     expect(execute).not.toHaveBeenCalled();
     const approved = final(await frames(await request(command, { token })));
     expect(approved.reply).toBe("The fixture provider accepted the notice.");
-    expect(final(await frames(await request(command, { token })))).toMatchObject({ replayed: true, turnId: approved.turnId });
+    expect(approved.approvalDecision).toEqual({ state: "completed", proposalIds: [approval.proposalId] });
+    expect(final(await frames(await request(command, { token })))).toMatchObject({
+      replayed: true, turnId: approved.turnId, approvalDecision: approved.approvalDecision,
+    });
     expect(execute).toHaveBeenCalledOnce();
   });
 

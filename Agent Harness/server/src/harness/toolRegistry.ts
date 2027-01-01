@@ -2,8 +2,8 @@ import { requestedWrite, writeRequested } from "./toolSelection";
 import { randomUUID } from "node:crypto";
 import type { ServiceHttpExchange } from "../contracts";
 import { z } from "zod";
-import { MemoryExecutionLedger, operationDigest, type ExecutionLedger } from "./executionLedger";
-import { PermissionPolicy, type ApprovalRequest, type ApprovalSelection, type ApprovalStore, type ReviewedApproval, type ToolPolicy } from "./permissions";
+import { MemoryExecutionLedger, operationDigest, providerOperationKey, type ExecutionLedger } from "./executionLedger";
+import { PermissionPolicy, type ApprovalRequest, type ApprovalSelection, type ApprovalStore, type CancelledApproval, type ReviewedApproval, type ToolPolicy } from "./permissions";
 import type {
   ExecutionStatus,
   HarnessActor,
@@ -42,6 +42,8 @@ export interface ToolMetadata extends ToolPolicy {
 export interface ToolDefinition<TInput = any, TOutput = any> {
   name: string;
   description: string;
+  /** Only a proposal saved by trusted application code can reach this tool. */
+  approvalOnly?: true;
   /** Zod schema for direct (dashboard / integration) calls. Also used for agent calls unless `agentInputSchema` is set. */
   inputSchema: z.ZodType<TInput>;
   /**
@@ -248,7 +250,7 @@ export class ToolRegistry {
       throw new Error(`Invalid execution limits for ${tool.name}.`);
     }
     const registered = { ...tool, outputSchema, mutating: metadata.effect !== "none", metadata };
-    this.modelSpecs.set(tool.name, {
+    if (!tool.approvalOnly) this.modelSpecs.set(tool.name, {
       name: tool.name,
       description: tool.description,
       parameters: toJsonSchema(tool.agentInputSchema ?? tool.inputSchema),
@@ -326,7 +328,7 @@ export class ToolRegistry {
   }
 
   names(): string[] {
-    return [...this.tools.keys()];
+    return [...this.modelSpecs.keys()];
   }
 
   isAllowed(name: string, actor: Pick<HarnessActor, "role"> & Partial<HarnessActor>, sessionId?: string): boolean {
@@ -365,13 +367,13 @@ export class ToolRegistry {
   partition(actor: Pick<HarnessActor, "role"> & Partial<HarnessActor>, sessionId?: string): { allowed: string[]; denied: string[] } {
     const allowed: string[] = [];
     const denied: string[] = [];
-    for (const name of this.tools.keys()) (this.isAllowed(name, actor, sessionId) ? allowed : denied).push(name);
+    for (const name of this.names()) (this.isAllowed(name, actor, sessionId) ? allowed : denied).push(name);
     return { allowed, denied };
   }
 
   /** Tool descriptions for the LLM, limited to what `actor` may use (all tools if no actor). */
   toLLMTools(actor?: Pick<HarnessActor, "role"> & Partial<HarnessActor>, selected?: readonly string[]): LLMToolSpec[] {
-    return (selected ?? this.names()).filter((name) => (!actor || this.isAllowed(name, actor)) && this.isAvailable(name))
+    return (selected ?? this.names()).filter((name) => this.modelSpecs.has(name) && (!actor || this.isAllowed(name, actor)) && this.isAvailable(name))
       .map((name) => this.modelSpecs.get(name)!);
   }
 
@@ -386,7 +388,7 @@ export class ToolRegistry {
 
   /** Tool metadata for the playground UI. */
   describe() {
-    return [...this.tools.values()].map((t) => ({
+    return [...this.tools.values()].filter((t) => !t.approvalOnly).map((t) => ({
       name: t.name,
       description: t.description,
       parameters: toJsonSchema(t.inputSchema),
@@ -413,22 +415,23 @@ export class ToolRegistry {
   async resolveApproval(action: "approve" | "cancel", ctx: ToolContext, selection?: ApprovalSelection): Promise<{
     pending: number;
     claimed: boolean;
+    proposalId?: string;
     summary?: string;
     result?: ToolExecutionResult;
   }> {
     if (ctx.signal?.aborted || !this.approvals) return { pending: 0, claimed: false };
     const { pending, claim } = this.approvals.claim(ctx, selection);
     if (!claim) return { pending, claimed: false };
-    const { call, key } = claim;
+    const { call, key, proposalId } = claim;
     const summary = this.isAllowed(call.tool, ctx.actor, ctx.sessionId) ? claim.summary : undefined;
-    if (action === "cancel") return { pending, claimed: true, summary };
+    if (action === "cancel") return { pending, claimed: true, summary, proposalId };
     const result = await this.dispatch(call.tool, call.input, {
       ...ctx,
       source: call.source,
       conversation: call.conversation,
       idempotencyKey: `approval:${selection && "token" in selection ? operationDigest(selection.token.toUpperCase()) : key}`,
     }, undefined, true);
-    return { pending, claimed: true, summary, result };
+    return { pending, claimed: true, summary, result, proposalId };
   }
 
   async confirm(token: string, ctx: ToolContext): Promise<ToolExecutionResult | undefined> {
@@ -447,7 +450,7 @@ export class ToolRegistry {
     return this.approvals?.review(ctx, name => this.isAllowed(name, ctx.actor, ctx.sessionId)) ?? [];
   }
 
-  cancelReviewedApprovals(ctx: ToolContext): ReviewedApproval[] {
+  cancelReviewedApprovals(ctx: ToolContext): CancelledApproval[] {
     if (ctx.signal?.aborted) return [];
     return this.approvals?.cancelReviewed(ctx, name => this.isAllowed(name, ctx.actor, ctx.sessionId)) ?? [];
   }
@@ -541,7 +544,7 @@ export class ToolRegistry {
         const allowed = this.partition(ctx.actor, ctx.sessionId).allowed.filter((t) => this.isAvailable(t));
         return fail("unknown_tool", `Unknown tool "${name}". Available tools: ${allowed.join(", ") || "(none)"}.`);
       }
-      if (!this.isAllowed(name, ctx.actor, ctx.sessionId)) {
+      if ((!approved && tool.approvalOnly) || !this.isAllowed(name, ctx.actor, ctx.sessionId)) {
         permission = "denied";
         return fail("permission_denied", `The current user (role: ${ctx.actor.role}) is not allowed to use "${name}".`,
           { hint: "Do not retry. Explain the permission restriction." });
@@ -641,12 +644,12 @@ export class ToolRegistry {
         }
         const digest = operationDigest(keyed);
         const providerKey = tool.idempotencyKey?.(input);
-        const requestKey = providerKey
-          ? ["provider", providerKey]
-          : ctx.source === "direct" && ctx.idempotencyKey
-            ? ["direct", ctx.idempotencyKey]
-            : ["turn", ctx.sessionId, ctx.idempotencyKey ?? ctx.turnId ?? randomUUID(), digest];
-        const key = operationDigest([ctx.actor.companyId, providerKey ? null : ctx.actor.userId, name, requestKey]);
+        const requestKey = ctx.source === "direct" && ctx.idempotencyKey
+          ? ["direct", ctx.idempotencyKey]
+          : ["turn", ctx.sessionId, ctx.idempotencyKey ?? ctx.turnId ?? randomUUID(), digest];
+        const key = providerKey
+          ? providerOperationKey(ctx.actor.companyId, name, providerKey)
+          : operationDigest([ctx.actor.companyId, ctx.actor.userId, name, requestKey]);
         // Provider keys are already stable across turns. Turn keys are not, so they get a reconciliation scope.
         const coarse = tool.reconcileKey?.(input as never);
         const scope = providerKey ? undefined

@@ -88,9 +88,12 @@ export interface ApprovalCall {
   input: unknown;
   source: ToolContext["source"];
   conversation?: ToolContext["conversation"];
+  originalPreviewOnly?: true;
 }
 
 export interface ApprovalRequest {
+  /** Public correlation ID for receipts. Older cached proposals may omit it. */
+  proposalId?: string;
   token: string;
   summary: string;
   expiresAt: string;
@@ -98,6 +101,7 @@ export interface ApprovalRequest {
 
 export interface ApprovalClaim {
   key: string;
+  proposalId: string;
   call: ApprovalCall;
   summary?: string;
 }
@@ -111,15 +115,23 @@ export interface ReviewedApproval {
   number?: number;
 }
 
+export type CancelledApproval = ReviewedApproval & { proposalId: string };
+
 export interface ApprovalStore {
-  request(record: { tool: string; input: unknown; ctx: ToolContext; summary: string }): ApprovalRequest;
+  request(record: {
+    tool: string; input: unknown; ctx: ToolContext; summary: string; uniquePending?: boolean;
+    /** Use the full, verbatim preview for numbering, or show this label and refer to its code. */
+    fullPreviewFallback?: string;
+  }): ApprovalRequest;
   claim(ctx: ToolContext, selection?: ApprovalSelection): { pending: number; claim?: ApprovalClaim };
   count(ctx: ToolContext): number;
   review(ctx: ToolContext, canReview: (tool: string) => boolean): ReviewedApproval[];
   hasRecentReview(ctx: ToolContext): boolean;
-  cancelReviewed(ctx: ToolContext, canReview: (tool: string) => boolean): ReviewedApproval[];
+  cancelReviewed(ctx: ToolContext, canReview: (tool: string) => boolean): CancelledApproval[];
   resetReview(key: Pick<HarnessActor, "companyId" | "userId"> & { sessionId: string }): void;
 }
+
+export class ApprovalAlreadyPendingError extends Error {}
 
 interface ApprovalLimits {
   ttlMs?: number;
@@ -130,6 +142,7 @@ interface ApprovalRow {
   key: string;
   tool: string;
   summary: string | null;
+  originalPreviewOnly: 1 | null;
 }
 
 interface ReviewState {
@@ -148,6 +161,8 @@ const APPROVAL_CODE = /^[a-f\d]{32}$/i;
 const SCOPE = "company_id = ? AND user_id = ? AND session_id = ? AND channel = ?";
 
 const tokenDigest = (token: string): string => createHash("sha256").update(token.toUpperCase()).digest("hex");
+// A receipt can identify one proposal without disclosing its code or internal operation key.
+const receiptId = (key: string): string => createHash("sha256").update("along:approval-receipt:").update(key).digest("hex");
 const scope = (ctx: ToolContext) => [ctx.actor.companyId, ctx.actor.userId, ctx.sessionId, ctx.approvalChannel ?? ""] as const;
 const privateScope = (ctx: ToolContext) => !ctx.actor.group && !ctx.sessionId.startsWith("imessage:group:") &&
   (!ctx.approvalChannel || ctx.actor.role === "manager");
@@ -209,16 +224,27 @@ export class SqliteApprovalStore implements ApprovalStore {
     }).immediate();
   }
 
-  request({ tool, input, ctx, summary }: Parameters<ApprovalStore["request"]>[0]): ApprovalRequest {
+  request({ tool, input, ctx, summary, uniquePending, fullPreviewFallback }: Parameters<ApprovalStore["request"]>[0]): ApprovalRequest {
     if (!privateScope(ctx)) throw new Error("Tool approvals require a private conversation.");
     const token = randomBytes(16).toString("hex").toUpperCase();
+    const key = tokenDigest(token);
     const expires = ctx.now.getTime() + this.ttlMs;
     const expiresAt = new Date(expires).toISOString();
-    const snapshot: ApprovalCall = { tool, input, source: ctx.source, conversation: ctx.conversation };
+    const fitsVerbatim = summary.length <= REVIEW_SUMMARY_CHARS && redactApprovalCodes(summary) === summary && !/[\u0000-\u0009\u000b-\u001f\u007f\p{Cf}]/u.test(summary);
+    const originalPreviewOnly = fullPreviewFallback !== undefined && !fitsVerbatim;
+    const storedSummary = fullPreviewFallback === undefined ? reviewSummary(summary) :
+      originalPreviewOnly ? reviewSummary(fullPreviewFallback) : summary;
+    const snapshot: ApprovalCall = {
+      tool, input, source: ctx.source, conversation: ctx.conversation,
+      ...(originalPreviewOnly ? { originalPreviewOnly: true } : {}),
+    };
     const payload = JSON.stringify(snapshot);
     if (Buffer.byteLength(payload) > SNAPSHOT_MAX_BYTES) throw new Error("The pending action is too large to approve.");
     this.db.transaction(() => {
       this.db.prepare("DELETE FROM tool_approvals WHERE expires_at <= ?").run(ctx.now.getTime());
+      if (uniquePending && this.db.prepare(`SELECT 1 FROM tool_approvals WHERE ${SCOPE} AND payload = ?`).get(...scope(ctx), payload)) {
+        throw new ApprovalAlreadyPendingError("This exact action is already waiting for approval.");
+      }
       const count = this.db.prepare("SELECT COUNT(*) AS total FROM tool_approvals").get() as { total: number };
       if (count.total >= MAX_PENDING || this.count(ctx) >= this.maxPendingPerSession) {
         throw new Error("There are too many pending approvals. Confirm or cancel one before requesting another.");
@@ -226,9 +252,9 @@ export class SqliteApprovalStore implements ApprovalStore {
       this.db.prepare(`
         INSERT INTO tool_approvals (token_hash, company_id, user_id, session_id, channel, expires_at, payload, summary)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(tokenDigest(token), ...scope(ctx), expires, payload, reviewSummary(summary));
+      `).run(key, ...scope(ctx), expires, payload, storedSummary);
     }).immediate();
-    return { token, summary, expiresAt };
+    return { token, summary, expiresAt, proposalId: receiptId(key) };
   }
 
   take(token: string, ctx: ToolContext): ApprovalCall | undefined {
@@ -246,7 +272,8 @@ export class SqliteApprovalStore implements ApprovalStore {
   }
 
   private pendingRows(ctx: ToolContext): ApprovalRow[] {
-    return this.db.prepare(`SELECT token_hash AS key, json_extract(payload, '$.tool') AS tool, summary
+    return this.db.prepare(`SELECT token_hash AS key, json_extract(payload, '$.tool') AS tool, summary,
+      json_extract(payload, '$.originalPreviewOnly') AS originalPreviewOnly
       FROM tool_approvals WHERE ${SCOPE} AND expires_at > ? ORDER BY rowid`)
       .all(...scope(ctx), ctx.now.getTime()) as ApprovalRow[];
   }
@@ -269,8 +296,9 @@ export class SqliteApprovalStore implements ApprovalStore {
       const previous = new Map<string, number>(state ? JSON.parse(state.entries) as ReviewNumbers : []);
       let nextNumber = state?.next_number ?? 1;
       const entries: ReviewNumbers = [];
-      const items = rows.map(({ key, tool, summary }): ReviewedApproval => {
+      const items = rows.map(({ key, tool, summary, originalPreviewOnly }): ReviewedApproval => {
         if (!summary) return { tool };
+        if (originalPreviewOnly) return { tool, summary };
         if (summary.length > REVIEW_SUMMARY_CHARS) return { tool, summary: summary.slice(0, REVIEW_SUMMARY_CHARS) + "…" };
         const number = previous.get(key) ?? nextNumber++;
         entries.push([key, number]);
@@ -302,17 +330,19 @@ export class SqliteApprovalStore implements ApprovalStore {
     }).immediate();
   }
 
-  cancelReviewed(ctx: ToolContext, canReview: (tool: string) => boolean): ReviewedApproval[] {
+  cancelReviewed(ctx: ToolContext, canReview: (tool: string) => boolean): CancelledApproval[] {
     if (!privateScope(ctx)) return [];
     return this.db.transaction(() => {
       const state = this.reviewState(ctx);
       if (!state) return [];
       const numbers = new Map<string, number>(JSON.parse(state.entries) as ReviewNumbers);
-      const cancelled: ReviewedApproval[] = [];
+      const cancelled: CancelledApproval[] = [];
       for (const { key, tool, summary } of this.pendingRows(ctx)) {
         const number = numbers.get(key);
-        if (number !== undefined && canReview(tool) && this.claimKey(key, ctx)) {
-          cancelled.push({ tool, summary: summary ?? undefined, number });
+        if (number === undefined || !canReview(tool)) continue;
+        const claim = this.claimKey(key, ctx);
+        if (claim) {
+          cancelled.push({ tool, summary: summary ?? undefined, number, proposalId: claim.proposalId });
         }
       }
       return cancelled;
@@ -330,6 +360,6 @@ export class SqliteApprovalStore implements ApprovalStore {
     const row = this.db.prepare(`DELETE FROM tool_approvals WHERE token_hash = ? AND ${SCOPE} AND expires_at > ?
       RETURNING payload, summary`)
       .get(key, ...scope(ctx), ctx.now.getTime()) as { payload: string; summary: string | null } | undefined;
-    return row ? { key, call: JSON.parse(row.payload) as ApprovalCall, summary: row.summary ?? undefined } : undefined;
+    return row ? { key, proposalId: receiptId(key), call: JSON.parse(row.payload) as ApprovalCall, summary: row.summary ?? undefined } : undefined;
   }
 }

@@ -10,6 +10,7 @@ import { addDays, isValidDate } from "../util/dates";
 import { artifactRefSchema, type ArtifactRef, type ArtifactWorkspace } from "./workspace";
 import { csvValue, parseSpreadsheet, type SpreadsheetCell, type SpreadsheetTable } from "./spreadsheetRead";
 import { csvText, encodeSpreadsheet, SPREADSHEET_MIME, xmlText } from "./spreadsheetWrite";
+import { sourcedSheetAppend } from "./sheetAppendIntent";
 
 const isCellText = /^[^\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]*$/u;
 const column = z.string().trim().min(1).max(80).regex(isCellText);
@@ -35,6 +36,7 @@ const readOptions = workbook.extend({
   offset: z.number().int().min(0).max(10_000).optional(),
 });
 const append = z.strictObject({ workbook: field, rows: z.array(row).min(1).max(40), revision: z.number().int().positive().optional() });
+export const reviewedAppendInput = append.extend({ workbook: z.uuid(), revision: z.int().positive() });
 const update = z.strictObject({
   workbook: z.uuid().describe("Workbook ID from sheet_query."),
   revision: z.number().int().positive(),
@@ -66,6 +68,7 @@ const queryResult = z.object({
   scope: queryScope.optional(),
 });
 const writeResult = z.object({ workbook: artifactRefSchema, rows: z.number(), operation: z.enum(["append", "update"]) });
+export { writeResult as sheetWriteResult };
 
 export type SheetQuery = z.infer<typeof readOptions>;
 export { queryResult as sheetQueryResult };
@@ -79,6 +82,7 @@ type SheetContext = Pick<ToolContext, "actor" | "signal" | "operationKey"> & {
   verifyOutstanding?: boolean;
   listUnpaid?: boolean;
   summary?: SalesSummary;
+  exactWorkbookId?: boolean;
 };
 
 export interface WorkbookDescription {
@@ -214,6 +218,11 @@ function unavailableError(tab: string, row: number, column: number): ToolInputEr
 /** CSV's untyped representation may coerce numbers or escape formula-looking text. */
 function storedValue(value: SpreadsheetCell, format: SheetFormat): SpreadsheetCell {
   return format === "csv" ? csvValue(csvText(value)) : value === "" ? null : value;
+}
+
+/** The proposal shows the actual values after the destination format's conversion. */
+export function reviewedStoredRows(rows: SpreadsheetCell[][], format: SheetFormat): SpreadsheetCell[][] {
+  return rows.map(row => row.map(value => storedValue(value, format)));
 }
 
 function sameRows(actual: SpreadsheetCell[][], expected: SpreadsheetCell[][], format: SheetFormat): boolean {
@@ -493,6 +502,7 @@ export class LocalSpreadsheetProvider implements SpreadsheetProvider {
 
   async append(input: AppendInput, ctx: SheetContext): Promise<WriteResult> {
     const { ref, table, headers, data, format } = await this.editable(input, ctx);
+    if (ctx.exactWorkbookId && ref.id !== input.workbook) throw new ServiceError("conflict", "The reviewed workbook is no longer available.");
     if (input.revision && input.revision !== ref.revision) throw new ServiceError("conflict", "Read the current revision before appending rows.");
     this.checkWidths(input.rows, headers.length);
     if (data.length + input.rows.length >= 10_000 || (data.length + input.rows.length + 1) * headers.length > 100_000) {
@@ -500,6 +510,17 @@ export class LocalSpreadsheetProvider implements SpreadsheetProvider {
     }
     const bytes = await this.encodeChecked(ref.name, format, [...table.rows, ...input.rows], ctx);
     return { workbook: this.workspace.replace(ctx.actor, ref.id, ref.revision, bytes, ctx.operationKey), rows: input.rows.length, operation: "append" };
+  }
+
+  async appendTarget(workbook: string, ctx: SheetContext) {
+    const { ref, table, headers, data, format } = await this.editable({ workbook }, ctx);
+    if (ref.id !== workbook) throw new ServiceError("conflict", "The selected workbook is no longer available.");
+    if (headers.length > 30 || !table.rows[0].every(value => typeof value === "string" && value.length &&
+        column.safeParse(value).success && !/[\p{Cc}\p{Cf}]/u.test(value)) ||
+        new Set(headers.map(key)).size !== headers.length) {
+      throw new ToolInputError("The destination needs distinct, readable column headers before I can match source rows.");
+    }
+    return { ref, headers, tab: table.name, format, dataRows: data.length };
   }
 
   async update(input: UpdateInput, ctx: SheetContext): Promise<WriteResult> {
@@ -799,9 +820,15 @@ export function registerSpreadsheetTools(registry: ToolRegistry, provider: Sprea
     name: "sheet_append", description: "Append rows to a local spreadsheet. Each row must match the existing columns.",
     allowedRoles: ["manager"], inputSchema: append, outputSchema: writeResult, resultKind: "spreadsheet_update",
     metadata: { ...write, keywords: ["append", "add", "insert", "customer", "student"] },
-    intent: (text) => requestsChange(text, /\b(add|append|insert|log|record|enter)\b/i),
+    intent: (text) => !sourcedSheetAppend(text) && requestsChange(text, /\b(add|append|insert|log|record|enter)\b/i),
     // "add Sam, 120, no" right after "make a payments sheet" (live 2026-12-13).
-    followUpIntent: (text, prior) => prior.some((p) => SHEET.test(p)) && requestsChange(text, /^\s*(?:(?:and|also|now|then|ok(?:ay)?|pls|please)[,\s]+)*(?:add|append|insert|put|enter|log)\b/i, /./),
+    followUpIntent: (text, prior) => !sourcedSheetAppend(text) && prior.some((p) => SHEET.test(p)) && requestsChange(text, /^\s*(?:(?:and|also|now|then|ok(?:ay)?|pls|please)[,\s]+)*(?:add|append|insert|put|enter|log)\b/i, /./),
+    groundAgentInput: (input, ctx) => {
+      if (sourcedSheetAppend(ctx.conversation?.userMessage ?? "")) {
+        throw new ToolInputError("A source-derived append needs an exact row preview and separate approval in a private conversation.");
+      }
+      return input;
+    },
     // Live 2026-12-13: the same row appended under "Attendance Tracker" and its id counted as two writes.
     ledgerInput: (input, ctx) => ({ ...input, workbook: provider.workbookId?.(input.workbook, ctx) ?? input.workbook }),
     execute: (input, ctx) => provider.append(input, ctx),

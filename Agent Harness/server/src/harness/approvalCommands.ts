@@ -53,6 +53,7 @@ export function appliesToApprovalQueue(registry: ToolRegistry, command: ToolAppr
 export interface ToolApprovalResolution {
   state: "completed" | "failed" | "cancelled" | "missing" | "listed";
   reply: string;
+  proposalIds?: string[];
   toolResult?: ToolExecutionResult;
 }
 
@@ -79,7 +80,11 @@ export async function resolveToolApproval(registry: ToolRegistry, command: ToolA
     if (!items.length) {
       return { state: "missing", reply: `There are no remaining proposals from a review here. Say “${LIST}” to see what’s waiting.` };
     }
-    return { state: "cancelled", reply: [`Canceled ${items.length} reviewed ${items.length === 1 ? "proposal" : "proposals"}.`, ...items.map(formatItem)].join("\n") };
+    return {
+      state: "cancelled",
+      reply: [`Canceled ${items.length} reviewed ${items.length === 1 ? "proposal" : "proposals"}.`, ...items.map(formatItem)].join("\n"),
+      proposalIds: items.map(({ proposalId }) => proposalId),
+    };
   }
   if (command.action === "invalid") {
     return { state: "missing", reply: `Say “${LIST}”, then approve or cancel one item by its number. You can also use the original approval code.` };
@@ -87,7 +92,7 @@ export async function resolveToolApproval(registry: ToolRegistry, command: ToolA
 
   const { action, token, number } = command;
   const selection = token ? { token } : number === undefined ? undefined : { number };
-  const { pending, claimed, summary, result } = await registry.resolveApproval(action, ctx, selection);
+  const { pending, claimed, summary, result, proposalId } = await registry.resolveApproval(action, ctx, selection);
   if (!claimed) {
     if (token) return { state: "missing", reply: "There’s no pending action for that approval code in this conversation." };
     if (number !== undefined) {
@@ -98,8 +103,9 @@ export async function resolveToolApproval(registry: ToolRegistry, command: ToolA
   }
   const item = number === undefined ? undefined : `Item ${number}`;
   const label = summary && (summary.length <= 365 ? summary : summary.slice(0, 365) + "…");
+  const proposalIds = proposalId ? [proposalId] : [];
   if (action === "cancel") {
-    return { state: "cancelled", reply: [item ? `Canceled ${item.toLowerCase()}.` : "I canceled that pending action.", label].filter(Boolean).join("\n") };
+    return { state: "cancelled", reply: [item ? `Canceled ${item.toLowerCase()}.` : "I canceled that pending action.", label].filter(Boolean).join("\n"), proposalIds };
   }
   if (!result) return { state: "missing", reply: EMPTY };
   const receipt = renderToolOutcome(result);
@@ -107,6 +113,7 @@ export async function resolveToolApproval(registry: ToolRegistry, command: ToolA
   return {
     state: finished.ok && finished.status === "succeeded" ? "completed" : "failed",
     reply: item ? [`${item}${label ? ` · ${label}` : ""}`, receipt].join("\n") : receipt,
+    proposalIds,
     toolResult: result,
   };
 }

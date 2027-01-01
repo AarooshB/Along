@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { redactApprovalCodes } from "../../server/src/harness/approvalText";
 import { redactTrace } from "../../server/src/harness/traceRedaction";
 import {
   api,
@@ -20,7 +21,7 @@ import {
 } from "./api";
 import { ChatConnectionError, type ChatProgress } from "./chatStream";
 import { MAX_UPLOAD_BYTES } from "./components/BusinessArtifacts";
-import { ChatPanel, approvalDecisions, approvalExpired, replyEntry, type ChatEntry } from "./components/ChatPanel";
+import { ChatPanel, approvalDecisions, approvalExpired, approvalKey, replyEntry, userEntry, type ChatEntry } from "./components/ChatPanel";
 import { ImessageStudio } from "./components/ImessageStudio";
 import { SchedulePlanner } from "./components/SchedulePlanner";
 import { ScenarioPanel, type ScenarioRun } from "./components/ScenarioPanel";
@@ -113,11 +114,11 @@ export function App() {
   const now = Date.now();
   const decisions = approvalDecisions(messages, interrupted?.request.messageId ?? (busy ? messages.at(-1)?.id : undefined));
   const nextApprovalExpiry = Math.min(Infinity, ...messages.flatMap((entry) => entry.proposals?.items
-    .filter((item) => !approvalExpired(item, now) && !decisions.has(item.token.toUpperCase()))
+    .filter((item) => !approvalExpired(item, now) && !decisions.has(approvalKey(item)))
     .map((item) => Date.parse(item.expiresAt)).filter(Number.isFinite) ?? []));
   const pendingApprovals = new Set(messages.flatMap((entry) => entry.proposals?.items
-    .filter((item) => !decisions.has(item.token.toUpperCase()) && !approvalExpired(item, now))
-    .map((item) => item.token) ?? [])).size;
+    .filter((item) => !decisions.has(approvalKey(item)) && !approvalExpired(item, now))
+    .map(approvalKey) ?? [])).size;
 
   useEffect(() => {
     if (!Number.isFinite(nextApprovalExpiry)) return;
@@ -255,7 +256,7 @@ export function App() {
       id: result.turnId,
       source: "chat",
       userId: turnUser,
-      label: protectTrace ? `${source} ${result.turnId.slice(0, 8)}` : label,
+      label: protectTrace ? `${source} ${result.turnId.slice(0, 8)}` : redactApprovalCodes(label),
       who: protectTrace ? result.actor.role : `${result.actor.displayName} @ ${companies.find((entry) => entry.companyId === result.actor.companyId)?.businessName ?? result.actor.companyId}`,
       events: result.trace ?? [],
       at: new Date(),
@@ -271,7 +272,7 @@ export function App() {
     setBusy(true);
     setInterrupted(null);
     setProgress(null);
-    if (!retry) setMessages((previous) => [...previous, { id: request.messageId, role: "user", content: request.message }]);
+    if (!retry) setMessages((previous) => [...previous, userEntry(request.messageId, request.message, previous)]);
 
     try {
       const result = await api.chatStream(request, setProgress, controller.signal);
@@ -280,7 +281,7 @@ export function App() {
       }
       interruptedRequest.current = null;
       if (activeScope.current.sessionId !== request.sessionId) return null;
-      setMessages((previous) => [...previous.filter((message) => message.id !== result.turnId), replyEntry(result)]);
+      setMessages((previous) => [...previous.filter((message) => message.id !== result.turnId), replyEntry(result, request.messageId)]);
       addTrace(result, request.message);
       currentToolOutput.current(result.toolResults);
       return result;

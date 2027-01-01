@@ -24,7 +24,19 @@ const labels = {
 
 const deliveryError = "The playground could not deliver this reply. Reconnect to check the same message.";
 const executionStatus = z.enum(["succeeded", "failed", "partial", "uncertain", "awaiting_approval"]);
-const approvalSchema = z.object({ token: z.string().regex(/^[a-f\d]{32}$/i), summary: z.string(), expiresAt: z.iso.datetime() });
+const proposalId = z.string().regex(/^[a-f\d]{64}$/);
+const approvalSchema = z.object({
+  token: z.string().regex(/^[a-f\d]{32}$/i), summary: z.string(), expiresAt: z.iso.datetime(), proposalId: proposalId.optional(),
+});
+const sheetPreview = z.object({
+  source: z.object({ kind: z.enum(["file", "email"]), name: z.string(), details: z.string() }),
+  destination: z.object({ name: z.string(), tab: z.string(), revision: z.int().positive() }),
+  headers: z.array(z.string()).min(1),
+  rows: z.array(z.object({
+    number: z.int().positive(),
+    cells: z.array(z.union([z.string(), z.number(), z.boolean(), z.null()])),
+  })).min(1),
+});
 const resultEnvelope = z.looseObject({
   sessionId: z.string(),
   turnId: z.string().min(1),
@@ -43,8 +55,15 @@ const resultEnvelope = z.looseObject({
   failed: z.boolean(),
   status: executionStatus.optional(),
   replayed: z.boolean().optional(),
+  approvalDecision: z.object({
+    state: z.enum(["completed", "failed", "cancelled", "missing"]),
+    number: z.int().positive().optional(),
+    proposalIds: z.array(proposalId).max(8).optional(),
+  }).optional(),
   fileReview: z.object({
-    proposals: z.object({ heading: z.string(), items: z.array(approvalSchema), note: z.string() }).optional(),
+    proposals: z.object({
+      heading: z.string(), items: z.array(approvalSchema.extend({ sheetPreview: sheetPreview.optional() })), note: z.string(),
+    }).optional(),
   }).optional(),
 });
 

@@ -70,6 +70,14 @@ You can also send `APPROVE <code>`, `CANCEL <code>`, `DENY <code>` or `REJECT <c
 
 For a clear, outstanding invoice with an explicit future due date and amount, Along suggests a private 9am review in company time. Check both values and send the suggested line in a DM to schedule it. Uploading the invoice never schedules a reminder or makes a payment.
 
+### Appending from an email or file
+
+In a private manager chat, ask “Add the details from the email from billing@example.com to Payments” or “Append rows from Orders.csv to Payments.xlsx”. If a sender has several messages, name the exact subject or message ID. You can also attach a file with the caption “Append to Payments.xlsx”.
+
+Use an existing editable workspace workbook. Along matches the destination headers to the headers of one source table or to explicit labels like `Student: Ada, Amount: $125.00, Paid: No`. Every destination column needs a source value. The preview shows the source, workbook, tab, revision, column order and exact values for every proposed row. For a larger batch, provide a smaller extract so every row fits the preview.
+
+Approve in the same private conversation or Telegram topic. The append fails if the workbook revision or source changed after review. Request a new preview to inspect the current records. A completed import from the same source can be checked again without duplicating rows. The original source remains available unchanged.
+
 ### Gmail (evaluated, not implemented)
 
 A `GmailEmailProvider` would implement `EmailProvider` with OAuth 2.0 and the narrowest scopes: `gmail.readonly` for search and reads, and `gmail.compose` for drafts and sends of drafts. It would avoid `mail.google.com`. Store per-company refresh tokens outside the profile. Map `drafts.create` and `drafts.send` onto the existing draft → approval → send flow, and verify with `messages.get` on the returned ID. Restricted scopes need Google's verification review before external users can connect, so the mock provider stays the default.

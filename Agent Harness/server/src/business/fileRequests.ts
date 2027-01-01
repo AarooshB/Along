@@ -211,6 +211,10 @@ export class FileRequests {
   async handle(text: string, ctx: ReviewContext, attached?: ArtifactRef): Promise<string | undefined> {
     const { actor, sessionId } = ctx;
     const { registry, business } = this.opts;
+    const appendPreview = await business.reviewedSheetAppend.handle(text, ctx, {
+      approvals: this.opts.approvals, attached, focused: () => this.focused(ctx)?.file_id, onRead: ctx.onRead, fileReview: ctx.fileReview,
+    });
+    if (appendPreview !== undefined) return appendPreview;
     const derived = /\b(?:from|into|based on|in|this|these|attached|below|uploaded|using)\b/i.test(text);
     const compound = /^(?:please )?(?:read|review|scan|go through|look at)\b.{1,220}\b(?:create|assign|extract|propose|make|suggest|list)\b.{0,32}\b(?:tasks?|action items?|to-?dos?)\b/i.test(text);
     const review = compound || (ASK_TASKS.test(text) && (!!attached || derived || /^(?:propose|extract|suggest|list|find)\b.*[:\n]/i.test(text)));

@@ -11,10 +11,27 @@ text ─► 1. read it (exact read or model form) ─► 2. check it (code) ─�
 
 ## 1. Read: `server/src/understanding/interpret.ts`
 
-An exact, self-contained read can skip the classifier. “Show my tasks”, “Any replies?” and “Do I work Friday?”
-still use the usual access checks and stored state. Clear company reads go to the agent with the company
-profile and any current corrections. “Do I work Friday or Saturday?”, “Any messages from Kai?” and mixed
-requests still use the interpreter. See [the offline comparison](prompt-efficiency.md) for measured request sizes.
+Exact direct-message reads such as “Is task #4 done?”, “Which of my tasks are overdue?”, and “Are we open on
+Saturday?” use authorized records without a model call. “Do I work Friday or Saturday?”, “Any messages from
+Kai?” and mixed requests still use the interpreter. See [the offline comparison](prompt-efficiency.md) for
+measured request sizes.
+
+“Show #4” reads the numbered ticket even after it is completed. Task lists and counts use the company time
+zone. A timed deadline earlier today is overdue, and a date-only deadline passes at the end of its local day.
+“This week” runs Monday through Sunday. Priority views put the earliest recorded deadlines first. The
+SQLite task service applies assignment, dates and visibility before counting or limiting results. If a provider
+returns only a capped page, the reply identifies that limit and uses a lower bound where possible.
+The private inbox form “my task #4” checks open assignments without recording their details in chat memory.
+
+“Show my tasks” includes work assigned to the sender and shared tasks for their role. “Assigned to me” uses their
+individual roster ID. Leads and managers can ask “How many open tasks does each person have?” or “Which
+tasks are assigned to Maya tomorrow?” Team skill lookups such as “Who can teach science?” also require
+schedule-read permission and use recorded skills. Staff can ask about their own roster skills.
+
+Regular hours, rates and cancellation policy come from the saved company profile. Short follow-ups such as
+“And Friday?” and “How about group classes?” keep their topic within a recent DM with the same sender on
+the same channel. A newer message delivered into the chat can provide an exception to the regular profile.
+Private task and roster answers belong in direct messages.
 
 Other messages use one short, schema-constrained call through the configured model client. The model sees who is
 writing, the last six texts, up to twelve questions waiting for their answer, questions they asked, and open tasks.
@@ -82,6 +99,8 @@ from a message or a job title.
 - `server/tests/harness-reliability.test.ts` exercises recipient selection, redelivery, duplicate proposals and decisions.
 - `server/tests/ticket-intent.test.ts` exercises task writes from a mistaken fallback model in both staff DMs and groups.
 - `server/tests/prompt-efficiency.test.ts` covers exact reads, ambiguous fallbacks, privacy and context budgets.
+- `server/tests/staff-fact-answers.test.ts` checks task IDs, counts, local deadlines, same-chat follow-ups and roster
+  access without calling a model.
 - `server/tests/provider-reliability.test.ts` uses offline HTTP fixtures for cache boundaries, tool continuations and retries.
 - `npx tsx scripts/eval-understanding.ts --split dev|holdout`: the real model's reading alone. Don't tune on `holdout`.
 - `npx tsx scripts/live-channel.ts bench/live-channel/people.json` (also `people-2`, `people-3`, `conversations`): whole

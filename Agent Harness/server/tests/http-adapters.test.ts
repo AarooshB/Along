@@ -3,6 +3,7 @@
  * mode "http" against the reference engine server (no Photon, no real engines).
  * Proves the HTTP adapters and the documented wire format work end to end.
  */
+import { once } from "node:events";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -21,11 +22,17 @@ const engineDb = openDatabase(":memory:");
 
 beforeAll(async () => {
   const { services } = createLocalServices(testConfig(), engineDb, () => FIXED_NOW);
-  server = createReferenceEngineApp(services, { apiKey: API_KEY }).listen(0);
-  await new Promise((r) => server.once("listening", r));
+  server = createReferenceEngineApp(services, { apiKey: API_KEY }).listen(0, "127.0.0.1");
+  await once(server, "listening");
   url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
-afterAll(() => server.close());
+afterAll(async () => {
+  try {
+    if (server) await new Promise<void>(resolve => server.close(() => resolve()));
+  } finally {
+    engineDb.close();
+  }
+});
 
 const httpRuntime = (llm = new MockLLMClient([])) =>
   testRuntime(llm, {

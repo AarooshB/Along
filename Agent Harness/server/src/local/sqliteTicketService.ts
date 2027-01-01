@@ -3,6 +3,9 @@ import type {
   CreateTicketResult,
   ListTicketsInput,
   ServiceContext,
+  TaskAssigneeCount,
+  TaskView,
+  TaskViewFilter,
   Ticket,
   TicketGroup,
   TicketService,
@@ -134,15 +137,57 @@ export class SqliteTicketService implements TicketService {
     return this.queryTickets(ctx, filter, { group });
   }
 
-  private queryTickets(ctx: ServiceContext, filter: VisibleTicketsInput, audience?: { group?: TicketGroup }): Ticket[] {
-    const where = ["tickets.company_id = ?"];
-    const params: unknown[] = [ctx.companyId];
-    // Mirror canReadTicket before LIMIT. Private and unrelated group tasks
-    // must not crowd this conversation's tickets out of a page.
-    if (audience && !can(ctx.actor, "tasks.view_team")) {
-      where.push("(assignee_employee_id IS NULL OR assignee_employee_id = ? OR created_by = ?)");
-      params.push(ctx.actor.employeeId ?? null, ctx.actor.userId);
+  async readTaskView(ctx: ServiceContext, filter: TaskViewFilter): Promise<TaskView> {
+    const { where, params } = ticketAudience(ctx, true);
+    if (filter.status === "active") where.push("status <> 'done'");
+    else {
+      where.push("status = ?");
+      params.push(filter.status);
     }
+    if (filter.assignedTo) {
+      const match = ["assignee_employee_id = ?"];
+      params.push(filter.assignedTo.employeeId ?? null);
+      const roles = filter.assignedTo.roles ?? [];
+      if (roles.length) {
+        match.push(`(assignee_employee_id IS NULL AND LOWER(TRIM(assignee)) IN (${roles.map(() => "?").join(", ")}))`);
+        params.push(...roles);
+      }
+      where.push(`(${match.join(" OR ")})`);
+    }
+    const deadline = filter.deadline;
+    if (deadline?.from) {
+      where.push("due_date >= ?");
+      params.push(deadline.from);
+    }
+    if (deadline?.through) {
+      where.push("due_date <= ?");
+      params.push(deadline.through);
+    }
+    if (deadline?.before) {
+      const { day, time } = deadline.before;
+      where.push(time ? "(due_date < ? OR (due_date = ? AND due_time < ?))" : "due_date < ?");
+      params.push(day, ...(time ? [day, time] : []));
+    }
+    if (deadline?.missing) where.push("due_date IS NULL");
+    const scope = `FROM tickets WHERE ${where.join(" AND ")}`;
+    const limit = Math.max(0, Math.min(100, filter.limit));
+    return this.db.transaction(() => {
+      const { count } = this.db.prepare(`SELECT COUNT(*) AS count ${scope}`).get(...params) as { count: number };
+      const tasks = limit ? this.db.prepare(`SELECT * ${scope}
+        ORDER BY due_date IS NULL, due_date, COALESCE(due_time, '99:99'), id LIMIT ?`)
+        .all(...params, limit) as TicketRow[] : [];
+      const assignees = filter.byAssignee ? this.db.prepare(
+        `SELECT assignee_employee_id AS employeeId, MIN(assignee) AS name, COUNT(*) AS count ${scope}
+         GROUP BY assignee_employee_id,
+           CASE WHEN assignee_employee_id IS NULL THEN LOWER(TRIM(assignee)) END
+         ORDER BY name COLLATE NOCASE, employeeId LIMIT 100`,
+      ).all(...params) as TaskAssigneeCount[] : undefined;
+      return { count, tasks: tasks.map(toTicket), assignees };
+    })();
+  }
+
+  private queryTickets(ctx: ServiceContext, filter: VisibleTicketsInput, audience?: { group?: TicketGroup }): Ticket[] {
+    const { where, params } = ticketAudience(ctx, !!audience);
     const group = audience?.group;
     if (group) {
       where.push("g.channel = ? AND g.conversation_id = ?");
@@ -184,6 +229,17 @@ export class SqliteTicketService implements TicketService {
       .prepare(`SELECT * FROM tickets WHERE id = ? AND company_id = ?`)
       .get(ticketId, companyId) as TicketRow | undefined;
   }
+}
+
+function ticketAudience(ctx: ServiceContext, scoped: boolean) {
+  const where = ["tickets.company_id = ?"];
+  const params: unknown[] = [ctx.companyId];
+  // Match canReadTicket before count or LIMIT so other employees' private work cannot affect either.
+  if (scoped && !can(ctx.actor, "tasks.view_team")) {
+    where.push("(assignee_employee_id IS NULL OR assignee_employee_id = ? OR created_by = ?)");
+    params.push(ctx.actor.employeeId ?? null, ctx.actor.userId);
+  }
+  return { where, params };
 }
 
 function toTicket(r: TicketRow): Ticket {

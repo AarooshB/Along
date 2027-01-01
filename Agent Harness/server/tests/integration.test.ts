@@ -2,6 +2,7 @@
  * End-to-end through the real harness, tools, SQLite (in memory) and the HTTP
  * layer, with only the LLM mocked.
  */
+import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app";
@@ -25,24 +26,34 @@ describe("multi-turn conversation using every capability", () => {
     const rt = testRuntime(llm);
     const chat = (message: string) => rt.chat({ userId: USERS.cafeManager, sessionId: "demo", message });
 
-    expect((await chat("Generate next week's schedule.")).reply).toMatch(/draft #1/i);
-    expect((await chat("Create a task for Maya to order inventory.")).reply).toBe("Created ticket #1.");
-    const t3 = await chat("What tasks are open?");
-    expect(t3.reply).toContain("1 open ticket");
-    const users = llm.requests[4].messages.filter((m) => m.role === "user").map((m) => m.content);
-    expect(users).toHaveLength(3);
+    try {
+      expect((await chat("Generate next week's schedule.")).reply).toMatch(/draft #1/i);
+      expect((await chat("Create a task for Maya to order inventory.")).reply).toBe("Created ticket #1.");
+      const t3 = await chat("What tasks are open?");
+      expect(t3.reply).toContain("1 open ticket");
+      const users = llm.requests[4].messages.filter((m) => m.role === "user").map((m) => m.content);
+      expect(users).toHaveLength(3);
+    } finally {
+      rt.db.close();
+    }
   });
 });
 
 describe("HTTP API", () => {
-  let close: (() => void) | undefined;
-  afterEach(() => close?.());
+  let close: (() => Promise<void>) | undefined;
+  afterEach(async () => {
+    await close?.();
+    close = undefined;
+  });
 
   async function start(llm = new MockLLMClient([])) {
     const rt = testRuntime(llm);
-    const server = createApp(rt).listen(0);
-    await new Promise((r) => server.once("listening", r));
-    close = () => server.close();
+    const server = createApp(rt).listen(0, "127.0.0.1");
+    close = () => new Promise<void>(resolve => server.close(() => {
+      rt.db.close();
+      resolve();
+    }));
+    await once(server, "listening");
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     const send = (method: string, path: string, body?: unknown, userId?: string) =>
       fetch(base + path, {

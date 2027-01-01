@@ -469,6 +469,27 @@ export interface VisibleTicketsInput extends ListTicketsInput {
   nextDueFrom?: string;
 }
 
+/** Read-only staff task view. Providers apply visibility and filters before totals and the display limit. */
+export interface TaskViewFilter {
+  status: TicketStatus | "active";
+  assignedTo?: { employeeId?: string; roles?: string[] };
+  deadline?: { from?: string; through?: string; before?: { day: string; time?: string }; missing?: true };
+  limit: number;
+  byAssignee?: boolean;
+}
+
+export interface TaskAssigneeCount {
+  employeeId: string | null;
+  name: string;
+  count: number;
+}
+
+export interface TaskView {
+  count: number;
+  tasks: Ticket[];
+  assignees?: TaskAssigneeCount[];
+}
+
 export interface TicketService {
   createTicket(ctx: ServiceContext, input: CreateTicketInput): Promise<CreateTicketResult>;
   /** Returns null if the ticket doesn't exist IN THIS COMPANY. */
@@ -477,4 +498,5 @@ export interface TicketService {
   listTickets(ctx: ServiceContext, filter?: ListTicketsInput): Promise<Ticket[]>;
   /** Providers with local audience data can apply visibility before the row limit. */
   listVisibleTickets?(ctx: ServiceContext, filter: VisibleTicketsInput, group?: TicketGroup): Promise<Ticket[]>;
+  readTaskView?(ctx: ServiceContext, filter: TaskViewFilter): Promise<TaskView>;
 }

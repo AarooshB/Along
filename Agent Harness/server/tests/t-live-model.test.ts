@@ -203,7 +203,7 @@ describe("T reading the schedule", () => {
 
 it("T the agent knows who is on the team and what they can teach", async () => {
   const text = start(["Jordan can."]);
-  await text(ALEX, "who can teach science", [act({ intent: "other" })], "company");
+  await text(ALEX, "tell me how the tutoring team divides its work", [act({ intent: "other" })], "company");
   expect(String(llm.requests[0].messages[0].content)).toMatch(/Jordan Kim.*Science/);
 });
 

@@ -2,6 +2,7 @@
  * Category I: iMessage channel. Inbound texts → phone identity → staff-text capture / agent turn,
  * and a manager building a schedule from the collected staff texts.
  */
+import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app";
@@ -276,13 +277,19 @@ describe("I schedule from staff texts", () => {
 });
 
 describe("I HTTP channel", () => {
-  let close: (() => void) | undefined;
-  afterEach(() => close?.());
+  let close: (() => Promise<void>) | undefined;
+  afterEach(async () => {
+    await close?.();
+    close = undefined;
+  });
 
   async function start(rt: TestRuntime) {
-    const server = createApp(rt).listen(0);
-    await new Promise((r) => server.once("listening", r));
-    close = () => server.close();
+    const server = createApp(rt).listen(0, "127.0.0.1");
+    close = () => new Promise<void>(resolve => server.close(() => {
+      rt.db.close();
+      resolve();
+    }));
+    await once(server, "listening");
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     return (path: string, body?: unknown, headers: Record<string, string> = {}) =>
       fetch(base + path, {
@@ -350,9 +357,9 @@ describe("I channel attachments", () => {
   });
 
   it("returns no attachments for a plain text turn", async () => {
-    const rt = businessRuntime(new MockLLMClient([say("Our refund policy is on file.")]));
+    const rt = businessRuntime(new MockLLMClient([say("I can explain the invoice workflow.")]));
     try {
-      const out = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "what's our refund policy"));
+      const out = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "can you explain how we use invoices?"));
       expect(out.route).toBe("agent");
       expect(out.attachments ?? []).toEqual([]);
     } finally {
@@ -398,13 +405,16 @@ describe("I channel attachments", () => {
 });
 
 describe("I channel artifact download", () => {
-  let close: (() => void) | undefined;
-  afterEach(() => close?.());
+  let close: (() => Promise<void>) | undefined;
+  afterEach(async () => {
+    await close?.();
+    close = undefined;
+  });
 
   async function serve(rt: TestRuntime) {
-    const server = createApp(rt).listen(0);
-    await new Promise((r) => server.once("listening", r));
-    close = () => server.close();
+    const server = createApp(rt).listen(0, "127.0.0.1");
+    close = () => new Promise<void>(resolve => server.close(() => resolve()));
+    await once(server, "listening");
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     return (path: string, init: RequestInit = {}) => fetch(base + path, init);
   }

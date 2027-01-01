@@ -309,6 +309,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     // Phone lookup comes from the identity service when it supports it, else the local contact table.
     identities,
     employees: services.employees,
+    tickets: services.tickets,
     scheduling: services.scheduling,
     companyProfile: services.companyProfile,
     harness,

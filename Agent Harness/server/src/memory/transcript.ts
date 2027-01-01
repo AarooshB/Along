@@ -108,6 +108,8 @@ export class TranscriptStore {
     viewer?: Viewer;
     from?: string;
     before?: string;
+    channel?: string;
+    chatType?: ChatType;
   } = {}): TranscriptMessage[] {
     const audience = audienceFilter(opts.viewer, this.telegramGroupMemory);
     const order = opts.afterSeq === undefined ? "DESC" : "ASC";
@@ -117,11 +119,13 @@ export class TranscriptStore {
            SELECT * FROM channel_messages
            WHERE company_id = ? AND conversation_id = ? AND seq > ? AND seq <= ?${audience.clause}
              ${opts.from ? "AND sent_at >= ?" : ""} ${opts.before ? "AND sent_at < ?" : ""}
+             ${opts.channel ? "AND channel = ?" : ""} ${opts.chatType ? "AND chat_type = ?" : ""}
            ORDER BY seq ${order} LIMIT ?
          ) ORDER BY seq`,
       )
       .all(companyId, conversationId, opts.afterSeq ?? 0, opts.throughSeq ?? Number.MAX_SAFE_INTEGER,
-        ...audience.values, ...(opts.from ? [opts.from] : []), ...(opts.before ? [opts.before] : []), opts.limit ?? 1000) as Row[];
+        ...audience.values, ...(opts.from ? [opts.from] : []), ...(opts.before ? [opts.before] : []),
+        ...(opts.channel ? [opts.channel] : []), ...(opts.chatType ? [opts.chatType] : []), opts.limit ?? 1000) as Row[];
     return rows.map(toMessage);
   }
 

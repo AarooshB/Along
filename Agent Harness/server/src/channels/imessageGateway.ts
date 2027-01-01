@@ -24,7 +24,7 @@
  * ("make next week's schedule from the staff texts", "Sam can't work Saturday"), not availability.
  */
 import { z } from "zod";
-import type { Actor, CompanyProfileService, EmployeeDirectory, IdentityService, SchedulingService, ServiceContext, Ticket } from "../contracts";
+import type { Actor, CompanyProfileService, EmployeeDirectory, IdentityService, SchedulingService, ServiceContext, Ticket, TicketService } from "../contracts";
 import { handleShiftSwap } from "../scheduling/swaps";
 import type { AgentHarness } from "../harness/agent";
 import type { AgentTurnResult } from "../harness/types";
@@ -59,6 +59,8 @@ import type { LongTermMemory } from "../memory";
 import { isAvailabilityCorrection, isMonthPattern } from "../scheduling/intake/standing";
 import { monthAvailabilityLines } from "../scheduling/intake/staffHistory";
 import type { QueueBookingNotice, StaffBookings } from "../bookings";
+import { answerTaskQuestion, taskQuestion } from "./taskAnswers";
+import { answerCompanyQuestion, answerRosterQuestion, companyQuestion } from "./companyAnswers";
 
 export const imessageInboundSchema = z.strictObject({
   /** Provider conversation (Photon space) id. One agent session per conversation and sender. */
@@ -111,6 +113,7 @@ export interface ImessageOutcome {
 export interface ImessageGatewayOptions {
   identities: IdentityService;
   employees: EmployeeDirectory;
+  tickets: TicketService;
   scheduling: SchedulingService;
   companyProfile: CompanyProfileService;
   harness: AgentHarness;
@@ -244,7 +247,7 @@ export class ImessageGateway {
         const current = held.filter((row) => row.kind !== "manager_review" ||
           this.opts.bookings?.needsReview(actor.companyId, row.bookingReviewId));
         if (current.length) {
-          outcome.reply = withWaitingMessages(outcome.reply, current);
+          outcome.reply = withWaitingMessages(outcome.reply, current, outcome.route === "understood");
           if (waiting.length > held.length) outcome.reply += "\n\nMore messages are waiting. Text “next messages” to read them.";
         }
         this.opts.messenger.shown(actor, held);
@@ -494,6 +497,10 @@ export class ImessageGateway {
         return { ...other, reply, ...(other.turn ? { turn: { ...other.turn, failed: false } } : {}) };
       }
     }
+    if (!room && !command) {
+      const factual = await this.factRead(msg, actor, sender, sentAt, held, clarification);
+      if (factual) return factual;
+    }
     if (msg.chatType === "dm" && (this.opts.interpreter || clarification?.previous || DIRECT_ANSWER.test(text)) && (!command || managerDm)) {
       const understood = await this.understand(msg, actor, sender, sentAt, held, clarification);
       if ("outcome" in understood) return understood.outcome;
@@ -528,6 +535,69 @@ export class ImessageGateway {
 
     const turn = await this.agentTurn(actor, msg, text, topic);
     return { reply: turn.reply, route: "agent", sender, staffText, turn, attachments: turnAttachments(turn), outbound: turnRelays(turn) };
+  }
+
+  private factualReply(msg: Message, actor: Actor, sender: ImessageOutcome["sender"], reply: string): ImessageOutcome {
+    this.opts.harness.sessions.append({ companyId: actor.companyId, userId: actor.userId, sessionId: sessionFor(msg) },
+      [{ role: "user", content: msg.text }, { role: "assistant", content: reply }]);
+    return { reply, route: "understood", sender };
+  }
+
+  private async taskRead(msg: Message, actor: Actor, sender: ImessageOutcome["sender"], query: NonNullable<ReturnType<typeof taskQuestion>>) {
+    if (!this.opts.registry.allowsWithoutApproval("list_tickets", { ...actor, directMessage: true }, sessionFor(msg))) {
+      return this.factualReply(msg, actor, sender, "I can’t check tasks with your current permissions.");
+    }
+    try {
+      const reply = await answerTaskQuestion(query, {
+        actor, tickets: this.opts.tickets, employees: this.opts.employees,
+        profile: () => this.opts.companyProfile.getCompanyProfile(contextOf(actor)),
+        now: this.opts.clock(), timezoneFallback: this.opts.defaultTimezone ?? "UTC",
+      });
+      return this.factualReply(msg, actor, sender, reply);
+    } catch {
+      return this.factualReply(msg, actor, sender, "I couldn’t verify the task records just now. Please try again.");
+    }
+  }
+
+  private async factRead(msg: Message, actor: Actor, sender: ImessageOutcome["sender"], sentAt: string, held: PendingRelay[],
+    clarification?: ClarificationTurn): Promise<ImessageOutcome | undefined> {
+    const now = this.opts.clock();
+    const recent = this.opts.memory?.transcript.list(actor.companyId, msg.conversationId, {
+      channel: msg.channel, chatType: "dm", limit: 12, viewer: actor,
+      from: new Date(Date.parse(sentAt) - 30 * 60_000).toISOString(),
+    }).filter(m => m.sentAt <= sentAt) ?? [];
+    const own = recent.filter(m => m.senderKind === "person" && m.senderUserId === actor.userId);
+    // Exact reads can stand alone. A short follow-up never competes with an active clarification.
+    const earlier = clarification?.previous ? [] : own.slice(-6).map(m => m.text);
+    const task = taskQuestion(msg.text, earlier);
+    if (task) return this.taskRead(msg, actor, sender, task);
+    const company = companyQuestion(msg.text, earlier);
+    if (!company) return;
+
+    const roster = company.kind === "skill" || company.kind === "ownSkills" || company.kind === "teamSkills";
+    if (roster && company.kind !== "ownSkills" && !can(actor, "tasks.view_team")) {
+      return this.factualReply(msg, actor, sender, "A lead or manager can check the team’s listed skills.");
+    }
+    const allowed = this.opts.registry.allowsWithoutApproval(
+      roster ? "get_schedule" : "get_company_profile", { ...actor, directMessage: true }, sessionFor(msg));
+    if (!allowed && roster) {
+      return this.factualReply(msg, actor, sender, "I can’t check those records with your current permissions.");
+    }
+    // A newer message can override the regular profile. Keep the established read-only conversation path for that case.
+    if (!roster && (!allowed || held.length || recent.some(m => m.senderKind === "assistant" && / says: "/.test(m.text)
+        && own.some(person => m.messageId === "reply:" + person.messageId)))) {
+      const turn = await this.agentTurn(actor, msg, msg.text, "company", true);
+      return { ...this.factualReply(msg, actor, sender, turn.reply), route: "agent", turn };
+    }
+    try {
+      const ctx = contextOf(actor);
+      const reply = roster
+        ? answerRosterQuestion(company, await this.opts.employees.listEmployees(ctx), actor.employeeId)
+        : answerCompanyQuestion(company, await this.opts.companyProfile.getCompanyProfile(ctx), now);
+      if (reply !== undefined) return this.factualReply(msg, actor, sender, reply);
+    } catch {
+      return this.factualReply(msg, actor, sender, "I couldn’t verify the saved records just now. Please try again.");
+    }
   }
 
   private async prepareBookingNotice(actor: Actor, outbound: Outbound[]): Promise<QueueBookingNotice> {
@@ -630,15 +700,7 @@ export class ImessageGateway {
     const profile = await this.opts.companyProfile.getCompanyProfile(contextOf(actor)).catch(() => null);
     const timezone = profile?.timezone ?? this.opts.defaultTimezone ?? "UTC";
     const now = this.opts.clock();
-    // A request for regular opening hours isn't a shift lookup. Use the
-    // same verified facts as groups, unless fresh notices need context.
     const recent = this.opts.memory?.transcript.list(actor.companyId, msg.conversationId, { limit: 8, viewer: actor }) ?? [];
-    const topic = !held.length && profile && profileQuestion(msg.text);
-    if (topic && !recent.some(m => m.senderKind === "assistant" && / says: "/.test(m.text))
-        && this.opts.registry.allowsWithoutApproval("get_company_profile", { ...actor, directMessage: true }, sessionId)) {
-      const answer = knownProfileAnswer(profile, topic, now);
-      if (answer) return finish(answer);
-    }
     const fromSender = recent.filter((m) => m.senderKind === "person").map((m) => m.text);
     const base = { actor, now, sessionId, messageKey: `channel:${receiptKey(msg)}` };
     const context = {
@@ -884,14 +946,21 @@ export function acknowledgement(actor: Actor, reading: StaffTextReading & { corr
 }
 
 /** Keep genuine notes intact. Fold a generated assignment notice into the matching list entry. */
-function withWaitingMessages(reply: string | null, held: PendingRelay[]) {
+function withWaitingMessages(reply: string | null, held: PendingRelay[], scopedTaskList: boolean) {
   const delivered = held.map(renderRelay);
   const own = (reply ?? "").split("\n").filter((line) => !delivered.includes(line.trim()));
   const separate: string[] = [];
   for (const [index, row] of held.entries()) {
-    const assignment = row.kind === "answered" && !row.requestId && /^.+ gave you a task: (#\d+ .+)\.$/.exec(row.text);
-    const match = assignment ? own.findIndex((line) => line.trim() === assignment[1]) : -1;
-    if (match >= 0) own[match] = delivered[index];
+    const assignment = row.kind === "answered" && !row.requestId && /^(.+ gave you a task: )(#(\d+) .+)\.$/.exec(row.text);
+    const exact = assignment ? own.findIndex(line => line.trim() === assignment[2]) : -1;
+    if (exact >= 0) {
+      own[exact] = delivered[index];
+      continue;
+    }
+    // Scoped task lines include the current deadline and status. Keep those details when folding in the sender.
+    const prefix = assignment && scopedTaskList ? "• #" + assignment[3] + " " : undefined;
+    const current = prefix ? own.findIndex(line => line.startsWith(prefix) && line.includes(" · ")) : -1;
+    if (assignment && current >= 0) own[current] = assignment[1] + own[current].slice(2);
     else separate.push(delivered[index]);
   }
   return [own.join("\n").trim(), separate.join("\n")].filter(Boolean).join("\n\n");

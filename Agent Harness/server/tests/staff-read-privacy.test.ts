@@ -72,8 +72,16 @@ describe("Information available in the staff room", () => {
 
   it("keeps a manager's richer staff directory in private conversations", async () => {
     const { send, llm } = start([say("I can check.")]);
-    await send("Who teaches test prep?", false);
+    await send("How does the tutoring team divide its work?", false);
     expect(llm.requests[0].messages[0].content).toContain("Maya Patel (Tutor, Math, Test prep)");
+  });
+
+  it("answers a manager's exact tutor question from recorded skills", async () => {
+    const { send, llm } = start([]);
+    const out = await send("Who teaches test prep?", false);
+    expect(out.reply).toBe("Listed for test prep · Maya Patel, Priya Shah, Ethan Brooks");
+    expect(out.attachments).toBeUndefined();
+    expect(llm.callCount).toBe(0);
   });
 
   it("asks for a full name without suggesting other employees in a group reminder", async () => {

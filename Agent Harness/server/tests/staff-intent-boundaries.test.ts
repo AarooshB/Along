@@ -233,11 +233,11 @@ describe("Only act on a teammate's actual request, even after an inaccurate mode
     expect(pending()).toEqual([{ id: "ct-owner", text: "Maya finished #1 check the projector." }]);
   });
 
-  it("merges a task notice into its list item, preserving the sender and any extra instructions", async () => {
+  it.each(["what's on my plate?", "show my tasks"])("merges a task notice for %s, preserving the sender and instructions", async (query) => {
     const { send, pending, create } = setup();
     await create();
     await send(alex, "tell Maya bring milk", [pass("Maya")]);
-    const out = await send(maya, "what's on my plate?", [act("list_tasks", { person: "me" })], "tasks");
+    const out = await send(maya, query, [act("list_tasks", { person: "me" })], "tasks");
     expect(out.reply).toMatch(/You have 1 open task.*Alex gave you a task: #1 check the projector.*Alex says: "bring milk"/s);
     expect(out.reply?.match(/check the projector/g)).toHaveLength(1);
     expect(pending()).toEqual([]);

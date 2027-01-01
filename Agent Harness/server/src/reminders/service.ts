@@ -3,6 +3,7 @@
  * in a group, "my reminders", "cancel reminder 3". A reply-only line delivers due items on next contact.
  */
 import { can } from "../access/levels";
+import type { StaffBookings } from "../bookings";
 import { shortDate, shortTime } from "../channels/classifyStaffText";
 import { normalizePhone, telegramUserId } from "../channels/phone";
 import { createHash } from "node:crypto";
@@ -13,7 +14,7 @@ import type { Actor, IdentityService } from "../contracts";
 import type { WorkBriefings } from "./briefing";
 import { stems } from "../tools/common";
 import { dateInTimezone, timeInTimezone } from "../util/dates";
-import { moveTime, parseReminder, reminderEdit, type ReminderCommand, type ReminderEdit } from "./parse";
+import { moveRecurringClock, moveTime, parseReminder, reminderEdit, type ReminderCommand, type ReminderEdit } from "./parse";
 import { repeatLabel } from "./repeat";
 
 export interface ReminderText {
@@ -38,6 +39,22 @@ export interface DueMessage extends ClaimReceipt {
 
 const TEAM = /^(?:us|everyone|everybody|(?:the\s+)?(?:whole\s+)?(?:team|group|staff))$/i;
 const LATE_MS = 15 * 60_000;
+const BRIEFING = /^(?:(?:send|give|show)(?: me)? |(?:schedule|set up) |(?:can|could|may) i (?:get|have) |i(?: want| need| would like|['’]d like) )?(?:my |a |the )?((?:(?:short|quick|brief|daily|weekday|workday|weekly|morning|afternoon|evening|work|task)\s+){0,4})(?:briefings?|digests?)\b/i;
+const REPEAT_WORD = /\b(?:every|each|daily|weekdays|weekly)\b/i;
+const BARE_INBOX_SUMMARY = /^(?:summari[sz]e|give me (?:a )?summary of|what(?:['’]s| is) in) (?:my |the )?inbox$/i;
+
+function briefingSubject(request: string): { text: string; named: boolean } {
+  const match = BRIEFING.exec(request);
+  if (!match) return { text: request, named: false };
+  const tail = request.slice(match[0].length).trim().replace(/\b(?:each|every) workday\b/gi, "every weekday");
+  if (!tail) return { text: "my day", named: true };
+  if (!/^(?:every|each|at|around|on|today|tomorrow|daily|weekly|weekdays|starting)\b/i.test(tail)) {
+    return { text: request, named: false };
+  }
+  const cadence = /\b(?:weekday|workday)\b/i.test(match[1]) ? "every weekday " : /\bdaily\b/i.test(match[1]) ? "every day "
+    : /\bweekly\b/i.test(match[1]) && /^on\b/i.test(tail) ? "weekly " : "";
+  return { text: `my tasks ${REPEAT_WORD.test(tail) ? "" : cadence}${tail}`, named: true };
+}
 
 export class Reminders {
   constructor(private readonly opts: {
@@ -45,6 +62,7 @@ export class Reminders {
     messenger: PeopleMessenger;
     identities: IdentityService;
     briefings: WorkBriefings;
+    bookings?: StaffBookings;
     timezoneOf: (companyId: string) => Promise<string>;
     clock: () => Date;
     replyOnly: boolean;
@@ -57,7 +75,8 @@ export class Reminders {
     this.opts.outbox.add({
       channel, companyId: actor.companyId, employeeId: relay.toEmployeeId, toName: relay.toName ?? "your teammate",
       text, kind: ({ asked: "question", answered: "answer", said: "relay", manager_review: "manager_review" } as const)[relay.kind],
-      requestId: relay.requestId, sendAt: this.opts.clock(), createdByUserId: actor.userId, createdByEmployeeId: actor.employeeId,
+      requestId: relay.requestId, bookingReviewId: relay.bookingReviewId, sendAt: this.opts.clock(),
+      createdByUserId: actor.userId, createdByEmployeeId: actor.employeeId,
       createdByName: firstName(actor.displayName), sourceKey: "relay:" + key,
     });
   }
@@ -89,7 +108,8 @@ export class Reminders {
     };
     const actor = await resolve();
     if (!actor) return;
-    const text = await this.opts.briefings.render(actor, repeat.check, repeat.timezone, repeat.since ? new Date(repeat.since) : undefined);
+    const timezone = repeat.check.kind === "inbox" ? await this.opts.timezoneOf(actor.companyId) : repeat.timezone;
+    const text = await this.opts.briefings.render(actor, repeat.check, timezone, repeat.since ? new Date(repeat.since) : undefined);
     const current = await resolve();
     if (current && actor.role === current.role && actor.level === current.level) return text;
   }
@@ -98,24 +118,47 @@ export class Reminders {
   async briefing(msg: ReminderText): Promise<string | undefined> {
     const { briefings, clock } = this.opts;
     const request = msg.text.trim().replace(/^(?:please |can you |could you )+/i, "").replace(/[?.!]+$/, "");
-    // "Show me my daily briefing" is one read. Only a schedule opts someone into future DMs.
-    const text = request.replace(/^(?:(?:send|give|show) me )?(?:my |a )?daily (?:(?:work|task) )?(?:briefing|digest)\b/i,
-      phrase => phrase === request ? "my day" : "my tasks every day");
-    const repeat = /\b(?:every|each|daily|weekdays|weekly)\b/i.test(text);
+    if (BARE_INBOX_SUMMARY.test(request)) {
+      return msg.chatType === "dm"
+        ? 'For assignments and follow-ups, text “my work inbox”. To search email, include a sender or topic.'
+        : "DM me to check work privately.";
+    }
+    const lookup = briefings.lookup(request);
+    if (lookup) {
+      if (msg.chatType !== "dm") return "DM me to check work privately.";
+      try { return await briefings.readLookup(msg.actor, lookup); }
+      catch { return "I couldn't open that item just now. Please try again."; }
+    }
+    const quoted = request.replace(/^[>"“‘'«\x60]+\s*/, "");
+    if (quoted !== request && (BRIEFING.test(quoted) || /\b(?:my (?:work )?inbox|my tasks)\b/i.test(quoted))) {
+      return "I didn't schedule anything. Send the request directly if you'd like a private check.";
+    }
+    // An on-demand digest is one read. Only a schedule opts someone into future DMs.
+    const subject = briefingSubject(request);
+    const text = subject.text.replace(/^(?:(?:send|give|show) me )?(?:my |a )?daily (?:work )?inbox\b/i,
+        phrase => phrase === request ? "my inbox" : "my inbox every day");
+    const repeat = REPEAT_WORD.test(text);
     const explicit = /\bremind(?:er)?\b/i.test(text);
     const instant = !repeat && briefings.now(text);
-    if (!instant && (!repeat || !/\b(?:tasks?|ticket|my day|mentions?|uploads|files|documents)\b/i.test(text))) return;
+    const example = /\binbox\b/i.test(text) ? "my inbox" : "my tasks";
+    const scheduleHelp = `Please specify one schedule, like “${example} every weekday at 9am”.`;
+    if (!instant && (!repeat || !/\b(?:tasks?|ticket|my day|briefings?|digests?|inbox|mentions?|uploads|files|documents)\b/i.test(text))) {
+      return subject.named ? scheduleHelp : undefined;
+    }
     // In a group we only recognize the request and redirect it to a DM.
     const timezone = msg.chatType === "dm" ? await this.opts.timezoneOf(msg.actor.companyId) : "UTC";
     const instruction = explicit ? request : "remind me " + text;
     const reminder = /\b(?:task|ticket)\s*#\s*\d+\b/i.test(text)
       ? instruction.replace(/\s+until (?:(?:it['’]s|it is) )?(?:done|complete|completed)$/i, "") : instruction;
     const command = instant ? undefined : parseReminder(reminder, clock(), timezone);
+    // A time-first request can have the same bounded briefing subject at its end.
+    if (command?.kind === "set") {
+      const normalized = briefingSubject(command.what);
+      if (normalized.named && normalized.text === "my day") command.what = "my tasks";
+    }
     const what = command?.kind === "set" ? command.what : text;
     if (!briefings.matches(what)) {
-      if (!explicit && repeat && briefings.matches(text.split(/\s+(?:every|each|daily|weekdays|weekly)\b/i)[0])) {
-        return "Please specify one schedule, like “my tasks every weekday at 9am”.";
-      }
+      if (subject.named || (!explicit && repeat && briefings.matches(text.split(/\s+(?:every|each|daily|weekdays|weekly)\b/i)[0]))) return scheduleHelp;
       return;
     }
     if (msg.chatType !== "dm") return "DM me to check work privately.";
@@ -153,7 +196,7 @@ export class Reminders {
     if (edit && "reply" in edit) return edit;
     if (!edit && !/\bremind(?:er|ers)?\b/i.test(msg.text)) return undefined;
     const timezone = await this.opts.timezoneOf(actor.companyId);
-    if (edit) return this.edit(msg, edit, timezone);
+    if (edit) return edit.cancel ? this.cancel(msg, { kind: "cancel", id: edit.id }, timezone) : this.edit(msg, edit, timezone);
     const command = parseReminder(msg.text, this.opts.clock(), timezone);
     if (!command) return undefined;
     if (command.kind === "problem") return { reply: command.reply };
@@ -220,17 +263,20 @@ export class Reminders {
     const row = this.visible(msg).find((r) => (r.seriesId ?? r.id) === edit.id && r.createdByUserId === msg.actor.userId);
     if (!row) return { reply: "I can't find that upcoming reminder of yours. Try “my reminders”." };
     if (msg.allowMessages === false && row.employeeId !== msg.actor.employeeId) return { reply: "I can't change a reminder for others here." };
-    if (row.repeat) return { reply: "For a repeating reminder, cancel it by number and set a new one. I left it unchanged." };
     const now = this.opts.clock();
-    const at = edit.when ? moveTime(edit.when, new Date(row.sendAt), now, timezone) : new Date(row.sendAt);
+    const recurringMove = row.repeat?.check && edit.when ? moveRecurringClock(edit.when, row.repeat, now) : undefined;
+    if (row.repeat && !recurringMove) return { reply: "You can change the time of a private check, for example “move reminder " +
+      `${row.seriesId ?? row.id} to 8:30am”. To change the days or subject, cancel it and set a new one.` };
+    const at = recurringMove?.at ?? (edit.when ? moveTime(edit.when, new Date(row.sendAt), now, timezone) : new Date(row.sendAt));
     if (!at || at <= now || (edit.name && (edit.name.length > 500 || /\b(?:and|then) (?:remind|tell|ask|cancel|send|change)\b/i.test(edit.name)))) {
       return { reply: `I left reminder ${row.id} unchanged. Try “move reminder ${row.id} to Friday at 4pm” or “rename reminder ${row.id} to order milk”.` };
     }
     const text = edit.name ? row.text.replace(/^(Reminder(?: from [^:]+)?: )[\s\S]*$/, (_m, prefix) => prefix + edit.name) : row.text;
     const sendAt = at.toISOString();
-    if (!this.opts.outbox.editReminder(row, text, sendAt)) return { reply: "That reminder changed or delivery started. I couldn't edit it." };
-    if (msg.chatType === "dm" && row.employeeId === msg.actor.employeeId) this.opts.outbox.focus(msg, row.id);
-    return { reply: `Updated reminder ${this.describe({ ...row, text, sendAt }, msg.actor, timezone)}` };
+    const repeat = recurringMove?.repeat;
+    if (!this.opts.outbox.editReminder(row, text, sendAt, repeat)) return { reply: "That reminder changed or delivery started. I couldn't edit it." };
+    if (msg.chatType === "dm" && row.employeeId === msg.actor.employeeId) this.opts.outbox.focus(msg, row.seriesId ?? row.id);
+    return { reply: `Updated reminder ${this.describe({ ...row, text, sendAt, repeat }, msg.actor, timezone)}` };
   }
 
   private async targets(msg: ReminderText, who: string): Promise<{ name: string; employeeId?: string; conversationId?: string }[] | string | undefined> {
@@ -265,17 +311,21 @@ export class Reminders {
 
   private describe(r: OutboxItem, actor: Actor, timezone: string): string {
     const at = new Date(r.sendAt);
+    const localZone = r.repeat?.timezone ?? timezone;
     const to = r.employeeId && r.employeeId === actor.employeeId ? "" : ` (to ${r.toName})`;
     const every = r.repeat ? ` · ${repeatLabel(r.repeat)}` : "";
-    return `${r.seriesId ?? r.id}. ${shortDate(dateInTimezone(at, timezone))} at ${shortTime(timeInTimezone(at, timezone))}${every}: ${r.text.replace(/^Reminder(?: from [^:]+)?: /, "")}${to}`;
+    return `${r.seriesId ?? r.id}. ${shortDate(dateInTimezone(at, localZone))} at ${shortTime(timeInTimezone(at, localZone))}${every}: ${r.text.replace(/^Reminder(?: from [^:]+)?: /, "")}${to}`;
   }
 
   private list(msg: ReminderText, timezone: string): { reply: string } | undefined {
     const { actor } = msg;
     const mine = msg.chatType === "group" ? this.visible(msg) : this.mine(msg);
     if (!mine.length && msg.chatType === "group") return { reply: "No reminders are scheduled for this group." };
-    // With none waiting, "my reminders" still means the task list, as it does on iMessage.
-    return mine.length ? { reply: `Coming up:\n${mine.map((r) => this.describe(r, actor, timezone)).join("\n")}` } : undefined;
+    if (!mine.length) return { reply: "You have no reminders scheduled." };
+    if (msg.chatType === "dm" && mine.length === 1 && mine[0].createdByUserId === actor.userId && mine[0].employeeId === actor.employeeId) {
+      this.opts.outbox.focus(msg, mine[0].seriesId ?? mine[0].id);
+    }
+    return { reply: `Coming up:\n${mine.map((r) => this.describe(r, actor, timezone)).join("\n")}` };
   }
 
   private cancel(msg: ReminderText, command: Extract<ReminderCommand, { kind: "cancel" }>, timezone: string): { reply: string } | undefined {
@@ -319,10 +369,13 @@ export class Reminders {
       const toPhone = channel !== "telegram" && handle ? normalizePhone(handle) : null;
       const toTelegramUserId = channel === "telegram" && handle ? telegramUserId(handle) : undefined;
       const receipt = { attempt: item.attempts, deliveryId: item.deliveryId };
-      if (item.kind === "manager_review" && !(await this.opts.messenger.managers(item.companyId))
-          .some((manager) => manager.employeeId === item.employeeId)) {
-        this.settle(item.id, "failed", receipt);
-        return;
+      if (item.kind === "manager_review") {
+        const isManager = (await this.opts.messenger.managers(item.companyId)).some((manager) => manager.employeeId === item.employeeId);
+        if (!this.opts.bookings?.needsReview(item.companyId, item.bookingReviewId)) {
+          this.opts.outbox.cancelClaim(item);
+          return;
+        }
+        if (!isManager) { this.settle(item.id, "failed", receipt); return; }
       }
       if (!toPhone && !toTelegramUserId && !item.conversationId) { this.settle(item.id, "failed", receipt); return; }
       const address = toPhone ? { toPhone } : toTelegramUserId ? { toTelegramUserId } : { toConversation: item.conversationId };

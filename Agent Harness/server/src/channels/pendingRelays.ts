@@ -16,6 +16,7 @@ export interface PendingRelay {
   text: string;
   kind: RelayKind;
   requestId?: number;
+  bookingReviewId?: number;
 }
 
 export interface QueuedRelay extends PendingRelay {
@@ -48,7 +49,8 @@ export class InMemoryPendingRelayStore implements PendingRelayStore {
     const mine = (r: HeldRelay & { companyId: string }) => r.companyId === companyId && r.toEmployeeId === employeeId &&
       (manager || r.kind !== "manager_review");
     const hits = this.rows.filter(mine).slice(0, RELAY_PAGE + 1);
-    return hits.map(({ id, fromName, text, kind, requestId }) => ({ id, fromName, text, kind, ...(requestId ? { requestId } : {}) }));
+    return hits.map(({ id, fromName, text, kind, requestId, bookingReviewId }) =>
+      ({ id, fromName, text, kind, ...(requestId ? { requestId } : {}), ...(bookingReviewId ? { bookingReviewId } : {}) }));
   }
   acknowledge(companyId: string, employeeId: string, ids: number[]): void {
     this.rows = this.rows.filter((r) => r.companyId !== companyId || r.toEmployeeId !== employeeId || !ids.includes(r.id));
@@ -65,8 +67,10 @@ export class SqlitePendingRelayStore implements PendingRelayStore {
 
   record(companyId: string, relay: HeldRelay): void {
     this.db
-      .prepare(`INSERT INTO pending_relays (company_id, to_employee_id, from_name, text, kind, request_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
-      .run(companyId, relay.toEmployeeId, relay.fromName, relay.text, relay.kind, relay.requestId ?? null, this.clock().toISOString());
+      .prepare(`INSERT INTO pending_relays (company_id, to_employee_id, from_name, text, kind, request_id, booking_review_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(companyId, relay.toEmployeeId, relay.fromName, relay.text, relay.kind, relay.requestId ?? null,
+        relay.bookingReviewId ?? null, this.clock().toISOString());
   }
 
   withdrawAnswer(companyId: string, requestId: number): number {
@@ -76,12 +80,16 @@ export class SqlitePendingRelayStore implements PendingRelayStore {
 
   pending(companyId: string, employeeId: string, manager = false): QueuedRelay[] {
     const rows = this.db
-      .prepare(`SELECT id, from_name, text, kind, request_id FROM pending_relays
+      .prepare(`SELECT id, from_name, text, kind, request_id, booking_review_id FROM pending_relays
                 WHERE company_id = ? AND to_employee_id = ? AND delivered_at IS NULL
-                AND (? OR kind <> 'manager_review') ORDER BY id LIMIT ?`)
-      .all(companyId, employeeId, Number(manager), RELAY_PAGE + 1) as
-      { id: number; from_name: string; text: string; kind: RelayKind; request_id: number | null }[];
-    return rows.map((r) => ({ id: r.id, fromName: r.from_name, text: r.text, kind: r.kind, ...(r.request_id ? { requestId: r.request_id } : {}) }));
+                AND (kind <> 'manager_review' OR (? AND EXISTS (
+                  SELECT 1 FROM staff_bookings b WHERE b.company_id = pending_relays.company_id
+                  AND b.id = booking_review_id AND b.status = 'pending' AND b.starts_at > ?
+                ))) ORDER BY id LIMIT ?`)
+      .all(companyId, employeeId, Number(manager), this.clock().getTime(), RELAY_PAGE + 1) as
+      { id: number; from_name: string; text: string; kind: RelayKind; request_id: number | null; booking_review_id: number | null }[];
+    return rows.map((r) => ({ id: r.id, fromName: r.from_name, text: r.text, kind: r.kind,
+      ...(r.request_id ? { requestId: r.request_id } : {}), ...(r.booking_review_id ? { bookingReviewId: r.booking_review_id } : {}) }));
   }
 
   acknowledge(companyId: string, employeeId: string, ids: number[]): void {

@@ -6,7 +6,7 @@
 import { resolveRelativeDate } from "../utility/dateTime";
 import { addDays, dateInTimezone, exactInstant, fromMinutes, timeInTimezone, toMinutes } from "../util/dates";
 import { retractedInstruction } from "../understanding/staffIntent";
-import { nextOccurrence, repeatDays, type ReminderRepeat } from "./repeat";
+import { nextOccurrence, repeatDays, repeatLabel, type ReminderRepeat } from "./repeat";
 
 export type ReminderCommand =
   | { kind: "set"; who: string; what: string; at: Date; date: string; time: string; rest?: string; repeat?: ReminderRepeat }
@@ -153,7 +153,7 @@ function cancelCommand(words: string): ReminderCommand {
   return { kind: "cancel", ...(about ? { words: about } : {}), ...(all ? { all } : {}) };
 }
 
-export type ReminderEdit = { id: number; name?: string; when?: string };
+export type ReminderEdit = { id: number; name?: string; when?: string; cancel?: true };
 
 /** Short references are allowed only on a verified, immediately following private turn. */
 export function reminderEdit(raw: string, previous?: number): ReminderEdit | { reply: string } | undefined {
@@ -166,9 +166,20 @@ export function reminderEdit(raw: string, previous?: number): ReminderEdit | { r
     return /^rename$/i.test(explicit[1]) ? { id: Number(explicit[2]), name: explicit[3] } : { id: Number(explicit[2]), when: explicit[3] };
   }
   if (!previous) return;
+  if (/^(?:cancel|stop|delete|remove)\s+(?:it|that|this|(?:that|the) reminder)$/i.test(text)) {
+    return QUOTE.test(request) ? { reply: HOLD } : { id: previous, cancel: true };
+  }
   const change = /^(?:move|reschedule|make|change|call|rename)\s+(?:it|that|this|(?:that|the) reminder)\s+(?:to\s+|for\s+)?(.+?)(?:\s+instead)?$/i.exec(text);
   if (change && (QUOTE.test(request) || revised(change[1]))) return { reply: HOLD };
   if (change) return /^(?:call|rename)\b/i.test(text) ? { id: previous, name: change[1] } : { id: previous, when: change[1] };
+}
+
+/** A clock-only change preserves the existing local days and time zone. */
+export function moveRecurringClock(raw: string, repeat: ReminderRepeat, now: Date): { at: Date; repeat: ReminderRepeat } | undefined {
+  const clock = raw.replace(/\b([ap])\.m\.(?=\s|$)/gi, "$1m").trim();
+  if (!IS_CLOCK.test(clock)) return;
+  const result = moment([repeatLabel(repeat), clock], now, repeat.timezone);
+  if (result && "at" in result) return { at: result.at, repeat: { ...repeat, time: result.time } };
 }
 
 /** Keep the existing clock for date-only edits, and the existing date for time-only edits. */

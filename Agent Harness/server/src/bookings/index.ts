@@ -131,6 +131,25 @@ export class StaffBookings {
     return row.n;
   }
 
+  needsReview(companyId: string, id?: number): boolean {
+    return id !== undefined && !!this.db.prepare(`SELECT 1 FROM staff_bookings
+      WHERE company_id = ? AND id = ? AND status = 'pending' AND starts_at > ?`)
+      .get(companyId, id, this.opts.clock().getTime());
+  }
+
+  /** Inbox previews carry just lookup IDs and appointment times. */
+  inbox(actor: Actor, upcomingBefore: number, limit: number) {
+    type Entry = { id: number; starts_at: number };
+    const now = this.opts.clock().getTime();
+    const pending = this.db.prepare(`SELECT id, starts_at FROM staff_bookings
+      WHERE company_id = ? AND status = 'pending' AND starts_at > ? AND ${CAN_VIEW}
+      ORDER BY starts_at, id LIMIT ?`).all(actor.companyId, now, ...viewer(actor), limit) as Entry[];
+    const confirmed = actor.employeeId ? this.db.prepare(`SELECT id, starts_at FROM staff_bookings
+      WHERE company_id = ? AND created_employee_id = ? AND status = 'confirmed' AND starts_at >= ? AND starts_at < ?
+      ORDER BY starts_at, id LIMIT ?`).all(actor.companyId, actor.employeeId, now, upcomingBefore, limit) as Entry[] : [];
+    return { pending, confirmed };
+  }
+
   async handle(input: Input, prepare?: () => Promise<QueueBookingNotice>): Promise<{ reply: string } | undefined> {
     const cmd = parseCommand(input.text);
     if (!cmd) return undefined;

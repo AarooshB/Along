@@ -36,6 +36,7 @@ export interface OutboxItem extends OutboxTarget {
   channel: Channel;
   kind: OutboxKind;
   requestId?: number;
+  bookingReviewId?: number;
   /** Stable public number of a repeating reminder. Each occurrence has a separate delivery ID. */
   seriesId?: number;
   repeat?: ReminderRepeat;
@@ -54,6 +55,7 @@ export type NewOutboxItem = OutboxTarget & Pick<OutboxItem, "companyId" | "toNam
   channel: Channel;
   kind?: OutboxKind;
   requestId?: number;
+  bookingReviewId?: number;
   seriesId?: number;
   repeat?: ReminderRepeat;
   sendAt: Date;
@@ -68,6 +70,7 @@ const LEASE_MS = 3 * 60_000;
 interface Row {
   recurrence: string | null; series_id: number | null;
   kind: OutboxKind; channel: Channel; request_id: number | null; delivery_id: string | null; claimed_at: string | null;
+  booking_review_id: number | null;
   id: number; company_id: string; to_employee_id: string | null; to_conversation_id: string | null; to_name: string; text: string;
   send_at: string; status: OutboxStatus; attempts: number; created_by_user_id: string; created_by_employee_id: string | null; created_by_name: string;
 }
@@ -76,6 +79,7 @@ const toItem = (r: Row): OutboxItem => ({
   ...(r.recurrence ? { repeat: JSON.parse(r.recurrence) as ReminderRepeat, seriesId: r.series_id ?? r.id } : {}),
   channel: r.channel, kind: r.kind, ...(r.delivery_id ? { deliveryId: r.delivery_id } : {}),
   ...(r.request_id ? { requestId: r.request_id } : {}),
+  ...(r.booking_review_id ? { bookingReviewId: r.booking_review_id } : {}),
   id: r.id, companyId: r.company_id, toName: r.to_name, text: r.text, sendAt: r.send_at, status: r.status, attempts: r.attempts,
   createdByUserId: r.created_by_user_id, createdByName: r.created_by_name,
   ...(r.to_employee_id ? { employeeId: r.to_employee_id } : {}), ...(r.to_conversation_id ? { conversationId: r.to_conversation_id } : {}),
@@ -89,12 +93,12 @@ export class OutboxStore {
     if (!!item.employeeId === !!item.conversationId) throw new Error("A send needs exactly one recipient or group.");
     this.db.prepare(`INSERT INTO outbox (company_id, to_employee_id, to_conversation_id, to_name, text, send_at,
       created_by_user_id, created_by_employee_id, created_by_name, source_key, created_at, delivery_id, channel, kind, request_id,
-      recurrence, series_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (company_id, source_key) DO NOTHING`)
+      recurrence, series_id, booking_review_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (company_id, source_key) DO NOTHING`)
       .run(item.companyId, item.employeeId ?? null, item.conversationId ?? null, item.toName, item.text, item.sendAt.toISOString(),
         item.createdByUserId, item.createdByEmployeeId ?? null, item.createdByName, item.sourceKey, this.clock().toISOString(),
         randomUUID(), item.channel, item.kind ?? "reminder", item.requestId ?? null,
-        item.repeat ? JSON.stringify(item.repeat) : null, item.seriesId ?? null);
+        item.repeat ? JSON.stringify(item.repeat) : null, item.seriesId ?? null, item.bookingReviewId ?? null);
     return toItem(this.db.prepare(`SELECT * FROM outbox WHERE company_id = ? AND source_key = ?`).get(item.companyId, item.sourceKey) as Row);
   }
 
@@ -196,15 +200,23 @@ export class OutboxStore {
   }
 
   /** A concurrent claim, cancellation or edit invalidates the proposed change. Never modify a delivery in flight. */
-  editReminder(old: OutboxItem, text: string, sendAt: string): boolean {
-    return !!this.db.prepare(`UPDATE outbox SET text = ?, send_at = ?
+  editReminder(old: OutboxItem, text: string, sendAt: string, repeat = old.repeat): boolean {
+    return !!this.db.prepare(`UPDATE outbox SET text = ?, send_at = ?, recurrence = ?
       WHERE company_id = ? AND channel = ? AND id = ? AND kind = 'reminder' AND status = 'scheduled'
-        AND attempts = 0 AND created_by_user_id = ? AND text = ? AND send_at = ?`)
-      .run(text, sendAt, old.companyId, old.channel, old.id, old.createdByUserId, old.text, old.sendAt).changes;
+        AND attempts = 0 AND created_by_user_id = ? AND text = ? AND send_at = ? AND recurrence IS ?`)
+      .run(text, sendAt, repeat ? JSON.stringify(repeat) : null, old.companyId, old.channel, old.id,
+        old.createdByUserId, old.text, old.sendAt, old.repeat ? JSON.stringify(old.repeat) : null).changes;
   }
 
   cancel(companyId: string, id: number): boolean {
     return this.db.prepare(`UPDATE outbox SET status = 'cancelled', settled_at = ? WHERE company_id = ? AND id = ? AND kind = 'reminder' AND status = 'scheduled'`)
       .run(this.clock().toISOString(), companyId, id).changes > 0;
+  }
+
+  /** A derived notification lost its subject before this claim could return to the listener. */
+  cancelClaim(item: OutboxItem): void {
+    this.db.prepare(`UPDATE outbox SET status = 'cancelled', settled_at = ?
+      WHERE company_id = ? AND id = ? AND status = 'sending' AND attempts = ?`)
+      .run(this.clock().toISOString(), item.companyId, item.id, item.attempts);
   }
 }

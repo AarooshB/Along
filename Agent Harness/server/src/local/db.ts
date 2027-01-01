@@ -297,6 +297,15 @@ function migrate(db: DB): void {
   if (!outbox.has("request_id")) db.exec("ALTER TABLE outbox ADD COLUMN request_id INTEGER");
   if (!outbox.has("recurrence")) db.exec("ALTER TABLE outbox ADD COLUMN recurrence TEXT");
   if (!outbox.has("series_id")) db.exec("ALTER TABLE outbox ADD COLUMN series_id INTEGER");
+  // Manager reviews previously carried the booking number only in their generated text.
+  const reviewPrefix = "Booking request #";
+  for (const [table, cols] of [["pending_relays", relayColumns], ["outbox", outbox]] as const) {
+    if (cols.has("booking_review_id")) continue;
+    db.exec(`ALTER TABLE ${table} ADD COLUMN booking_review_id INTEGER`);
+    db.prepare(`UPDATE ${table} SET booking_review_id = CAST(SUBSTR(text, ?) AS INTEGER)
+      WHERE kind = 'manager_review' AND text GLOB ?`)
+      .run(reviewPrefix.length + 1, reviewPrefix + "[1-9]* needs review. Text *");
+  }
   db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS outbox_delivery ON outbox(delivery_id) WHERE delivery_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS outbox_by_channel ON outbox(channel, status, send_at);

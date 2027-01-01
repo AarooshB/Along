@@ -42,8 +42,10 @@ import { parseToolApprovalCommand, resolveToolApproval } from "../harness/approv
 import type { ToolRegistry } from "../harness/toolRegistry";
 import type { DB } from "../local/db";
 import { Actions, taskLabel, type ActionContext } from "../understanding/actions";
+import { Clarifications, type Clarification, type ClarificationTurn } from "../understanding/clarifications";
 import { asksThroughAssistant, saidIn } from "../understanding/grounding";
-import { FINISHED_AND_NOTIFY, isShiftSwap, needsCover } from "../understanding/staffIntent";
+import { FINISHED_AND_NOTIFY, isShiftSwap, needsCover, negatedTask, retractedInstruction } from "../understanding/staffIntent";
+import { explicitTaskPart, groundRequestPart, readOnlyPart, requestParts } from "../understanding/requestParts";
 import { recapPeriod, staffRecap } from "./recap";
 import { toolsForTopic } from "../understanding/topics";
 import type { Act, Interpreter, Topic } from "../understanding/types";
@@ -158,11 +160,13 @@ const groupFor = (msg: Message) => ({ channel: msg.channel, conversationId: msg.
 export class ImessageGateway {
   private readonly groupRouting: GroupRouting;
   private readonly actions: Actions;
+  private readonly clarifications: Clarifications;
   private readonly receipts: ChannelReceipts;
 
   constructor(private readonly opts: ImessageGatewayOptions) {
     this.groupRouting = new GroupRouting(opts.wakeWord ?? "along");
     this.receipts = new ChannelReceipts(opts.db, opts.clock);
+    this.clarifications = new Clarifications(opts.db);
     this.actions = new Actions({
       messenger: opts.messenger, registry: opts.registry, staffTexts: opts.staffTexts, employees: (actor) => opts.employees.listEmployees(contextOf(actor)),
     });
@@ -200,18 +204,22 @@ export class ImessageGateway {
     }
     // What is delivered with this reply is part of the conversation: without it the assistant would say
     // "yes, we're open" right above "we're closed Monday".
-    if (held.length) {
+    const contextRelays = held.filter((row) => row.kind !== "manager_review");
+    if (contextRelays.length) {
       const bosses = (await this.opts.messenger.managers(actor.companyId)).map((m) => first(m));
-      const from = [...new Set(held.filter((r) => r.kind === "said" && bosses.includes(r.fromName)).map((r) => r.fromName))];
+      const from = [...new Set(contextRelays.filter((r) => r.kind === "said" && bosses.includes(r.fromName)).map((r) => r.fromName))];
       const newer = from.map((name) => `\n(${name} is a manager, so this is newer than the stored company details.)`).join("") + "\n(They have seen this, so I don't need to repeat it.)";
       this.opts.harness.sessions.append({ companyId: actor.companyId, userId: actor.userId, sessionId: sessionFor(msg) },
-        [{ role: "user", content: "(My waiting messages were shown to me.)" }, { role: "assistant", content: held.map(renderRelay).join("\n") + newer }]);
+        [{ role: "user", content: "(My waiting messages were shown to me.)" }, { role: "assistant", content: contextRelays.map(renderRelay).join("\n") + newer }]);
     }
+    const thread = { actor, channel: msg.channel, conversationId: msg.conversationId };
+    const clarification: ClarificationTurn | undefined = msg.chatType === "dm"
+      ? { previous: this.clarifications.get(thread, this.opts.clock().getTime(), msg.sentAt) } : undefined;
     let outcome: ImessageOutcome;
     let routed = false;
     try {
       const previous = msg.chatType === "dm" ? this.opts.reminders?.consumeFocus({ actor, channel: msg.channel, conversationId: msg.conversationId }) : undefined;
-      outcome = await this.route(msg, handle, actor, held, previous);
+      outcome = await this.route(msg, handle, actor, held, previous, clarification);
       routed = true;
     } catch (err) {
       // Still include messages from other people when the assistant is unavailable.
@@ -221,11 +229,6 @@ export class ImessageGateway {
     }
     if (outcome.turn?.failed) outcome.reply = this.failureReply(outcome.turn);
     if (msg.chatType === "group" && outcome.turn) this.notifyAssignments(actor, msg, outcome);
-    if (held.length) {
-      // Their own text is answered first, then what others sent. Whatever is being delivered is said only once.
-      outcome.reply = withWaitingMessages(outcome.reply, held);
-      if (waiting.length > held.length) outcome.reply += "\n\nMore messages are waiting. Text “next messages” to read them.";
-    }
     if (msg.channel === "whatsapp") {
       for (const [i, o] of (outcome.outbound ?? []).entries()) await this.noteSent(o.toPhone, o.text, `${msg.messageId}:${i}`);
     }
@@ -234,7 +237,17 @@ export class ImessageGateway {
     let memoryReply = outcome.reply;
     // A provider retry replays even a failed answer. A person trying again sends a new message ID.
     this.opts.db.transaction(() => {
-      if (held.length) this.opts.messenger.shown(actor, held);
+      if (held.length) {
+        // The manager may already have decided the booking in this DM or during the same turn.
+        const current = held.filter((row) => row.kind !== "manager_review" ||
+          this.opts.bookings?.needsReview(actor.companyId, row.bookingReviewId));
+        if (current.length) {
+          outcome.reply = withWaitingMessages(outcome.reply, current);
+          if (waiting.length > held.length) outcome.reply += "\n\nMore messages are waiting. Text “next messages” to read them.";
+        }
+        this.opts.messenger.shown(actor, held);
+      }
+      memoryReply = outcome.reply;
       const due = consumeDue?.();
       if (due?.length) {
         memoryReply = [outcome.reply, ...due.filter(r => !r.private).map(r => r.text)].filter(Boolean).join("\n\n") || null;
@@ -242,6 +255,7 @@ export class ImessageGateway {
         outcome.reply = [outcome.reply, ...extras.map(r => r.text)].filter(Boolean).join("\n\n");
       }
       this.receipts.finish(actor.companyId, key, outcome);
+      if (clarification) this.clarifications.finish(thread, clarification, this.opts.clock().getTime());
     }).immediate();
     // Customer names and confirmation codes belong only in the booking book and the
     // short-lived replay receipt. Never add them to searchable chat or model history.
@@ -332,7 +346,9 @@ export class ImessageGateway {
     }
   }
 
-  private async route(msg: Message, handle: string, actor: Actor, held: PendingRelay[], previous?: number): Promise<ImessageOutcome> {
+  private async route(
+    msg: Message, handle: string, actor: Actor, held: PendingRelay[], previous?: number, clarification?: ClarificationTurn,
+  ): Promise<ImessageOutcome> {
     const sentAt = msg.sentAt ? new Date(msg.sentAt).toISOString() : this.opts.clock().toISOString();
     const sender = { known: true as const, handle, actor };
 
@@ -462,14 +478,16 @@ export class ImessageGateway {
         this.opts.harness.sessions.append({ companyId: actor.companyId, userId: actor.userId, sessionId: sessionFor(msg) },
           [{ role: "user", content: msg.text }, { role: "assistant", content: set.reply }]);
         if (!set.rest) return { reply: set.reply, route: "understood", sender };
-        const other = await this.route({ ...msg, text: set.rest }, handle, actor, held);
+        const restClarification: ClarificationTurn | undefined = clarification ? {} : undefined;
+        const other = await this.route({ ...msg, text: set.rest }, handle, actor, held, undefined, restClarification);
+        if (clarification) clarification.next = restClarification?.next;
         // The reminder is set either way, so a failure in the rest must not read as "nothing happened".
         const reply = [set.reply, other.turn?.failed ? this.failureReply(other.turn) : other.reply].filter(Boolean).join("\n\n");
         return { ...other, reply, ...(other.turn ? { turn: { ...other.turn, failed: false } } : {}) };
       }
     }
-    if (msg.chatType === "dm" && (this.opts.interpreter || DIRECT_ANSWER.test(text)) && (!command || managerDm)) {
-      const understood = await this.understand(msg, actor, sender, sentAt, held);
+    if (msg.chatType === "dm" && (this.opts.interpreter || clarification?.previous || DIRECT_ANSWER.test(text)) && (!command || managerDm)) {
+      const understood = await this.understand(msg, actor, sender, sentAt, held, clarification);
       if ("outcome" in understood) return understood.outcome;
       topic = understood.topic;
     }
@@ -521,7 +539,8 @@ export class ImessageGateway {
         ? `Booking request #${id} needs review. Text “booking #${id}” for details.`
         : `Your booking #${id} was ${action}${action === "moved" ? ` (${status})` : ""}. Text “booking #${id}” for details.`;
       const sent = messenger.deliver(actor.companyId, {
-        toEmployeeId: employee, kind: request ? "manager_review" : "answered", fromName: "Along", text,
+        toEmployeeId: employee, fromName: "Along", text,
+        ...(request ? { kind: "manager_review", bookingReviewId: id } : { kind: "answered" }),
       });
       if (!sent.reached) return unavailable;
       if (sent.outbound) outbound.push(sent.outbound);
@@ -574,6 +593,7 @@ export class ImessageGateway {
    */
   private async understand(
     msg: Message, actor: Actor, sender: ImessageOutcome["sender"], sentAt: string, held: PendingRelay[],
+    clarification?: ClarificationTurn,
   ): Promise<{ outcome: ImessageOutcome } | { topic?: Topic }> {
     const sessionId = sessionFor(msg);
     const finish = (reply: string, extra: Partial<ImessageOutcome> = {}) => {
@@ -605,19 +625,34 @@ export class ImessageGateway {
     }
     const fromSender = recent.filter((m) => m.senderKind === "person").map((m) => m.text);
     const base = { actor, now, sessionId, messageKey: `channel:${receiptKey(msg)}` };
+    const context = {
+      ...base, text: msg.text, earlier: fromSender, timezone, today: dateInTimezone(now, timezone),
+      delivered: held.flatMap((r) => (r.requestId ? [r.requestId] : [])),
+      replies: recent.filter((m) => m.senderKind === "assistant").map((m) => m.text),
+    };
+    if (clarification?.previous) {
+      const resumed = await this.actions.resume(clarification.previous, { ...context, only: true });
+      if (resumed) {
+        clarification.next = resumed.clarification;
+        return finish(resumed.reply, { outbound: resumed.outbound });
+      }
+    }
     const roster = await this.opts.employees.listEmployees(contextOf(actor));
     const { messenger } = this.opts;
     const waiting = messenger.waitingFor(actor);
+    const clauses = requestParts(msg.text);
     const finished = FINISHED_AND_NOTIFY.test(msg.text);
-    const cover = actor.role !== "manager" && needsCover(msg.text);
+    const cover = actor.role !== "manager" && needsCover(msg.text)
+      ? { intent: "ask_person", text: clauses[0], person: "the manager", task: "", due: "", answer: "none", change: "none" } satisfies Act
+      : undefined;
     const answer = waiting.length > 0 && DIRECT_ANSWER.test(msg.text);
     // Only handle explicit decisions when the recipient has already seen a question.
-    const forced: Act | undefined = finished || cover || answer ? {
-      intent: finished ? "change_task" : answer ? "answer_request" : "ask_person",
+    const forced: Act | undefined = finished || answer ? {
+      intent: finished ? "change_task" : "answer_request",
       text: msg.text, person: finished ? "me" : answer ? "" : "the manager",
       task: "", due: "", answer: "none", change: finished ? "done" : "none",
-    } : undefined;
-    const reading = forced ? { topic: "chat" as const, acts: [forced] } : await this.opts.interpreter?.interpret({
+    } : clauses.length === 1 ? cover : undefined;
+    const interpreted = forced ? { topic: "chat" as const, acts: [forced] } : await this.opts.interpreter?.interpret({
       text: msg.text,
       sender: { name: first(actor), level: levelOf(actor) },
       managers: (await messenger.managers(actor.companyId)).map((m) => first(m)),
@@ -627,6 +662,11 @@ export class ImessageGateway {
       askedBySender: messenger.askedBy(actor).slice(-3).map((r) => ({ to: r.toName, text: r.text, status: r.decision ?? "no answer yet" })),
       tasks: (await this.actions.openTasks(base)).map((t) => ({ id: t.id, title: t.title, assignee: t.assignee })),
     });
+    // A clear request for shift coverage can be handled without sending the manager the rest of the text.
+    const reading = cover && !forced ? {
+      topic: interpreted?.topic ?? "chat" as const,
+      acts: [cover, ...(interpreted?.acts ?? []).filter((a) => groundRequestPart(a, clauses) !== cover.text)],
+    } : interpreted;
     if (!reading) return {};
     this.log(`imessage understood: ${reading.acts.map((a) => a.intent).join(" + ")} (${reading.topic})`);
 
@@ -643,29 +683,41 @@ export class ImessageGateway {
     const unique = new Map((fresh.length ? fresh : reading.acts).map((a) => [
       JSON.stringify([a.intent, a.person, a.text, a.answer, a.task, a.change, a.due]), a,
     ]));
-    const acts = [...unique.values()].map((a): Act => (a.intent === "availability" && (actor.role === "manager" || QUESTION.test(msg.text)) ? { ...a, intent: "other" } : a));
+    const acts = [...unique.values()];
 
-    const ctx: ActionContext = {
-      ...base, text: msg.text, earlier: fromSender, timezone, today: dateInTimezone(now, timezone), only: acts.length === 1, delivered: held.flatMap((r) => (r.requestId ? [r.requestId] : [])), topic: reading.topic,
-      replies: recent.filter((m) => m.senderKind === "assistant").map((m) => m.text),
-    };
+    const ctx: ActionContext = { ...context, only: acts.length === 1 && clauses.length === 1, topic: reading.topic };
     const replies: string[] = [];
     const outbound: Outbound[] = [];
+    const followUps: Clarification[] = [];
     const forAgent: string[] = [];
+    const needsRepeat = new Set<string>();
+    const covered = new Set<string>();
+    // An independent clause can narrow a task without dropping a message-wide veto or condition.
+    const scopedWrites = !negatedTask(msg.text) && !retractedInstruction(msg.text)
+      && !/(?:^|[.!?;,\n])\s*(?:if|unless|once|provided|subject to)\b/i.test(msg.text);
     let agentTopic = reading.topic;
     let staffText: ImessageOutcome["staffText"];
     let absorbed = false;
     let capturedAvailability = false;
-    for (const [index, act] of acts.entries()) {
+    const defer = (part: string, grounded?: string) => {
+      if (part && (!grounded || readOnlyPart(grounded))) forAgent.push(part);
+      else if (grounded || clauses.length === 1) needsRepeat.add(grounded ?? "");
+    };
+    for (const [index, rawAct] of acts.entries()) {
+      const grounded = groundRequestPart(rawAct, clauses);
+      const act: Act = rawAct.intent === "availability" && (actor.role === "manager" || QUESTION.test(grounded ?? msg.text))
+        ? { ...rawAct, intent: "other" } : rawAct;
       // "can maya take it" was already turned into a question for the manager.
-      if (absorbed && ["pass_message", "ask_person"].includes(act.intent)) continue;
-      const part = act.text && saidIn(act.text, msg.text) ? act.text : "";
+      if (absorbed && !grounded && ["pass_message", "ask_person"].includes(act.intent)) continue;
+      if (grounded) covered.add(grounded);
+      const part = grounded ?? (act.text && saidIn(act.text, msg.text) ? act.text : "");
       if (act.intent === "availability") {
         // One provider message has one inbox row. Read its complete availability once,
         // even if the interpreter split the same statement into multiple actions.
         if (capturedAvailability) continue;
         capturedAvailability = true;
-        const statement = acts.some((a) => a.intent !== "availability") ? staffAvailabilityPart(msg.text, part, taskInstruction) : msg.text;
+        const mixed = clauses.length > 1 || acts.some((a) => a.intent !== "availability");
+        const statement = mixed ? grounded ?? staffAvailabilityPart(msg.text, part, taskInstruction) : msg.text;
         if (!statement) {
           replies.push("Please send your availability in a separate text so I can keep the dates and hours together.");
           continue;
@@ -674,25 +726,35 @@ export class ImessageGateway {
         if (captured) {
           staffText = captured.staffText;
           replies.push(acknowledgement(actor, captured.reading));
-        } else forAgent.push(part);
+        } else defer(part, grounded);
         continue;
       }
-      const result = await this.actions.run(act, ctx, index);
-      if (!result.handled) { forAgent.push(part); agentTopic = result.topic ?? agentTopic; continue; }
+      const local = grounded && ((scopedWrites && explicitTaskPart(act.intent, grounded)) || rawAct === cover ||
+        act.intent === "list_tasks" || act.intent === "other" && readOnlyPart(grounded));
+      const result = await this.actions.run(act, local ? { ...ctx, text: grounded, only: true, earlier: [] } : ctx, index);
+      if (!result.handled) {
+        defer(part, grounded);
+        agentTopic = result.topic ?? agentTopic;
+        continue;
+      }
       absorbed ||= !!result.absorbs;
+      if (result.clarification) followUps.push(result.clarification);
       // "Nothing new" next to something new would contradict it.
       // Two readings of one request say the same thing: once is enough.
       const repeats = replies.some((r) => r.includes(result.reply));
       if (!repeats && (!held.length || !result.reply.startsWith("Nothing new"))) replies.push(result.reply);
       outbound.push(...(result.outbound ?? []));
     }
-    if (!replies.length && forAgent.length) return { topic: agentTopic };
-    const rest = [...new Set(forAgent.filter(Boolean))].join("\n");
+    if (clauses.length > 1) for (const clause of clauses.filter((part) => !covered.has(part))) defer(clause, clause);
+    if (clarification && followUps.length === 1) clarification.next = followUps[0];
+    if (!replies.length && (forAgent.length || needsRepeat.size)) return { topic: agentTopic };
+    const rest = [...new Set(forAgent)].join("\n");
+    if (needsRepeat.size) replies.push("I couldn’t finish the other part. Could you send it on its own?");
     if (!rest) return finish(replies.join("\n\n"), { staffText, outbound });
     // The agent gets only the part that is still open, so it can't redo what is already done.
     const turn = await this.agentTurn(actor, msg, rest, agentTopic, true);
     const reply = [...replies, turn.failed ? this.failureReply(turn) : turn.reply].join("\n\n");
-    return { outcome: { reply, route: "agent", sender, staffText, turn: { ...turn, failed: false }, attachments: turnAttachments(turn), outbound: [...outbound, ...turnRelays(turn)] } };
+    return finish(reply, { route: "agent", staffText, turn: { ...turn, failed: false }, attachments: turnAttachments(turn), outbound: [...outbound, ...turnRelays(turn)] });
   }
 
   private failureReply(turn: AgentTurnResult): string {
@@ -713,6 +775,7 @@ export class ImessageGateway {
       ...(allowedTools ? { allowedTools } : {}),
       text,
       messageId: `channel:${receiptKey(msg)}`,
+      ...(partial ? { saveTurn: () => {} } : {}),
     });
   }
 

@@ -100,6 +100,25 @@ export class RequestStore {
     ).run(this.clock().toISOString(), decision, answer, companyId, id, by, decision).changes === 1;
   }
 
+  getFor(companyId: string, employeeId: string, id: number): PersonRequest | undefined {
+    const row = this.db.prepare(`SELECT * FROM person_requests WHERE company_id = ? AND id = ?
+      AND (from_employee_id = ? OR (to_employee_id = ? AND seen_at IS NOT NULL))`)
+      .get(companyId, id, employeeId, employeeId) as Row | undefined;
+    return row ? toRequest(row) : undefined;
+  }
+
+  /** Bounded private previews, with no question text or reason for time off. */
+  inbox(companyId: string, employeeId: string, limit: number) {
+    type Entry = { id: number; seen_at: string | null };
+    const received = this.db.prepare(`SELECT id, seen_at FROM person_requests
+      WHERE company_id = ? AND to_employee_id = ? AND seen_at IS NOT NULL AND answered_at IS NULL
+      ORDER BY id LIMIT ?`).all(companyId, employeeId, limit) as Entry[];
+    const sent = this.db.prepare(`SELECT id, seen_at FROM person_requests
+      WHERE company_id = ? AND from_employee_id = ? AND to_employee_id <> ? AND answered_at IS NULL
+      ORDER BY id LIMIT ?`).all(companyId, employeeId, employeeId, limit) as Entry[];
+    return { received, sent };
+  }
+
   /** Open requests remain actionable until settled. Bound only the history of past decisions. */
   forPerson(companyId: string, employeeId: string, days = 21): PersonRequest[] {
     const since = new Date(this.clock().getTime() - days * 86_400_000).toISOString();

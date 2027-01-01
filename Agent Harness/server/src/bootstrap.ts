@@ -224,12 +224,19 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
   for (const name of config.external.disabledTools) registry.unregister(name);
 
   const identities = services.identities.resolvePhone ? services.identities : local.directory;
+  const bookings = overrides.managerOnly ? undefined : new StaffBookings({
+    db, clock,
+    // A missing company zone must not silently reserve a customer slot in the server default zone.
+    timezoneOf: async (companyId) => (await services.companyProfile.getCompanyProfile({
+      companyId, actor: { userId: "system", role: "manager" },
+    }))?.timezone ?? "",
+  });
   const reminders = !overrides.managerOnly
     ? new Reminders({
         outbox: new OutboxStore(db, clock), messenger, clock, timezoneOf, replyOnly: config.imessage.relay !== "instant",
-        identities,
+        identities, bookings,
         briefings: new WorkBriefings({
-          registry, messenger, clock, tickets: services.tickets,
+          registry, messenger, clock, tickets: services.tickets, bookings,
           sources: new SourceChecks({ registry, clock, employees: services.employees, business }),
         }),
       })
@@ -298,13 +305,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     memory,
     messenger,
     reminders,
-    bookings: overrides.managerOnly ? undefined : new StaffBookings({
-      db, clock,
-      // A missing company zone must not silently reserve a customer slot in the server default zone.
-      timezoneOf: async (companyId) => (await services.companyProfile.getCompanyProfile({
-        companyId, actor: { userId: "system", role: "manager" },
-      }))?.timezone ?? "",
-    }),
+    bookings,
     registry,
     db,
     interpreter: overrides.interpreter !== undefined ? overrides.interpreter ?? undefined

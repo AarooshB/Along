@@ -13,11 +13,15 @@ import { reviewAvailabilityUpdates } from "../scheduling/intake/staffHistory";
 import type { Actor, Employee, ScheduleDraft, Ticket } from "../contracts";
 import type { ToolRegistry } from "../harness/toolRegistry";
 import type { ToolContext } from "../harness/types";
-import { groundedShare, stems, timesMentioned } from "../tools/common";
+import { groundedShare, stems } from "../tools/common";
 import { addDays, WEEKDAYS, weekdayOf } from "../util/dates";
 import { resolveRelativeDate } from "../utility/dateTime";
 import { datesIn, decisionIn, implicitLeaveRequest, needsDecisionClarification, relayTextFor, saidIn, wordsToPass } from "./grounding";
-import { coverageQuestion, FINISHED_AND_NOTIFY, needsCover, negatedTask, referencesExistingTask, safeCompletion, unrelatedDecision } from "./staffIntent";
+import { coverageQuestion, FINISHED_AND_NOTIFY, needsCover, negatedTask, referencesExistingTask, retractedInstruction, safeCompletion, unrelatedDecision } from "./staffIntent";
+import { isSimpleAcknowledgement } from "../harness/toolSelection";
+import type { Clarification } from "./clarifications";
+import { statesAvailability } from "./requestParts";
+import { deadlineReply, requestedDeadline } from "./taskDeadline";
 import { NOT_ON_TEAM } from "./interpret";
 import type { Act, Topic } from "./types";
 
@@ -42,10 +46,12 @@ export interface ActionContext {
 }
 
 /** `handled: false` hands this part of the text to the agent. */
-export type ActionResult = { handled: true; reply: string; outbound?: Outbound[]; absorbs?: boolean } | { handled: false; topic?: Topic };
+type HandledAction = { handled: true; reply: string; outbound?: Outbound[]; absorbs?: boolean; clarification?: Clarification };
+export type ActionResult = HandledAction | { handled: false; topic?: Topic };
 
-const reply = (text: string, ...outbound: (Outbound | undefined)[]): ActionResult =>
+const reply = (text: string, ...outbound: (Outbound | undefined)[]): HandledAction =>
   ({ handled: true, reply: text, outbound: outbound.filter((o): o is Outbound => !!o) });
+const clarify = (text: string, clarification: Clarification): HandledAction => ({ ...reply(text), clarification });
 const AGENT: ActionResult = { handled: false };
 const MESSAGING_RESTRICTED = reply("I can't send staff messages here under your current permissions. I didn't send anything.");
 const isSelf = (who: string) => !who.trim() || /^(?:me|myself|i|self)$/i.test(who.trim());
@@ -78,12 +84,75 @@ const CAME_FROM = /(?:^|\n)(?:Reminder from ([\p{L}'-]+):|([\p{L}'-]+) (?:says|a
 const TELLING = /\b(?:tell|let|text|message|remind|inform|ask)\b/i;
 const WHEN_CAN = /\b(?:when|what (?:days?|hours|times?))\s+(?:(?:can|could)\b.{0,30}\bwork|(?:is|are|am)\b.{0,30}\b(?:free|available))\b|\bavailability\b/i;
 const WHO_OFF = /\b(?:who(?:['’]?s|\s+is|\s+has|\s+all)?|any(?:one|body)|is|does|has|when(?:['’]?s| is)?)\b.{0,40}\b(?:off|on (?:vacation|leave|pto))\b/i;
+const CANCEL_CLARIFICATION = /^(?:(?:actually|wait|sorry)[\s,]+)*(?:no(?:[, ]+thanks)?|nevermind|never mind|nvm|cancel(?: (?:it|that|this|the request))?|scratch (?:it|that|this)|(?:don['’]?t|do not) (?:send|change|rename)(?: (?:it|that|this))?)[\s.!]*$/i;
+const SEND_CONFIRMED = /^(?:yes|yep|yeah|sure|send it|go ahead|yes,? (?:please|send it))[\s.!]*$/i;
+const MESSAGE_START = /^(?:(?:hey|hi|ok(?:ay)?|please|pls|can you|could you|would you)[\s,]+)*(?:tell|text|message|notify|inform|let)(?:\s+|$)/i;
+const RENAME_REQUEST = /\b(?:rename|(?:call|name)\s+(?:it|that|this|task|#)|(?:change|new) (?:the )?(?:title|name))\b/i;
+const DUE_REQUEST = /\b(?:due|deadline|move|reschedule|postpone|push (?:it|that|this|back|out))\b/i;
+const NEW_REQUEST = /^(?:(?:hey|hi|ok(?:ay)?|actually|instead|and|also|please|pls)[\s,.]+)*(?:\/\w+|(?:who|what|when|where|why|how|can|could|would|should|do|does|did|is|are|am)\b|(?:my|our)\s+(?:tasks?|schedule|day|shifts?|messages?|bookings?|reminders?)\b|(?:show|list|check|read)\s+(?:me\s+)?(?:my|our|the|all)\s+(?:tasks?|schedule|shifts?|messages?|bookings?|reminders?|hours|files?|email|inbox)\b|(?:add|create|make|start|stop|draft|write|generate|move|rename|reopen|mark|assign|close|complete|finish|approve)\b.{0,35}(?:#\s*\d+|\b(?:tasks?|tickets?|reminders?|briefings?|bookings?|shifts?|schedules?|emails?|documents?|spreadsheets?)\b)|(?:ask|tell|text|message|notify|inform|remind|book|reschedule|send)\b)/i;
 
 export class Actions {
   constructor(private readonly deps: { messenger: PeopleMessenger; registry: ToolRegistry; staffTexts?: StaffTextStore; employees?: (actor: Actor) => Promise<Employee[]> }) {}
 
   private mayMessage(ctx: ActionContext): boolean {
     return this.deps.registry.allowsWithoutApproval("message_person", ctx.actor, ctx.sessionId);
+  }
+
+  /** Resume only the exact slot the previous reply asked for. An unmarked message body needs confirmation. */
+  async resume(pending: Clarification, ctx: ActionContext): Promise<HandledAction | undefined> {
+    const text = ctx.text.trim();
+    if (CANCEL_CLARIFICATION.test(text)) return reply("Okay, I dropped that request.");
+
+    if (pending.kind === "relay_recipient") {
+      const target = text.replace(/^(?:(?:send (?:it|that) to|tell|to)\s+)/i, "")
+        .replace(/^@|[.!]+$|,?\s+(?:please|pls)$/gi, "").trim();
+      // Resolve a whole name as written, never a name merely mentioned in a sentence.
+      if (!/^[\p{L}][\p{L}'’\p{M}-]*(?:\s+[\p{L}][\p{L}'’\p{M}-]*){0,4}$/u.test(target)) return;
+      const people = await this.deps.messenger.team(ctx.actor);
+      const named = people.filter((p) => [p.fullName, firstName(p.fullName)].some((n) => n.toLowerCase() === target.toLowerCase()));
+      if (!named.length && !/^(?:the|my|our) (?:manager|boss|owner)$/i.test(target)) return;
+      if (!this.mayMessage(ctx)) return MESSAGING_RESTRICTED;
+      const who = await this.person(target, ctx);
+      if ("ask" in who) return clarify(who.ask, pending);
+      if (pending.body) return this.resumedRelay(who.person, pending.body, ctx);
+      return clarify(`What should I tell ${who.person.name}?`, { kind: "relay_body", recipientId: who.person.employeeId });
+    }
+    if (pending.kind === "relay_body" || pending.kind === "relay_confirm") {
+      const explicit = /^(?:say\s*[,:]?\s+|the message is\s*[:,]?\s*|message\s*:\s*)(\S[\s\S]*)$/i.exec(text)?.[1]
+        ?? /^(?:"([^"]+)"|“([^”]+)”)$/u.exec(text)?.slice(1).find(Boolean);
+      const confirmed = SEND_CONFIRMED.test(text);
+      if (pending.kind === "relay_confirm" && !confirmed && !explicit) return;
+      if (!explicit && !confirmed && (NEW_REQUEST.test(text) || statesAvailability(text) || PROBLEM.test(text) || isSimpleAcknowledgement(text) || /[?\n]/.test(text))) return;
+      if (pending.kind === "relay_body" && confirmed && !explicit) return;
+      if (!this.mayMessage(ctx)) return MESSAGING_RESTRICTED;
+      const to = (await this.deps.messenger.team(ctx.actor)).find((p) => p.employeeId === pending.recipientId);
+      if (!to || to.employeeId === ctx.actor.employeeId) return reply("I couldn’t verify that teammate. Who should I tell?");
+      if (explicit) return this.resumedRelay(to, explicit, ctx);
+      if (pending.kind === "relay_confirm") return this.resumedRelay(to, pending.body, ctx);
+      if (text.length > 1000 || retractedInstruction(text)) return;
+      return clarify(`Tell ${to.name} “${text}”? Reply yes to send it.`, { kind: "relay_confirm", recipientId: to.employeeId, body: text });
+    }
+
+    const explicitTitle = /^(?:(?:call it|rename it to|the new (?:name|title) is)\s+)(.+)$/i.exec(text)?.[1]
+      ?? /^(?:"([^"]+)"|“([^”]+)”)$/u.exec(text)?.slice(1).find(Boolean);
+    const title = (explicitTitle ?? text).replace(/^["“]|["”.!]+$/g, "").trim();
+    const due = pending.kind === "task_deadline" ? deadlineReply(text, ctx.today) : undefined;
+    const rename = pending.kind === "task_rename" && title.length >= 3 && title.length <= 120 && !/[?\n]/.test(text)
+      && (explicitTitle || (!isSimpleAcknowledgement(text) && !NEW_REQUEST.test(text) && !statesAvailability(text) &&
+        !PROBLEM.test(text) && !negatedTask(text) && !/^(?:yep|yeah|yes|no|sure|go ahead)[\s.!]*$/i.test(text)));
+    if (!rename && !due?.date && !due?.time) return;
+    if (due?.time && !due.date && pending.kind === "task_deadline" && pending.date) due.date = pending.date;
+    const act: Act = {
+      intent: "change_task", person: "", text: rename ? title : text, answer: "none",
+      task: "", change: rename ? "rename" : "due", due: text,
+    };
+    const result = await this.changeTask(act, ctx, 0, { ticketId: pending.ticketId, title: rename ? title : undefined, due });
+    return result.handled ? result : undefined;
+  }
+
+  private async resumedRelay(to: Person, body: string, ctx: ActionContext): Promise<HandledAction> {
+    const sent = await this.deps.messenger.say(ctx.actor, to, body);
+    return reply(sent.reply, sent.outbound);
   }
 
   async run(act: Act, ctx: ActionContext, index: number): Promise<ActionResult> {
@@ -275,13 +344,30 @@ export class Actions {
       const due = /\b(?:by\s+|on\s+|before\s+)?((?:today|tonight|tomorrow|tmrw|tmr|(?:next\s+|this\s+)?(?:mon|tues|wednes|thurs|fri|satur|sun)day)(?:\s+(?:morning|afternoon|evening|night))?(?:\s+(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm))?)\W*$/i.exec(job);
       return this.createTask({ ...act, task: due ? job.slice(0, due.index).trim() : job, due: due?.[1] ?? "" }, ctx, 0);
     }
-    if (!act.person) return reply("Who should I tell?");
+    if (!act.person) {
+      const command = MESSAGE_START.exec(ctx.text);
+      const rest = command && ctx.text.slice(command[0].length).trim();
+      const missing = rest !== null && /^\s*(?:(?:someone|somebody|a teammate)(?:\s+know)?(?:[\s,:]+(?:that\s+)?([\s\S]+))?)?[.!]*$/i.exec(rest);
+      if (ctx.only && missing && !retractedInstruction(ctx.text)) {
+        return clarify("Who should I tell?", { kind: "relay_recipient", body: missing[1]?.trim() ?? "" });
+      }
+      return reply("Who should I tell?");
+    }
     if (/\be-?mail\b/i.test(ctx.text) && !(await this.namedIn(ctx)).length) return { handled: false, topic: "email" };
     if (EVERYONE.test(act.person)) return this.tellEveryone(act, ctx);
     const who = await this.person(act.person, ctx);
     if ("ask" in who) return reply(who.ask);
     const source = await this.relaySource(ctx, who.person);
-    if (!source) return reply("I haven't sent a message. Who should I tell, and what should I say?");
+    if (!source) {
+      const target = MESSAGE_START.test(ctx.text)
+        ? ctx.text.replace(MESSAGE_START, "").replace(/^@|\s+know[.!?]*$|[.!?]+$/gi, "").trim()
+        : "";
+      const names = [who.person.name, who.person.fullName, act.person].map((name) => name.toLowerCase());
+      if (ctx.only && names.includes(target.toLowerCase()) && !retractedInstruction(ctx.text)) {
+        return clarify(`What should I tell ${who.person.name}?`, { kind: "relay_body", recipientId: who.person.employeeId });
+      }
+      return reply("I haven't sent a message. Who should I tell, and what should I say?");
+    }
     // A small model can classify “ask Priya if she can” as a one-way message. Keep the
     // question and its reply thread, including the link to the earlier shift request.
     if (/^(?:(?:hey|hi|ok|please|pls|can you|could you|would you|can u)[,\s]+)*ask\s+/i.test(source)) {
@@ -580,12 +666,13 @@ export class Actions {
     if (title.length < 3 || !stems(title).size && !saidIn(title, said) || NOT_A_TITLE.test(title) || groundedShare(title, said) < 0.75) {
       return reply(`Sure. What should I call ${name === "you" ? "the task" : `${name}'s task`}?`);
     }
-    const due = this.due(act, said, ctx.today);
+    const due = requestedDeadline(act.due, said, ctx.text, ctx.today);
+    const dueDate = due.date ?? (due.time ? ctx.today : undefined);
     // "It's due tomorrow" right after "add X" completes X. It isn't a second X.
     const same = (await this.tickets(ctx)).find((t) => t.status !== "done" && t.assigneeEmployeeId === assignee && t.title.toLowerCase() === title.toLowerCase());
-    if (same && due.date && !same.dueDate) return this.changeTask({ ...act, change: "due", task: title }, { ...ctx, text: `${ctx.text} #${same.id}` }, index);
+    if (same && dueDate && !same.dueDate) return this.changeTask({ ...act, change: "due", task: title }, ctx, index, { ticketId: same.id, due });
     const result = await this.deps.registry.execute("create_ticket", {
-      title, assignee, ...(due.date ? { dueDate: due.date } : {}), ...(due.time ? { dueTime: due.time } : {}),
+      title, assignee, ...(dueDate ? { dueDate } : {}), ...(due.time ? { dueTime: due.time } : {}),
     }, this.toolContext(ctx, `create${index}`));
     if (!result.ok) {
       if (result.errorType === "permission_denied") {
@@ -606,7 +693,7 @@ export class Actions {
     }
     const { ticket, deduplicated } = result.output as { ticket: Ticket; deduplicated: boolean };
     if (deduplicated) return reply(`That one's already on the list: ${taskLabel(ticket, ctx.today)}.`);
-    const note = act.due && !due.date ? " I didn't catch when it's due. When should it be done?" : "";
+    const note = act.due && !dueDate ? " I didn't catch when it's due. When should it be done?" : "";
     const told = name !== "you" && ticket.assigneeEmployeeId && this.mayMessage(ctx)
       ? this.deps.messenger.deliver(ctx.actor.companyId, {
           toEmployeeId: ticket.assigneeEmployeeId, toName: name, fromName: firstName(ctx.actor.displayName), kind: "answered",
@@ -614,16 +701,20 @@ export class Actions {
         })
       : undefined;
     const warning = told?.reached === false ? " " + this.deps.messenger.unavailable(name) : "";
-    return reply(`Added ${name === "you" ? "" : `for ${name}: `}${taskLabel(ticket, ctx.today)}.${note}${warning}`, told?.outbound);
+    const added = reply(`Added ${name === "you" ? "" : `for ${name}: `}${taskLabel(ticket, ctx.today)}.${note}${warning}`, told?.outbound);
+    return note ? { ...added, clarification: { kind: "task_deadline", ticketId: ticket.id } } : added;
   }
 
-  private async changeTask(act: Act, ctx: ActionContext, index: number): Promise<ActionResult> {
-    if (negatedTask(ctx.text)) return reply("I haven't changed any tasks.");
+  private async changeTask(
+    act: Act, ctx: ActionContext, index: number,
+    continuation?: { ticketId: number; title?: string; due?: { date?: string; time?: string } },
+  ): Promise<ActionResult> {
+    if (negatedTask(continuation?.title !== undefined ? continuation.title : ctx.text)) return reply("I haven't changed any tasks.");
     const numbers = [...ctx.text.matchAll(/#\s*(\d+)|\b(?:task|ticket|number)\s+(\d+)\b/gi)].map((m) => m[1] ?? m[2]);
     if (new Set(numbers).size > 1) return reply("Which task should I change? Please send one number at a time.");
     const pool = act.change === "reopen" ? await this.ticketPage(ctx, 100, "done")
       : (await this.tickets(ctx)).filter((t) => t.status !== "done");
-    const picked = this.pickTask(act, pool, ctx);
+    const picked = continuation ? pool.find((t) => t.id === continuation.ticketId) ?? "none" : this.pickTask(act, pool, ctx);
     if (picked === "none") return reply("I don't see a matching open task. Which one do you mean?");
     if (Array.isArray(picked)) return reply(`Which one: ${picked.slice(0, 5).map((t) => `#${t.id} ${t.title}`).join(", ")}?`);
 
@@ -641,20 +732,37 @@ export class Actions {
         change.status = "done";
         break;
       }
-      case "start": change.status = "in_progress"; break;
-      case "reopen": change.status = "open"; break;
+      case "start":
+        if (!/\b(?:start(?:ed|ing)?|in progress|working on|began|begin|picked up)\b/i.test(ctx.text)) return reply(`Should I mark #${picked.id} as started?`);
+        change.status = "in_progress";
+        break;
+      case "reopen":
+        if (!/\b(?:reopen|open again|still (?:open|unfinished|incomplete)|not (?:done|finished|complete)(?: after all)?)\b/i.test(ctx.text)) return reply(`Should I reopen #${picked.id}?`);
+        change.status = "open";
+        break;
       case "rename": {
-        const title = (act.text || ctx.text).replace(/^\W*(?:(?:actually|please|pls|no|ok)\W+)*(?:(?:re)?name|call|change)\b.*?\b(?:it|that|this|name|title|\d+)(?:\s+to)?\s+/i, "")
+        const title = continuation?.title ?? (act.text || ctx.text).replace(/^\W*(?:(?:actually|please|pls|no|ok)\W+)*(?:(?:re)?name|call|change)\b.*?\b(?:it|that|this|name|title|\d+)(?:\s+to)?\s+/i, "")
           .replace(/\s+(?:instead|please|pls)\W*$/i, "").replace(/^["'“]+|["'”.]+$/g, "").trim();
-        if (title.length < 3 || title === ctx.text.trim() || !saidIn(title, ctx.text)) return reply(`What should I call #${picked.id} instead?`);
+        if (title.length < 3 || (!continuation && title === ctx.text.trim()) || !saidIn(title, ctx.text)
+            || (!continuation && /^rename\s+(?:(?:task|ticket)\s+)?#?\s*\d+\b/i.test(title))) {
+          const question = `What should I call #${picked.id} instead?`;
+          return RENAME_REQUEST.test(ctx.text) ? clarify(question, { kind: "task_rename", ticketId: picked.id }) : reply(question);
+        }
         change.title = title;
         break;
       }
       case "due": {
-        const due = this.due(act, ctx.text, ctx.today);
-        if (!due.date && !due.time) return reply(`When should #${picked.id} ${picked.title} be due?`);
+        const due = continuation?.due ?? requestedDeadline(act.due, ctx.text, ctx.text, ctx.today);
+        if (!due.date && !due.time) {
+          const question = `When should #${picked.id} ${picked.title} be due?`;
+          const dates = datesIn(ctx.text, ctx.today);
+          return DUE_REQUEST.test(ctx.text) ? clarify(question, { kind: "task_deadline", ticketId: picked.id, date: dates.length === 1 ? dates[0] : undefined }) : reply(question);
+        }
         if (due.date) change.dueDate = due.date;
-        if (due.time) change.dueTime = due.time;
+        if (due.time) {
+          change.dueTime = due.time;
+          if (!due.date && !picked.dueDate) change.dueDate = ctx.today;
+        }
         break;
       }
       case "assign": {
@@ -799,14 +907,6 @@ export class Actions {
     return own.length === 1 ? own[0] : own.length ? own : pool.length === 1 ? pool[0] : pool;
   }
 
-  private due(act: Act, said: string, today: string): { date?: string; time?: string } {
-    if (!act.due || !saidIn(act.due, said)) return {};
-    const date = resolveRelativeDate(act.due, today)?.date ?? datesIn(act.due, today)[0];
-    const clock = /\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b|\b\d{1,2}:\d{2}\b|\bnoon\b|\bmidnight\b/i.exec(act.due)?.[0];
-    const times = clock ? [...timesMentioned(clock)] : [];
-    // "5pm" with no day means today. A bare "5:30" is left out when it could be morning or evening.
-    return { ...(date ? { date } : times.length === 1 ? { date: today } : {}), ...(times.length === 1 ? { time: times[0] } : {}) };
-  }
 }
 
 /** "if I can take Friday off" → "Can I take Friday off?", so the other person reads a question. */

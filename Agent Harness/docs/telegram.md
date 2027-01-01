@@ -59,12 +59,14 @@ For ordinary ambient mode, try `lol see you there` (silence) then `what time do 
 
 ## Private checks and uploads
 
-Each person can opt in by DM and choose a time in the company's time zone. Send `my reminders` to see scheduled checks. Use `cancel reminder 3` with the reminder number to stop one. In reply-only iMessage mode a due check waits for the next DM.
+Each person can opt in by DM and choose a time in the company's time zone. Send `my reminders` to see scheduled checks. Use `move reminder 3 to 8:30am` to change the time of a private check or `cancel reminder 3` to stop it. Use the reminder number from your list. In reply-only iMessage mode a due check waits for the next DM.
 
 | Send in a DM | Result |
 | --- | --- |
+| `my work inbox` | A one-time checklist of your open task IDs and deadlines, questions to answer, replies you're waiting for, and booking requests. Managers see company booking requests they can review. Staff see their own requests. The preview uses IDs and times. Open an item with `my task #12`, `question #3` or `booking #5`. |
+| `my inbox every weekday at 9am` | Opt in to a fresh private checklist. The assistant rereads the records and your permissions each time. |
 | `my day` | A one-time briefing with up to eight active assignments grouped by deadline, plus unanswered-question counts when available. |
-| `send me a daily briefing at 8:15am` | A fresh private briefing each morning. Use `my tasks every weekday at 9am` for workdays. |
+| `send me a daily briefing at 8:15am` | A fresh private task briefing each morning. You can also say `I want a short morning briefing every weekday at 8am`. |
 | `remind me about task #7 every weekday at 9am` | Checks the current assignment and title at delivery. Stops at the next check if the task is finished, reassigned, deleted or no longer readable. |
 | `check Maya's tasks every Monday at 10am` | A lead or manager can check a teammate's permitted assignments. Omit the schedule to check once. |
 | `check for new files every day at 11am` | Managers see the count and up to five new filenames in the company workspace. A one-time check covers 24 hours. External inboxes and folders are outside this check. |

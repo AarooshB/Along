@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { SpectrumCloudError } from "spectrum-ts";
+import { readConfig } from "../src/config.ts";
 import { InteractionEngine } from "../src/engine.ts";
+import { type HarnessOutbox, type OutboxMessage, TurnPendingError } from "../src/harness.ts";
 import type { IncomingMessage, SendResult } from "../src/messaging.ts";
 import { normalizePhotonMessage, PhotonMessagingProvider, type PhotonEvent } from "../src/photon.ts";
 import { ConversationStore } from "../src/store.ts";
@@ -307,26 +312,174 @@ test("fails promptly on invalid Stable credentials with a safe diagnostic", asyn
   assert.equal(attempts, 1);
 });
 
-test("gives each inbound a sendTo that reaches another person through the connection", async () => {
+test("a relay to an allowed person uses their DM, never the group they last texted in", async () => {
   const relayed: Array<[string, string]> = [];
-  const connection = {
-    ...mockStream([photonEvent()]).connection,
-    sendTo: async (handle: string, text: string) => { relayed.push([handle, text]); return "accepted" as const; },
+  const sentTo = (name: string): PhotonEvent[0]["send"] => async (text) => {
+    relayed.push([name, text]);
+    return { id: "ok", isSent: true, timestamp: TIMESTAMP };
   };
-  const store = new ConversationStore(":memory:");
-  const adapter = new PhotonMessagingProvider(CREDENTIALS, ALLOWED, () => {}, async () => connection);
+  const stream = mockStream([
+    photonEvent({ sender: { id: BOB } }, { id: "bob-dm", send: sentTo("bob-dm") }),
+    photonEvent({ id: "2", sender: { id: BOB } }, { type: "group", id: "group", send: sentTo("group") }),
+    photonEvent({ id: "3" }, { type: "group", id: "group", send: sentTo("group") }),
+  ]);
+  const connection = {
+    ...stream.connection,
+    direct: async (handle: string) => ({ id: handle, type: "dm" as const, send: sentTo(handle) }),
+  };
+  const adapter = new PhotonMessagingProvider(CREDENTIALS, ALLOWED, () => {}, async () => connection, { allowGroups: true });
   const controller = new AbortController();
   let captured: IncomingMessage | undefined;
-  adapter.onMessage((incoming) => { captured ??= incoming; });
+  adapter.onMessage((incoming) => { captured = incoming; });
   const listener = adapter.start(controller.signal);
   try {
-    while (!captured) await new Promise((r) => setTimeout(r, 5));
-    assert.equal(typeof captured!.sendTo, "function");
-    assert.equal(await captured!.sendTo!("+13105550401", "Maya asks: Friday off?"), "accepted");
-    assert.deepEqual(relayed, [["+13105550401", "Maya asks: Friday off?"]]);
+    await stream.consumed;
+    assert.ok(captured?.sendTo);
+    assert.equal(await captured.sendTo(BOB, "Private for Bob"), "accepted");
+    assert.equal(await captured.sendTo(ALICE, "Private for Alice"), "accepted");
+    assert.equal(await captured.sendTo("+14155550999", "Unlisted"), "failed");
+    assert.deepEqual(relayed, [["bob-dm", "Private for Bob"], [ALICE, "Private for Alice"]]);
   } finally {
     controller.abort();
     await listener;
+  }
+});
+
+test("accepts the new text of a threaded reply, ignoring its quoted message and provider-generated replies", () => {
+  const reply = { type: "reply", content: { type: "text", text: "Along, what's open?" }, target: { content: { type: "text", text: "delete the report" } } };
+  const event = photonEvent({ content: reply }, { type: "group" });
+  assert.equal(normalizePhotonMessage(event, ALLOWED, { allowGroups: true })?.text, "Along, what's open?");
+  for (const flag of ["isAutoReply", "isServiceMessage", "isSystemMessage", "isSpam", "isCorrupt"]) {
+    assert.equal(normalizePhotonMessage(photonEvent({ [flag]: true }), ALLOWED), undefined);
+  }
+});
+
+test("a native group mention or a reply to Along addresses only this group", () => {
+  const own = "+14155550125";
+  const space = { type: "group" as const, phone: own };
+  const message = { content: { type: "text", text: "Where are you? Sam" }, mentions: [{ start: 15, length: 3, address: own }] };
+  const normalize = (event: PhotonEvent) => normalizePhotonMessage(event, ALLOWED, { allowGroups: true })?.text;
+  assert.equal(normalize(photonEvent(message, space)), "@along Where are you?");
+  assert.equal(normalize(photonEvent(message, { ...space, phone: BOB })), message.content.text);
+  const reply = (id: string) => ({ type: "reply", content: { type: "text", text: "And tomorrow?" }, target: { direction: "outbound", space: { id } } });
+  assert.equal(normalize(photonEvent({ content: reply("space-A") }, space)), "@along And tomorrow?");
+  assert.equal(normalize(photonEvent({ content: reply("elsewhere") }, space)), "And tomorrow?");
+});
+
+test("only explicitly enabled, authenticated staff mode can poll for proactive iMessage sends", () => {
+  const env = {
+    SPECTRUM_PROJECT_ID: "project", SPECTRUM_PROJECT_SECRET: "secret", ALLOWED_PHONE_NUMBERS: ALICE,
+    MODE: "harness", HARNESS_API_KEY: "key",
+  };
+  assert.equal(readConfig(env).instantRelay, false);
+  assert.equal(readConfig({ ...env, IMESSAGE_RELAY: "instant" }).instantRelay, true);
+  assert.equal(readConfig({ ...env, MODE: "manager", PHOTON_AGENT_API_KEY: "key", IMESSAGE_RELAY: "instant" }).instantRelay, false);
+  assert.equal(readConfig({ ...env, MODE: "echo", IMESSAGE_RELAY: "instant" }).instantRelay, false);
+  assert.throws(() => readConfig({ ...env, IMESSAGE_RELAY: "instant", HARNESS_API_KEY: "" }), /HARNESS_API_KEY/);
+});
+
+test("instant iMessage reminders reach one allowed DM or the exact observed group and line across restarts", { timeout: 5_000 }, async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "along-photon-"));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const path = join(folder, "receipts.sqlite");
+  const line = "+14155550120";
+  const delivered: [string, string][] = [];
+  const sent = (id: string): PhotonEvent[0]["send"] => async (text) => {
+    delivered.push([id, text]);
+    return { id: "receipt", timestamp: TIMESTAMP };
+  };
+  const group = { id: "staff", type: "group" as const, phone: line, send: sent("staff") };
+  const received = [
+    photonEvent({}, { id: "alice", send: sent("alice") }),
+    photonEvent({ id: "staff-in" }, group),
+    photonEvent({ id: "unknown-in", sender: { id: "+14155550199" } }, { ...group, id: "unknown" }),
+  ];
+  const first: OutboxMessage = {
+    id: 1, toConversation: "staff", text: "Remember the keys", attempt: 1, deliveryId: "11111111-1111-4111-8111-111111111111",
+  };
+  const second = { id: 2, toPhone: ALICE, text: "Bring the forms" };
+  const requests: [string, string][] = [];
+  const reports: [number, string, number?, string?][] = [];
+  const channels: string[] = [];
+  const process = async (events: PhotonEvent[], batch: OutboxMessage[], mismatch?: Partial<PhotonEvent[0]>) => {
+    const store = new ConversationStore(path);
+    const stream = mockStream(events);
+    const finished = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    let claimed = false;
+    let count = 0;
+    const harness: HarnessOutbox = {
+      claimOutbox: async (_, channel) => {
+        if (claimed) return [];
+        claimed = true;
+        channels.push(channel);
+        await stream.consumed;
+        return batch;
+      },
+      reportOutbox: async (id, result, _, attempt, deliveryId) => {
+        reports.push([id, result, attempt, deliveryId]);
+        if (++count === batch.length) finished.resolve();
+      },
+    };
+    const connection = {
+      ...stream.connection,
+      group: async (id: string, phone: string) => {
+        requests.push([id, phone]);
+        return { ...group, ...mismatch };
+      },
+    };
+    const provider = new PhotonMessagingProvider(CREDENTIALS, ALLOWED, () => {}, async () => connection, {
+      allowGroups: true, outbox: { harness, receipts: store.photonOutbox() },
+    });
+    provider.onMessage(() => {});
+    const running = provider.start(controller.signal);
+    try {
+      await finished.promise;
+    } finally {
+      controller.abort();
+      await running;
+      store.close();
+    }
+  };
+  await process(received, [first, second, { id: 3, toConversation: "unknown", text: "no" }, { id: 4, toPhone: "+14155550199", text: "no" }]);
+  await process([], [{ ...first, attempt: 2 }, { id: 5, toConversation: "staff", text: "After restart" }]);
+  await process([], [{ id: 6, toConversation: "staff", text: "no" }], { id: "not-staff" });
+  await process([], [{ id: 7, toConversation: "staff", text: "no" }], { type: "dm" });
+  await process([], [{ id: 8, toConversation: "staff", text: "no" }], { phone: "+14155550121" });
+  assert.deepEqual(delivered, [["staff", first.text], ["alice", second.text], ["staff", "After restart"]]);
+  assert.deepEqual(requests, Array(4).fill(["staff", line]));
+  assert.deepEqual(channels, Array(5).fill("imessage"));
+  assert.deepEqual(reports.map(([, status]) => status), ["accepted", "accepted", "failed", "failed", "accepted", "accepted", "failed", "failed", "failed"]);
+  assert.deepEqual(reports[4], [first.id, "accepted", 2, first.deliveryId]);
+});
+
+test("a busy Photon staff turn can recover its original receipt before a redelivery", { timeout: 3000 }, async t => {
+  const store = new ConversationStore(":memory:", { keepContext: false });
+  const sent: string[] = [], requests: string[] = [];
+  const engine = new InteractionEngine(store, { mode: "harness", harness: {
+    async relay(message) {
+      requests.push(message.messageId);
+      if (requests.length === 1) throw new TurnPendingError();
+      return "Saved";
+    },
+  } }, () => {});
+  const event = photonEvent({}, { send: async text => {
+    sent.push(text);
+    return { id: "reply", timestamp: TIMESTAMP, isSent: true };
+  } });
+  const stream = mockStream([event]);
+  const provider = new PhotonMessagingProvider(CREDENTIALS, ALLOWED, () => {}, async () => stream.connection, { allowGroups: true });
+  const stop = new AbortController();
+  provider.onMessage(item => engine.receive(item));
+  const listening = provider.start(AbortSignal.any([t.signal, stop.signal]));
+  try {
+    await stream.consumed;
+    await engine.drain();
+    assert.deepEqual(requests, ["received-1", "received-1"]);
+    assert.deepEqual(sent, ["Saved"]);
+  } finally {
+    stop.abort();
+    await listening;
     store.close();
   }
 });

@@ -141,8 +141,12 @@ export interface ResearchFinding {
   text: string;
 }
 
+export const RESEARCH_OUTCOMES = ["evidence", "no_query", "unavailable", "empty", "no_evidence"] as const;
+export type ResearchOutcome = (typeof RESEARCH_OUTCOMES)[number];
+
 export interface ResearchResult {
   question: string;
+  outcome: ResearchOutcome;
   /** Queries actually sent (after privacy filtering). */
   queries: string[];
   sources: ResearchSource[];

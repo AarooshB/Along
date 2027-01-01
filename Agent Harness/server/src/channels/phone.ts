@@ -5,6 +5,14 @@
  */
 const E164 = /^\+[1-9]\d{6,14}$/;
 
+/** A Telegram ID is a separate namespace, never interpreted as a telephone number. */
+export function telegramUserId(handle: string): string | undefined {
+  const id = /^tg:([1-9]\d{0,15})$/.exec(handle)?.[1];
+  return id && Number.isSafeInteger(Number(id)) ? id : undefined;
+}
+
+export const normalizeStaffHandle = (raw: string) => telegramUserId(raw) ? raw : normalizePhone(raw);
+
 export function normalizePhone(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.includes("@")) return null;

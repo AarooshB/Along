@@ -1,9 +1,9 @@
 # Along: read this first
 
-Along is a text-message assistant for small businesses. A manager or staff member texts it from an iPhone
-through **Photon** (Spectrum). It files tasks, builds schedules, answers company questions and, on newer
-branches, makes documents and spreadsheets. A small local model (Qwen 3.5 4B on Ollama) only picks tools
-and writes the reply. Code does the real work. See [README.md](README.md) for the full picture.
+Along is an agent harness for small businesses. Staff can text it through Photon iMessage, Telegram or WhatsApp.
+Managers can also use the browser workspace to check work, read files and review proposed changes. Code handles
+permissions, calculations and execution. A local Qwen model or configured Claude model handles open-ended requests.
+See [README.md](README.md).
 
 ## The owner's rules (always)
 
@@ -23,7 +23,9 @@ and writes the reply. Code does the real work. See [README.md](README.md) for th
 ~/Desktop/HarnessPlaygroundAlong/
 ├── Along/                          main git checkout (branch harness-draft2)
 ├── Along-Business-Integrations/    worktree: reliability-autonomy
-├── Along-full-optimization/        worktree: full-optimization  ← latest
+├── Along-full-optimization/        worktree: full-optimization
+├── Along-whatsapp/                 worktree: multi-channel (existing Photon and Telegram pilot)
+├── Along-main/                     worktree: main (local integration)
 ├── Along-AgentTest1/               worktree: agenttest1
 ├── Along-Scheduling-Long-Context/  worktree: rawharness-scheduling-long-context
 ├── Along-<branch>/                 created by ./launch.sh for any other branch
@@ -40,7 +42,6 @@ Each branch has its own folder (a git worktree). **Edit and commit in the folder
 
 | Branch | What it adds |
 | --- | --- |
-| `main` | Started as the Interaction Interface prototype; since 2026-12-13 it has everything in `reliability-autonomy` merged in |
 | `rawharness-scheduling-long-context` | Early Agent Harness snapshot, long staff threads through scheduling intake (not on GitHub) |
 | `imessage-channel` | Staff iMessage channel: phone identity, availability texts, schedule from texts, iMessage studio |
 | `agenttest1` | Photon **manager** API: one manager texts the assistant (Crunch Tutor demo) |
@@ -48,7 +49,10 @@ Each branch has its own folder (a git worktree). **Edit and commit in the folder
 | `harness-draft2` | Natural manager texting, web research and utility tools |
 | `business_integrations` | Documents, files, spreadsheets, mock email, restricted browser, approval-gated pipeline |
 | `reliability-autonomy` | Reliability and autonomy work (39/40 held-out), files sent to the iPhone as attachments |
-| `full-optimization` | **Latest.** Understands each text before acting, questions and answers between people, access levels, better memory |
+| `full-optimization` | Understands each text before acting, questions and answers between people, access levels, better memory |
+| `haiku` | Runs on Claude Haiku 5.5 (or the local model), plus fixes from two realistic weeks of texts |
+| `multi-channel` | Telegram, WhatsApp through GREEN-API and iMessage, messages sent first, timed reminders |
+| `main` | Current integration of the multichannel pilot, work checks and alerts, sourced file answers, private approvals and the browser workspace |
 
 Other GitHub branches (`along-evals`, `milestone-t-tickets`, `codex/interaction-interface`) are separate
 experiments: Router Evals and Along Platform work. Leave them alone unless asked.
@@ -62,6 +66,7 @@ When you fix something on one branch and newer branches have the same code, port
 cd ~/Desktop/HarnessPlaygroundAlong
 ./launch.sh reliability-autonomy          # manager mode: text the Photon number
 ./launch.sh <branch> staff                # staff DMs + group chats
+./launch.sh <branch> paired               # Photon staff and Telegram together
 ./launch.sh <branch> playground           # browser only, http://localhost:5173
 ./launch.sh status | logs agent | stop | branches
 ```
@@ -76,9 +81,21 @@ Each project has its own guide. Follow it when you edit:
 - [Agent Harness/CLAUDE.md](Agent%20Harness/CLAUDE.md): tenant isolation, permissions at execution,
   no invented facts, solver-only schedules, replay every live failure as a test.
 - `Interaction Interface/`: Node 24. Run tests with `npx -y -p node@24 npm test`.
-- Tests: `npm test` and `npm run typecheck` in `Agent Harness/`. Tests ignore `.env`.
+- Offline verification: run `./tests/check.sh` from the repository root after installing the harness, solver and listener dependencies. It uses an isolated temporary workspace and ignores live configuration.
 
 ## Current state
+
+- 2027-01-01. This release adds [private completion and overdue alerts](Agent%20Harness/docs/task-alerts.md), grounded staff reads and separate updates to two numbered tasks, date-checked schedule drafts, [sourced file conversations and reviewed appends](Agent%20Harness/docs/business-integrations.md), and streamed progress in the browser workspace.
+- Planned local cutover after the merge is `./Along-whatsapp/launch.sh pilot-20270101 paired` from `~/Desktop/HarnessPlaygroundAlong`. Prepare `pilot-20270101` in the existing `Along-whatsapp` worktree first. That checkout holds the pilot's Photon and Telegram databases. The launcher creates a separate worktree for a branch it cannot find in an existing one. Check `status` and both listener logs after startup, then verify with the authorized testers.
+- 2027-01-01. `./launch.sh <branch> paired` runs Photon staff and Telegram together. Each keeps its
+  configured identities and database, and both use the same local scheduling solver. Use
+  `./launch.sh logs telegram-listener` for the Telegram connection. See [Launching Along](LAUNCH.md).
+- 2026-12-31. Local `main` in `Along-main` supports opt-in [private briefings and task reminders](Agent%20Harness/docs/telegram.md#private-checks-and-uploads) and [file questions and approvals](Agent%20Harness/docs/business-integrations.md#reading-a-file). Manager uploads in the playground and Telegram need business mode and a business API token. Printed English scans use local Tesseract and Poppler. A clear invoice can suggest a reminder. It requires a separate DM to schedule. No payments are made.
+- Verification used a temporary playground in Chrome, PDF and image fixtures, the local model and simulated messaging transports. Live services remain in `Along-whatsapp` with their existing databases. No push or live cutover was performed.
+- 2026-12-31. Local `main` includes `multi-channel` through `1fe92c2`. Fixes cover Telegram profiles and replies, busy message retries, reminder times, bookings, swap requests, task visibility and deadlines. Exact business questions can use saved profile facts directly. Numbered message search and large staff histories are faster.
+- Verification used isolated databases, simulated messaging providers, the local solver and Ollama. The existing Photon and Telegram processes continued on `Along-whatsapp`. Each checkout has its own data. Starting a different checkout stops the running services and does not transfer their databases.
+
+In Crunch Tutor Telegram staff groups the linked manager sends /setup@A1ong_bot once to enable staff actions and shared group history, or /disconnect@A1ong_bot to revoke. Use /remind@A1ong_bot us in 5 minutes to check in with privacy enabled. Disable Group Privacy in BotFather and re-add the bot for ordinary requests.
 
 - 2026-12-01: `reliability-autonomy` sends created documents and spreadsheets to the iPhone as Photon
   attachments, and "send it here" re-sends the latest file. `./launch.sh` and these docs were added to
@@ -129,3 +146,16 @@ Each project has its own guide. Follow it when you edit:
   questions answered from the data, `APPROVE` in a manager's own chat, and ranked, typo-tolerant memory search. Run
   `./launch.sh full-optimization staff`. Check it off Photon with `scripts/live-channel.ts` and the `bench/live-channel/people*.json`
   scripts (needs Ollama and the solver). Not yet tested on Photon.
+- 2026-12-27: `haiku` (from `full-optimization`). `LLM_PROVIDER=anthropic` in `.along-env/agent-harness.env` runs every model call on Claude
+  Haiku 5.5 (`server/src/llm/anthropicClient.ts`, picked in `createLLM.ts`); `ollama` goes back to the local model. There is no automatic
+  fallback. Texts then go to Anthropic. The live scripts and `scripts/eval-understanding.ts` print what they spent. New behaviour, all in code with tests in
+  `server/tests/u-week-at-work.test.ts`: a manager can take back or change an answer (the day off is unbooked), staff can ask to hand a task
+  over (a yes moves it), "when can Maya work" and "who's off Friday", only the message itself is passed on, and the assistant knows
+  what it just delivered. Known gaps: no hand edits to a schedule ("swap Maya and Lucas"), and a "from now on" availability text is
+  only read for 28 days. Try `bench/live-channel/week.json` and `week-2.json` and read the transcripts: they have few automatic checks.
+- 2026-12-28: `whatsapp` (from `haiku`). `./launch.sh multi-channel whatsapp` runs the staff channel over WhatsApp with GREEN-API (polling, no
+  webhook). Settings and the three testers' numbers are in `.along-env/whatsapp.env`, read on every launch. It has its own database
+  (`server/data/whatsapp.db`). Messages between people arrive right away and one-time reminders go out on their own; Photon keeps
+  its old behaviour. Setup, limits and the live checklist: `Agent Harness/docs/whatsapp.md`. The launch.sh change is ported to `Along/launch.sh`.
+  Tested with a pretend GREEN-API only. **Send no live WhatsApp message until the owner says testing may start.**
+- 2026-12-30: On `multi-channel`, use this checkout's launcher. `./Along-whatsapp/launch.sh multi-channel staff` runs the existing Photon staff line. Its default reply-only mode holds messages until a DM. `./Along-whatsapp/launch.sh multi-channel telegram` supports new outbound messages, group topics and recurring reminders after bot setup. The owner chose shared staff-group recall by DM, set locally with `TELEGRAM_GROUP_MEMORY=company`. See [Telegram setup](Agent%20Harness/docs/telegram.md), [pilot tests and research](Agent%20Harness/docs/agent-reliability.md), the Willow service demo and the staff booking guide. Only staff contact Along. Do not send live WhatsApp tests.

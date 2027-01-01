@@ -1,0 +1,230 @@
+[
+ {
+  "id": "x1",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "yo can someone cover my wednesday shift, i have a dentist appt",
+  "expect": {
+   "pendingRelays": 1
+  }
+ },
+ {
+  "id": "x2",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "sup",
+  "expect": {
+   "match": "Jordan.*(cover|shift)"
+  }
+ },
+ {
+  "id": "x3",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "ask priya if she can",
+  "expect": {
+   "match": "Priya.*(Wednesday|shift)",
+   "notMatch": "dentist"
+  }
+ },
+ {
+  "id": "x4",
+  "sender": "+13105550405",
+  "conversationId": "dm-405",
+  "text": "hiya",
+  "expect": {
+   "match": "(cover|shift)",
+   "notMatch": "dentist"
+  }
+ },
+ {
+  "id": "x5",
+  "sender": "+13105550405",
+  "conversationId": "dm-405",
+  "text": "yeah i can do it",
+  "expect": { "match": "Alex.*yes", "pendingRelays": 1 }
+ },
+ {
+  "id": "x6",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "did priya get back to you",
+  "expect": { "match": "Priya said yes", "notMatch": "Priya said yes.*Priya said yes", "pendingRelays": 0 }
+ },
+ {
+  "id": "x7",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "great tell jordan priya's got him covered"
+ },
+ {
+  "id": "x8",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "any word?",
+  "expect": {
+   "match": "Priya.*cover"
+  }
+ },
+ {
+  "id": "x9",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "the projector in room 2 is broken",
+  "expect": {
+   "ownerOf": [
+    1,
+    "ct-owner"
+   ]
+  }
+ },
+ {
+  "id": "x10",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "anything new"
+ },
+ {
+  "id": "x11",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "have jamie call the repair guy tmrw morning",
+  "expect": {
+   "ownerOf": [
+    2,
+    "ct-admin"
+   ]
+  }
+ },
+ {
+  "id": "x12",
+  "sender": "+13105550402",
+  "conversationId": "dm-402",
+  "text": "whats on my list"
+ },
+ {
+  "id": "x13",
+  "sender": "+13105550402",
+  "conversationId": "dm-402",
+  "text": "called him, hes coming thursday at 10. let alex know"
+ },
+ {
+  "id": "x14",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "any updates on the projector"
+ },
+ {
+  "id": "x15",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "build next week's schedule. jordan is off wednesday and priya covers",
+  "expect": {
+   "drafts": 1
+  }
+ },
+ {
+  "id": "x16",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "who works wednesday"
+ },
+ {
+  "id": "x17",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "swap maya and lucas on wednesday",
+  "expect": {
+   "ownerOf": [
+    1,
+    "ct-owner"
+   ],
+   "tasks": 2
+  }
+ },
+ {
+  "id": "x18",
+  "sender": "+13105550405",
+  "conversationId": "dm-405",
+  "text": "what days am i on"
+ },
+ {
+  "id": "x19",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "i wont be able to work saturdays in january",
+  "expect": { "match": "Saturdays in January 2027.*Jan 2, 9, 16, 23, 30", "notMatch": "every Saturday" }
+ },
+ {
+  "id": "x20",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "what has jordan said about his availability",
+  "expect": { "match": "Saturdays in January 2027.*Jan 2, 9, 16, 23, 30", "notMatch": "every Saturday" }
+ },
+ {
+  "id": "x21",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "whats our cancellation policy"
+ },
+ {
+  "id": "x22",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "a parent wants a refund for a missed session, what do i tell them"
+ },
+ {
+  "id": "x23",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "what tasks are overdue"
+ },
+ {
+  "id": "x24",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "push the projector thing to friday",
+  "expect": {
+   "ownerOf": [
+    1,
+    "ct-owner"
+   ]
+  }
+ },
+ {
+  "id": "x25",
+  "sender": "+13105550403",
+  "conversationId": "dm-403",
+  "text": "can u remind jordan to bring the calculators tomorrow"
+ },
+ {
+  "id": "x26",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "hey"
+ },
+ {
+  "id": "x27",
+  "sender": "+13105550404",
+  "conversationId": "dm-404",
+  "text": "ok will do, tell her thx"
+ },
+ {
+  "id": "x28",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "send a message to everyone with a phone: staff meeting monday 4pm"
+ },
+ {
+  "id": "x29",
+  "sender": "+13105550401",
+  "conversationId": "dm-401",
+  "text": "summarize what happened this week",
+  "expect": {
+   "route": "understood",
+   "match": "recap.*[Pp]rojector",
+   "notMatch": "dentist|couldn.t verify that any action"
+  }
+ }
+]

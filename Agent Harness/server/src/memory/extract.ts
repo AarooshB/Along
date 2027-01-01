@@ -5,10 +5,12 @@
  */
 import { createHash } from "node:crypto";
 import type { Employee } from "../contracts";
+import type { Release } from "../scheduling/intake/rules";
 import { describeConstraint } from "../scheduling/intake/service";
+import { isAvailabilityCorrection, isRecurring, MAX_NOTICE_DAYS, unclearPeriod, weekdayFromSend } from "../scheduling/intake/standing";
 import type { ExtractedConstraint } from "../scheduling/intake/types";
 import { addDays, weekdayOf, WEEKDAYS } from "../util/dates";
-import { asksThroughAssistant } from "../understanding/grounding";
+import { isPermissionRequest } from "../understanding/grounding";
 import type { FactKind, MemoryType } from "./types";
 
 export interface FactCandidate {
@@ -21,6 +23,8 @@ export interface FactCandidate {
   text: string;
   keys: string[];
   validUntil?: string;
+  /** An explicit, unconditional self-statement of availability may correct a prior absence. */
+  release?: boolean;
 }
 
 export interface Extraction {
@@ -90,14 +94,21 @@ const DAY_ALIASES: Record<string, string> = {
   fri: "friday", sat: "saturday", sun: "sunday",
 };
 
+/** The tokenizer indexes "Tue" as written, whereas the ranker compares normalized weekdays. */
+export function searchSpellings(term: string): string[] {
+  return [term, ...Object.keys(DAY_ALIASES).filter((alias) => DAY_ALIASES[alias] === term)];
+}
+
 /** Lowercase content words, weekday names normalized ("sat", "saturdays" → "saturday"). */
-export function keywords(text: string): string[] {
+export function keywords(text: string, keepSingleDigits = false): string[] {
   const out = new Set<string>();
-  for (const raw of text.toLowerCase().match(/[a-z0-9][a-z0-9'-]*/g) ?? []) {
-    let w = raw.replace(/'s$/, "");
-    if (DAY_ALIASES[w]) w = DAY_ALIASES[w];
+  const normalized = text.toLowerCase().normalize("NFD").replace(/([a-z])\p{M}+/gu, "$1").replace(/’/g, "'");
+  for (const raw of normalized.match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}'-]*/gu) ?? []) {
+    let w = raw.replace(/['-]+$/, "").replace(/'s$/, "");
+    if (Object.hasOwn(DAY_ALIASES, w)) w = DAY_ALIASES[w];
     if (/^(mon|tues|wednes|thurs|fri|satur|sun)days$/.test(w)) w = w.slice(0, -1);
-    if (STOP.has(w) || w.length < 3) continue;
+    if (STOP.has(w) || (w.length < 3 && !/^\d{2}$/.test(w) && !/[^\x00-\x7F]/.test(w)
+      && !(keepSingleDigits && /^\d$/.test(w)))) continue;
     out.add(w);
   }
   for (const d of text.match(/\b\d{4}-\d{2}-\d{2}\b/g) ?? []) out.add(d);
@@ -137,53 +148,88 @@ export function extractFacts(input: {
   speaker: Employee | undefined;
   speakerIsManager: boolean;
   constraints: ExtractedConstraint[];
+  releases: Release[];
   roster: Employee[];
   today: string;
 }): Extraction {
-  const { text, speaker, roster, today } = input;
-  const quote = clip(text, 220);
+  const { speaker, roster, today } = input;
+  const text = input.text.replace(/[‘’]/g, "'");
+  const quote = clip(input.text, 220);
   const facts: FactCandidate[] = [];
-  // Questions ("Along, what did Sam say was broken?") ask about facts; they don't state any.
-  const question = isQuestion(text);
-
-  // "Ask the manager if I can take Friday off" says nothing yet about Friday: the answer does (channels/requests.ts).
-  for (const c of asksThroughAssistant(text) ? [] : input.constraints) {
-    if (c.status === "rejected" || !c.employeeId) continue;
+  // Questions, messages to relay and permission requests are searchable history, not statements.
+  // In "tell Sam I am out Friday", Sam is the recipient and has not declared any absence.
+  if (isQuestion(text) || isPermissionRequest(text) ||
+      /^\s*(?:(?:along|hey|hi|please|pls)[\s,:]+)*(?:tell|ask|message|text|remind|notify|let)\s+\S+/i.test(text)) {
+    return { facts, correction: false, correctionKeys: [] };
+  }
+  for (const c of input.constraints) {
+    if (c.status === "rejected" || !c.employeeId || c.kind === "swap_or_cover" || unclearPeriod(c.evidence)) continue;
     const subject = roster.find((e) => e.id === c.employeeId);
     if (!subject) continue;
     const weekday = c.weekday ?? (c.date ? weekdayOf(c.date) : undefined);
     // "Saturday" means the coming one (remembered until it passes); "Saturdays"/"every Saturday" is standing.
-    const recurring = /\b(every|each|all)\s+\w+day|\b\w+days\b|\bweekends\b/i.test(c.evidence);
-    const until = c.date ?? c.reason?.match(/\d{4}-\d{2}-\d{2}/)?.[0] ?? (weekday && !recurring ? nextOn(weekday, today) : undefined);
+    const recurring = isRecurring(c.evidence);
+    const until = c.date ?? (weekday && !recurring ? weekdayFromSend(weekday, today, c.evidence) : validity(c.evidence, today).validUntil);
+    if (c.kind === "prefers" || c.kind === "avoids") {
+      // A preference is a soft request. It can never replace a hard absence on the same day.
+      if (speaker?.id === c.employeeId) {
+        facts.push({ ...personRecord(subject), kind: "preference", text: clip(c.evidence, 220), keys: keywords(c.evidence),
+          ...(until ? { validUntil: until } : {}) });
+      }
+      continue;
+    }
+    // Keep an absence and its reason on the same fact. Otherwise “I'm out Friday” can
+    // remain current as personal context even after the availability was corrected.
+    const context = speaker?.id === c.employeeId && PERSONAL.test(text) ? ` — ${clip(input.text, 160)}` : "";
     facts.push({
       ...personRecord(subject),
       kind: "availability",
-      text: `${describeConstraint(c)}${c.status === "needs_confirmation" ? " (not confirmed by a manager)" : ""}`,
-      keys: unique([...(c.date ? [c.date] : []), ...(weekday ? [weekday] : [])]),
+      text: `${describeConstraint(c)}${c.status === "needs_confirmation" ? " (not confirmed by a manager)" : ""}${context}`,
+      keys: unique([...(c.date ? [c.date] : []), ...(weekday ? [weekday] : ["daily"])]),
       ...(until ? { validUntil: until } : {}),
     });
   }
 
-  if (speaker && !question && PREFERENCE.test(text)) {
+  if (speaker && PREFERENCE.test(text) && !facts.some((f) => f.kind === "preference")) {
     facts.push({ ...personRecord(speaker), kind: "preference", text: quote, keys: keywords(text) });
   }
-  if (speaker && !question && PERSONAL.test(text)) {
+  if (speaker && PERSONAL.test(text) && !input.constraints.some((c) =>
+    c.employeeId === speaker.id && (c.kind === "unavailable" || c.kind === "available_only"))) {
     facts.push({ ...personRecord(speaker), kind: "personal", text: quote, keys: keywords(text), ...validity(text, today) });
   }
-  if (input.speakerIsManager && !question && DECISION.test(text)) {
+  if (input.speakerIsManager && DECISION.test(text)) {
     facts.push({ ...DECISIONS, kind: "decision", text: `${speaker?.name ?? "A manager"}: ${quote}`, keys: keywords(text) });
   }
-  if (!question && OPERATIONS.test(text)) {
+  if (OPERATIONS.test(text)) {
     facts.push({ ...OPS, kind: "operations", text: `${speaker?.name ?? "Someone"}: ${quote}`, keys: keywords(text) });
   }
 
-  const correction = !question && isCorrection(text);
+  if (speaker && isAvailabilityCorrection(text)) {
+    // Keep a clear positive statement even if the provider delivered it before the absence it
+    // corrects. An older late arrival can then never make that absence current. Parse by clause
+    // so "I can work Friday, but I can't do Saturday" retains both independent statements.
+    for (const { evidence, days } of input.releases) {
+      for (const day of days) {
+        const date = day.date ?? (day.relativeDay ? addDays(today, day.relativeDay === "tomorrow" ? 1 : 0)
+          : day.weekday && !isRecurring(evidence) ? weekdayFromSend(day.weekday, today, evidence) : undefined);
+        if (date && (date < today || date > addDays(today, MAX_NOTICE_DAYS) || (day.weekday && weekdayOf(date) !== day.weekday))) continue;
+        const weekday = day.weekday ?? (date && weekdayOf(date));
+        if (!weekday) continue;
+        facts.push({
+          ...personRecord(speaker), kind: "availability", release: true, text: clip(evidence, 200),
+          keys: date ? [date, weekday] : [weekday], ...(date ? { validUntil: date } : {}),
+        });
+      }
+    }
+  }
+
+  const correction = isCorrection(text);
   return { facts, correction, correctionKeys: correction ? keywords(text) : [] };
 }
 
 /** "actually I can do Saturday", "never mind", "scratch that". */
 export function isCorrection(text: string): boolean {
-  return CORRECTION.test(text);
+  return CORRECTION.test(text) || isAvailabilityCorrection(text);
 }
 
 export function isQuestion(text: string): boolean {
@@ -191,21 +237,20 @@ export function isQuestion(text: string): boolean {
     /^\s*(?:(?:hey|hi|ok)\s+)?(?:@?along\b[\s,:;!.-]*)?(?:who|what|when|where|why|how|is|are|do|does|did|can|could|will|would)\b/i.test(text) && !/\bi can\b/i.test(text);
 }
 
-/** The next date (today included) that falls on `weekday`. */
-function nextOn(weekday: string, today: string): string {
-  const delta = (WEEKDAYS.indexOf(weekday as (typeof WEEKDAYS)[number]) - WEEKDAYS.indexOf(weekdayOf(today)) + 7) % 7;
-  return addDays(today, delta);
-}
-
 /** "this weekend", "today", "tomorrow", "this week": the fact expires after that. */
 function validity(text: string, today: string): { validUntil?: string } {
   const t = text.toLowerCase();
   const dayIndex = WEEKDAYS.indexOf(weekdayOf(today));
   const sunday = addDays(today, 6 - dayIndex);
-  if (/\btoday|tonight\b/.test(t)) return { validUntil: today };
+  if (/\b(?:today|tonight)\b/.test(t)) return { validUntil: today };
   if (/\btomorrow\b/.test(t)) return { validUntil: addDays(today, 1) };
   if (/\bthis (?:weekend|week)\b/.test(t)) return { validUntil: sunday };
   if (/\bnext week\b/.test(t)) return { validUntil: addDays(sunday, 7) };
+  if (!isRecurring(t)) {
+    const terms = keywords(t);
+    const days = WEEKDAYS.filter((d) => terms.includes(d));
+    if (days.length) return { validUntil: days.map((d) => weekdayFromSend(d, today, t)).sort().at(-1) };
+  }
   return {};
 }
 

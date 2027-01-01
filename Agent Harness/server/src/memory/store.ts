@@ -1,9 +1,24 @@
 /** Layers 2–3 of memory: consolidated records and per-day digests, plus consolidation cursors. */
 import type { DB } from "../local/db";
-import type { Audience, Digest, MemoryRecord } from "./types";
+import { factSequence, type Audience, type Digest, type MemoryFact, type MemoryRecord } from "./types";
+import { audienceRule, canSeeFact, excludeTelegramGroups, type TelegramGroupMemory, type Viewer } from "./visibility";
 
 export class MemoryStore {
-  constructor(private readonly db: DB) {}
+  private readonly legacyGroupSource;
+
+  constructor(private readonly db: DB, private readonly telegramGroupMemory: TelegramGroupMemory = "room") {
+    // A pre-channel fact can still be served privately if its exact original row proves
+    // a non-Telegram source. Raw conversation and provider message IDs alone can collide.
+    this.legacyGroupSource = db.prepare(`SELECT channel FROM channel_messages
+      WHERE seq = ? AND company_id = ? AND conversation_id = ? AND message_id = ?
+        AND chat_type = 'group' AND audience = 'company'`).pluck();
+  }
+
+  factVisible(companyId: string, viewer: Viewer, fact: MemoryFact): boolean {
+    return canSeeFact(viewer, fact, this.telegramGroupMemory, () => this.legacyGroupSource.get(
+      factSequence(fact), companyId, fact.source.conversationId, fact.source.messageId,
+    ) as string | undefined);
+  }
 
   listRecords(companyId: string): MemoryRecord[] {
     const rows = this.db
@@ -41,30 +56,44 @@ export class MemoryStore {
   }
 
   /** Digests of a conversation (or of all conversations), newest day first. */
-  listDigests(companyId: string, opts: { conversationId?: string; channel?: string; before?: string; limit?: number } = {}): Digest[] {
-    // Older digests are keyed by conversation ID. If an ID crosses channels, its
-    // summary cannot safely be attributed to one channel.
-    const channel = opts.channel === undefined ? "" : `
-      AND EXISTS (
-        SELECT 1 FROM channel_messages m
-        WHERE m.company_id = d.company_id AND m.conversation_id = d.conversation_id
-        GROUP BY m.conversation_id HAVING MIN(m.channel) = ? AND MAX(m.channel) = ?
-      )`;
-    const channelArgs = opts.channel === undefined ? [] : [opts.channel, opts.channel];
+  listDigests(companyId: string, opts: {
+    conversationId?: string; channel?: string; before?: string; limit?: number; viewer?: Viewer;
+  } = {}): Digest[] {
+    // Legacy digests have no channel key. Resolve the safest audience once per conversation,
+    // including messages received since the last consolidation, then apply the result limit.
+    const group = opts.viewer?.group;
+    const id = group?.conversationId ?? opts.conversationId;
+    const channel = group?.channel ?? opts.channel;
+    const { only, not } = opts.viewer ? audienceRule(opts.viewer) : {};
+    const audiences = only ?? not;
+    const filter = audiences ? `AND effective_audience ${only ? "IN" : "NOT IN"} (${audiences.map(() => "?").join(", ")})` : "";
+    const params = id === undefined ? [companyId] : [companyId, id];
     const rows = this.db
       .prepare(
-        `SELECT d.*,
-                CASE WHEN EXISTS (
-                  SELECT 1 FROM channel_messages m
-                  WHERE m.company_id = d.company_id AND m.conversation_id = d.conversation_id AND m.audience <> d.audience
-                ) THEN CASE WHEN d.audience = 'owners' OR EXISTS (
-                  SELECT 1 FROM channel_messages o
-                  WHERE o.company_id = d.company_id AND o.conversation_id = d.conversation_id AND o.audience = 'owners'
-                ) THEN 'owners' ELSE 'managers' END ELSE d.audience END AS effective_audience
-         FROM memory_digests d WHERE d.company_id = ? AND (? IS NULL OR d.conversation_id = ?) AND d.date < ?${channel}
-         ORDER BY d.date DESC, d.conversation_id LIMIT ?`,
+        `WITH participants AS (
+           SELECT DISTINCT conversation_id, audience, channel, chat_type
+           FROM channel_messages WHERE company_id = ? ${id === undefined ? "" : "AND conversation_id = ?"}
+         ), scope AS (
+           SELECT conversation_id, MIN(audience) AS lo, MAX(audience) AS hi, MAX(audience = 'owners') AS owner,
+                  MIN(channel) AS first_channel, MAX(channel) AS last_channel, MIN(chat_type) AS first_type,
+                  MAX(channel = 'telegram' AND chat_type = 'group') AS telegram_group
+           FROM participants
+           GROUP BY conversation_id
+         ), visible AS (
+           SELECT d.*, CASE
+             WHEN s.lo <> d.audience OR s.hi <> d.audience THEN
+               CASE WHEN d.audience = 'owners' OR s.owner THEN 'owners' ELSE 'managers' END
+             ELSE d.audience END AS effective_audience
+           FROM memory_digests d LEFT JOIN scope s ON s.conversation_id = d.conversation_id
+           WHERE d.company_id = ? ${id === undefined ? "" : "AND d.conversation_id = ?"} AND d.date < ?
+             ${channel === undefined ? "" : "AND s.first_channel = ? AND s.last_channel = ?"}
+             ${group ? "AND s.first_type = 'group'" : ""}
+             ${excludeTelegramGroups(opts.viewer, this.telegramGroupMemory) ? "AND s.telegram_group = 0" : ""}
+         )
+         SELECT * FROM visible WHERE 1 ${filter} ORDER BY date DESC, conversation_id LIMIT ?`,
       )
-      .all(companyId, opts.conversationId ?? null, opts.conversationId ?? null, opts.before ?? "9999", ...channelArgs, opts.limit ?? 50) as {
+      .all(...params, ...params, opts.before ?? "9999", ...(channel === undefined ? [] : [channel, channel]),
+        ...(audiences ?? []), opts.limit ?? 50) as {
         company_id: string; conversation_id: string; date: string; effective_audience: Audience; summary: string; message_count: number; updated_at: string;
       }[];
     return rows.map((r) => ({

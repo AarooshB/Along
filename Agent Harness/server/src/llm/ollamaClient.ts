@@ -18,6 +18,8 @@ interface OllamaToolCall {
 
 interface OllamaChatResponse {
   model: string;
+  done?: boolean;
+  done_reason?: string;
   message: { role: string; content: string; thinking?: string; tool_calls?: OllamaToolCall[] };
   prompt_eval_count?: number;
   eval_count?: number;
@@ -111,6 +113,10 @@ export class OllamaClient implements LLMClient {
       throw new LLMError("Ollama returned a response that is not valid JSON", true);
     }
     if (!data?.message || typeof data.message.content !== "string") throw new LLMError("Ollama returned a malformed message.", true);
+    if (data.done === false || data.done_reason === "length") {
+      // Even a syntactically valid first call might be only part of a truncated batch.
+      throw new LLMError("Ollama stopped before finishing this response. Please try a shorter request.", false);
+    }
     const content = stripThinking(data.message.content);
     const native = data.message.tool_calls ?? [];
     if (!Array.isArray(native) || native.some((call) => !call || typeof call.function?.name !== "string" || !call.function.name.trim())) {

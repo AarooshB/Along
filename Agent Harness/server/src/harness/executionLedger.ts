@@ -109,3 +109,8 @@ export function canonicalJson(value: unknown): string {
 export function operationDigest(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
+
+/** A provider can give a write the same identity across turns scoped to its company. */
+export function providerOperationKey(companyId: string, name: string, identity: string): string {
+  return operationDigest([companyId, null, name, ["provider", identity]]);
+}

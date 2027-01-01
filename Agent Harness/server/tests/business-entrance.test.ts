@@ -61,6 +61,52 @@ function playground() {
 }
 
 describe("business Playground admission", () => {
+  it("suggests a private review on invoice upload without creating a reminder or payment", async () => {
+    const rt = playground();
+    const request = await serve(rt, createApp(rt));
+    const response = await request("/api/business/artifacts", {
+      method: "POST", headers: { authorization: "Bearer " + apiToken, "x-user-id": USERS.crunchManager,
+        "x-artifact-name": "invoice.txt", "content-type": "application/octet-stream", "x-playground-session": "web-cafefeed" },
+      body: "Invoice #42\nTotal: $412.50\nDue date: 2027-03-15",
+    });
+    expect(response.status).toBe(201);
+    const { suggestion } = await response.json() as { suggestion: string };
+    expect(suggestion).toContain("remind me on 2027-03-15 at 9am to review the $412.50 invoice");
+    await request("/api/business/artifacts", {
+      method: "POST", headers: { authorization: "Bearer " + apiToken, "x-user-id": USERS.crunchManager,
+        "x-artifact-name": "another.txt", "content-type": "application/octet-stream", "x-playground-session": "web-11223344" },
+      body: "Unrelated notes",
+    });
+    const chat = { userId: USERS.crunchManager, sessionId: "web-cafefeed", message: "When is this invoice due?" };
+    const turn = await rt.chat(chat);
+    expect(turn.reply).toContain(suggestion);
+    await rt.resetChat(chat.userId, chat.sessionId);
+    expect((await rt.chat(chat)).reply).toMatch(/Which file/);
+    expect(rt.db.prepare("SELECT * FROM outbox").all()).toHaveLength(0);
+    expect(rt.db.prepare("SELECT * FROM tool_approvals").all()).toHaveLength(0);
+  });
+
+  it("rechecks the linked manager before accepting Telegram file bytes", async () => {
+    const rt = testRuntime(new MockLLMClient([]), { config: {
+      staffChannel: "telegram", business: { ...config.business, enabled: true, apiToken },
+      imessage: { ...config.imessage, apiKey: channelKey, contactsOnly: true, contacts: "tg:411=crunch-manager" },
+    } });
+    const request = await serve(rt, createApp(rt));
+    const headers = { authorization: "Bearer " + channelKey, "x-along-business-token": apiToken,
+      "x-telegram-user-id": "411", "x-telegram-conversation-id": "telegram%3A123%3A411%3Atopic%3A7",
+      "x-telegram-message-id": "411%3A5", "x-artifact-name": "note.txt", "content-type": "application/octet-stream" };
+    const url = "/api/channels/imessage/artifacts";
+    const check = async (overrides = {}) => (await request(url, { method: "HEAD", headers: { ...headers, ...overrides } })).status;
+    expect(await check()).toBe(204);
+    expect(await check({ authorization: "" })).toBe(401);
+    expect(await check({ "x-along-business-token": "" })).toBe(401);
+    expect(await check({ "x-telegram-conversation-id": "telegram:123:-400" })).toBe(403);
+    expect(await check({ "x-telegram-message-id": "412:5" })).toBe(403);
+    rt.db.prepare("UPDATE users SET role='employee' WHERE user_id=?").run(USERS.crunchManager);
+    expect((await request(url, { method: "POST", headers, body: "Order paper" })).status).toBe(403);
+    expect(rt.db.prepare("SELECT * FROM business_artifacts").all()).toHaveLength(0);
+  });
+
   it("protects all business-mode API paths before resolving testing identities or parsing a request body", async () => {
     const rt = playground();
     const fetch = await serve(rt, createApp(rt));
@@ -340,13 +386,14 @@ describe("business manager conversation", () => {
       callTools(["sheet_create", { name: "Attendance Tracker", format: "csv", columns: ["Student", "Date", "Present"], rows: [] }]), say("Made it."),
       callTools(["sheet_append", { workbook: "Attendance Tracker", rows: [["Leo", "12/14", "yes"]] }]),
       callTools(["sheet_append", { workbook: "Attendance Tracker.csv", rows: [["Leo", "12/14", "yes"]] }]),
-      say("Added Leo."),
       callTools(["sheet_query", { workbook: "Attendance Tracker", metrics: [{ column: "Student", op: "count" }] }]),
       (req) => say(`Rows: ${/"value":(\d+)/.exec(req.messages.at(-1)!.content)?.[1]}`),
     ]);
     const send = await managerChat(llm);
     await send("start an attendance tracker with Student, Date, Present");
-    await send("put in Leo, 12/14, yes");
+    const added = await send("put in Leo, 12/14, yes");
+    expect(added.reply.match(/Saved/g)).toHaveLength(1);
+    expect(llm.callCount).toBe(4); // The replay ends the loop without another completion.
     expect((await send("how many rows are in the tracker sheet?")).reply).toBe("Rows: 1");
   });
 
@@ -431,14 +478,15 @@ describe("business manager conversation", () => {
 
   it("bare APPROVE / CANCEL act only when exactly one action is waiting", async () => {
     const llm = new MockLLMClient([
-      callTools(["email_draft", { to: ["a@example.com"], subject: "One", body: "First." }]), say("Drafted."),
-      callTools(["email_draft", { to: ["b@example.com"], subject: "Two", body: "Second." }]), say("Drafted."),
+      callTools(["email_draft", { to: ["a@example.com"], subject: "One", body: "First." }]),
+      callTools(["email_draft", { to: ["b@example.com"], subject: "Two", body: "Second." }]),
     ]);
     const send = await managerChat(llm);
-    await send("draft an email to a@example.com saying first");
+    expect((await send("draft an email to a@example.com saying first")).reply).toContain("a@example.com");
     await send("send it");
-    await send("draft an email to b@example.com saying second");
+    expect((await send("draft an email to b@example.com saying second")).reply).toContain("b@example.com");
     await send("send it");
+    expect(llm.callCount).toBe(2);
     expect((await send("approve")).reply).toBe("You have 2 actions waiting. Reply with the code from the one you mean, like APPROVE <code>.");
     const { parseToolApprovalCommand } = await import("../src/harness/approvalCommands");
     expect(parseToolApprovalCommand("cancel")).toEqual({ action: "cancel" });

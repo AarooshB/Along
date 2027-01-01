@@ -1,0 +1,160 @@
+{
+  "_notice": "Fictional service shop for local onboarding practice. All staff, locations and policies are invented. No contact details are configured.",
+  "profile": {
+    "companyId": "willow-bikes",
+    "dataClassification": "fictional_demo",
+    "businessName": "Willow Bike Service",
+    "businessType": "Neighborhood bicycle repair shop",
+    "description": "One repair counter and two work stands. The team handles commuter bike tune-ups, flat repairs, parts orders and scheduled pickups.",
+    "timezone": "America/Los_Angeles",
+    "operatingHours": [
+      { "day": "monday", "open": null, "close": null },
+      { "day": "tuesday", "open": "09:00", "close": "17:00" },
+      { "day": "wednesday", "open": "09:00", "close": "17:00" },
+      { "day": "thursday", "open": "09:00", "close": "17:00" },
+      { "day": "friday", "open": "09:00", "close": "17:00" },
+      { "day": "saturday", "open": "09:00", "close": "14:00" },
+      { "day": "sunday", "open": null, "close": null }
+    ],
+    "locations": [
+      { "name": "Workshop", "address": "14 Willow Spur, Bellweather, OR (fictional)", "phone": null }
+    ],
+    "companyPolicies": [
+      {
+        "topic": "estimates",
+        "title": "Repair estimates and extra work",
+        "details": "Record the customer's approved estimate on the work order before starting. If parts or labor would exceed that total, pause the job and obtain approval for the revised amount."
+      },
+      {
+        "topic": "refunds",
+        "title": "Accessory returns and refunds",
+        "details": "Refund unopened accessories within 14 days with a receipt. Refer special orders and repair concerns to the shop manager."
+      },
+      {
+        "topic": "pickup",
+        "title": "Bike pickup",
+        "details": "Match the repair number and pickup name to the work order. If another person is collecting, the customer must add their name before collection."
+      },
+      {
+        "topic": "time_off",
+        "title": "Time off and shift swaps",
+        "details": "Send the manager the exact dates and hours. A swap needs both employees to agree and a manager to approve it before the posted schedule changes."
+      },
+      {
+        "topic": "handoff",
+        "title": "Weekday handoff",
+        "details": "At 1 pm the outgoing and incoming pairs review unfinished work, approved estimates, parts on order and pickup times. The shared handoff ends at 1:15 pm."
+      },
+      {
+        "topic": "inventory",
+        "title": "Parts inventory",
+        "details": "Every Wednesday morning the counter team checks tubes, cables and brake pads. Add shortages to the green stock binder and give the list to Kit by noon."
+      }
+    ],
+    "relevantBusinessInformation": [
+      { "topic": "appointments", "details": "Walk-ins are welcome for a flat repair assessment. Book a drop-off slot for tune-ups. Confirm availability with the counter before promising a time." },
+      { "topic": "turnaround", "details": "A standard tune-up usually takes two to four open days after estimate approval. Parts orders can extend the wait." },
+      { "topic": "parking", "details": "The side entrance has a bike rack and a short loading bay for pickups." },
+      { "topic": "staffing", "details": "Each weekday shift needs a technician and a service advisor. The Saturday repair clinic needs a second technician." }
+    ]
+  },
+  "employees": [
+    {
+      "id": "owner", "name": "June Brooks", "role": "Owner",
+      "qualifiedRoles": ["Technician", "Service advisor"], "skills": ["Bike repair", "Check-in"],
+      "minPreferredHours": 12, "maxHours": 24,
+      "availability": [
+        { "day": "tuesday", "start": "08:45", "end": "13:15" },
+        { "day": "wednesday", "start": "08:45", "end": "13:15" },
+        { "day": "thursday", "start": "08:45", "end": "13:15" },
+        { "day": "friday", "start": "08:45", "end": "13:15" },
+        { "day": "saturday", "start": "08:45", "end": "14:15" }
+      ]
+    },
+    {
+      "id": "manager", "name": "Kit Navarro", "role": "Shop manager",
+      "qualifiedRoles": ["Technician", "Service advisor"], "skills": ["Bike repair", "Check-in"],
+      "minPreferredHours": 16, "maxHours": 24,
+      "availability": [
+        { "day": "tuesday", "start": "08:45", "end": "17:15" },
+        { "day": "wednesday", "start": "08:45", "end": "17:15" },
+        { "day": "thursday", "start": "08:45", "end": "17:15" },
+        { "day": "friday", "start": "08:45", "end": "17:15" },
+        { "day": "saturday", "start": "08:45", "end": "14:15" }
+      ],
+      "preferredShifts": [
+        { "day": "tuesday", "start": "13:00", "end": "17:15" },
+        { "day": "thursday", "start": "13:00", "end": "17:15" }
+      ]
+    },
+    {
+      "id": "nia", "name": "Nia Gomez", "role": "Technician", "skills": ["Bike repair"],
+      "minPreferredHours": 14, "maxHours": 24,
+      "availability": [
+        { "day": "tuesday", "start": "13:00", "end": "17:15" },
+        { "day": "wednesday", "start": "13:00", "end": "17:15" },
+        { "day": "thursday", "start": "08:45", "end": "17:15" },
+        { "day": "friday", "start": "13:00", "end": "17:15" },
+        { "day": "saturday", "start": "08:45", "end": "14:15" }
+      ]
+    },
+    {
+      "id": "leo", "name": "Leo Ahmed", "role": "Technician", "skills": ["Bike repair"],
+      "minPreferredHours": 14, "maxHours": 24,
+      "availability": [
+        { "day": "tuesday", "start": "08:45", "end": "13:15" },
+        { "day": "wednesday", "start": "08:45", "end": "13:15" },
+        { "day": "thursday", "start": "08:45", "end": "17:15" },
+        { "day": "friday", "start": "08:45", "end": "13:15" },
+        { "day": "saturday", "start": "08:45", "end": "14:15" }
+      ]
+    },
+    {
+      "id": "sam", "name": "Sam Park", "role": "Service advisor", "skills": ["Check-in"],
+      "minPreferredHours": 14, "maxHours": 24,
+      "availability": [
+        { "day": "tuesday", "start": "13:00", "end": "17:15" },
+        { "day": "wednesday", "start": "13:00", "end": "17:15" },
+        { "day": "thursday", "start": "08:45", "end": "17:15" },
+        { "day": "friday", "start": "13:00", "end": "17:15" },
+        { "day": "saturday", "start": "08:45", "end": "14:15" }
+      ]
+    }
+  ],
+  "shiftTemplates": [
+    {
+      "label": "Opening and check-in", "days": ["tuesday", "wednesday", "thursday", "friday"],
+      "start": "08:45", "end": "13:15", "requiredEmployees": 2,
+      "requiredRoles": [
+        { "role": "Technician", "skills": ["Bike repair"], "count": 1 },
+        { "role": "Service advisor", "skills": ["Check-in"], "count": 1 }
+      ]
+    },
+    {
+      "label": "Repairs and pickup", "days": ["tuesday", "wednesday", "thursday", "friday"],
+      "start": "13:00", "end": "17:15", "requiredEmployees": 2,
+      "requiredRoles": [
+        { "role": "Technician", "skills": ["Bike repair"], "count": 1 },
+        { "role": "Service advisor", "skills": ["Check-in"], "count": 1 }
+      ]
+    },
+    {
+      "label": "Saturday repair clinic", "days": ["saturday"],
+      "start": "08:45", "end": "14:15", "requiredEmployees": 3,
+      "requiredRoles": [
+        { "role": "Technician", "skills": ["Bike repair"], "count": 2 },
+        { "role": "Service advisor", "skills": ["Check-in"], "count": 1 }
+      ]
+    }
+  ],
+  "schedulingConstraints": { "minRestMinutes": 660, "maxConsecutiveDays": 5 },
+  "accessLevels": { "owner": "owner", "manager": "manager", "nia": "lead", "leo": "staff", "sam": "staff" },
+  "testUsers": [
+    { "userId": "willow-owner", "employeeId": "owner", "role": "manager", "displayName": "June Brooks (Owner)" },
+    { "userId": "willow-manager", "employeeId": "manager", "role": "manager", "displayName": "Kit Navarro (Shop manager)" },
+    { "userId": "willow-nia", "employeeId": "nia", "role": "employee", "displayName": "Nia Gomez (Technician)" },
+    { "userId": "willow-leo", "employeeId": "leo", "role": "employee", "displayName": "Leo Ahmed (Technician)" },
+    { "userId": "willow-sam", "employeeId": "sam", "role": "employee", "displayName": "Sam Park (Service advisor)" }
+  ],
+  "contacts": []
+}

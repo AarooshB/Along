@@ -14,5 +14,5 @@ app.listen(config.port, config.host, async () => {
   if (runtime.llm instanceof OllamaClient) {
     const h = await runtime.llm.health();
     console.log(`LLM: ${runtime.llm.name} -> ${h.ok ? "OK" : "NOT READY"} (${h.message})`);
-  }
+  } else console.log(`LLM: ${runtime.llm.name}`);
 });

@@ -9,7 +9,7 @@ export interface Outbound {
   text: string;
 }
 
-export function turnRelays(result: AgentTurnResult): Outbound[] {
+export function turnRelays(result: Pick<AgentTurnResult, "toolResults">): Outbound[] {
   const out = new Map<string, Outbound>();
   for (const call of result.toolResults) {
     if (!call.ok || call.resultKind !== "relay") continue;

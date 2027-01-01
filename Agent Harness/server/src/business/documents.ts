@@ -181,6 +181,9 @@ export class LocalDocumentProvider implements DocumentProvider {
 
 function requestsDocument(text: string): boolean {
   if (/^\s*(?:what (?:if|happens|would)|how (?:do i|can i|would|should)|should (?:i|we))\b/i.test(text)) return false;
+  // A sheet of invoices and a note about a quote do not request an invoice or
+  // a quote. Keep explicit second outputs such as "then create a PDF report".
+  text = text.replace(/\b(?:sheets?|spreadsheets?|workbooks?|csv|xlsx|e-?mails?|messages?)\s+(?:of|with|about|on|for|listing|tracking)\s+(?:(?:our|the|open|unpaid|paid|overdue|outstanding|customer|all|recent|vendor)\s+)*(?:invoices?|quotes?)\b/gi, " ");
   // Word classes, not phrases: a creation verb plus a document noun.
   const action = /\b(?:creat\w*|mak(?:e|ing)|generat\w*|writ\w*|draft\w*|prepar\w*|produc\w*|compos\w*|export\w*|sav\w*|build|turn|put together|put (?:it|this|that|them|these|those)? ?in(?:to)?|draw up|type up|whip up|throw together|pull together|knock out|bang out|mock up|cook up|come up with|i need|summari[sz]e(?=[^!?\n]*\b(?:into|as) (?:a|an)\b))\b/i;
   const format = /\b(?:document\w*|docs?|word doc\w*|pdf|docx|markdown|plain text|reports?|recaps?|overviews?|summar(?:y|ies)|memos?|minutes|guides?|handbooks?|manuals?|proposals?|invoices?|quotes?|instructions?|procedures?|sop|one.pager|handouts?|flyers?|checklists?|brochures?|newsletters?|announcements?|notices?|letters?|write.up|agenda|price list|catalog(?:ue)?)\b/i;
@@ -193,6 +196,13 @@ export function registerDocumentTools(registry: ToolRegistry, provider: Document
     name: "create_document",
     description: "Save a document with a title and text sections. Formats: md, txt, docx, pdf. Include source references for research.",
     inputSchema: documentInput,
+    // Models sometimes supply the singular form for a single citation. Keep the
+    // citation and let the same strict schema reject conflicting or malformed values.
+    repairArgs: (raw) => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw) || !("source" in raw) || "sources" in raw) return raw;
+      const { source, ...rest } = raw;
+      return { ...rest, sources: Array.isArray(source) ? source : [source] };
+    },
     outputSchema: artifactRefSchema,
     metadata: { business: true, category: "documents", access: "draft", effect: "local_draft", cost: 3, timeoutMs: 12_000 },
     intent: requestsDocument,

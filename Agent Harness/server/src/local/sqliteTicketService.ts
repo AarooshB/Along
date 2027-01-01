@@ -3,10 +3,15 @@ import type {
   CreateTicketResult,
   ListTicketsInput,
   ServiceContext,
+  TaskAssigneeCount,
+  TaskView,
+  TaskViewFilter,
   Ticket,
+  TicketGroup,
   TicketService,
   TicketStatus,
   UpdateTicketInput,
+  VisibleTicketsInput,
 } from "../contracts";
 import { can } from "../access/levels";
 import { ServiceError } from "../contracts/errors";
@@ -125,8 +130,69 @@ export class SqliteTicketService implements TicketService {
   }
 
   async listTickets(ctx: ServiceContext, filter: ListTicketsInput = {}): Promise<Ticket[]> {
-    const where: string[] = ["company_id = ?"];
-    const params: unknown[] = [ctx.companyId];
+    return this.queryTickets(ctx, filter);
+  }
+
+  async listVisibleTickets(ctx: ServiceContext, filter: VisibleTicketsInput, group?: TicketGroup): Promise<Ticket[]> {
+    return this.queryTickets(ctx, filter, { group });
+  }
+
+  async readTaskView(ctx: ServiceContext, filter: TaskViewFilter): Promise<TaskView> {
+    const { where, params } = ticketAudience(ctx, true);
+    if (filter.status === "active") where.push("status <> 'done'");
+    else {
+      where.push("status = ?");
+      params.push(filter.status);
+    }
+    if (filter.assignedTo) {
+      const match = ["assignee_employee_id = ?"];
+      params.push(filter.assignedTo.employeeId ?? null);
+      const roles = filter.assignedTo.roles ?? [];
+      if (roles.length) {
+        match.push(`(assignee_employee_id IS NULL AND LOWER(TRIM(assignee)) IN (${roles.map(() => "?").join(", ")}))`);
+        params.push(...roles);
+      }
+      where.push(`(${match.join(" OR ")})`);
+    }
+    const deadline = filter.deadline;
+    if (deadline?.from) {
+      where.push("due_date >= ?");
+      params.push(deadline.from);
+    }
+    if (deadline?.through) {
+      where.push("due_date <= ?");
+      params.push(deadline.through);
+    }
+    if (deadline?.before) {
+      const { day, time } = deadline.before;
+      where.push(time ? "(due_date < ? OR (due_date = ? AND due_time < ?))" : "due_date < ?");
+      params.push(day, ...(time ? [day, time] : []));
+    }
+    if (deadline?.missing) where.push("due_date IS NULL");
+    const scope = `FROM tickets WHERE ${where.join(" AND ")}`;
+    const limit = Math.max(0, Math.min(100, filter.limit));
+    return this.db.transaction(() => {
+      const { count } = this.db.prepare(`SELECT COUNT(*) AS count ${scope}`).get(...params) as { count: number };
+      const tasks = limit ? this.db.prepare(`SELECT * ${scope}
+        ORDER BY due_date IS NULL, due_date, COALESCE(due_time, '99:99'), id LIMIT ?`)
+        .all(...params, limit) as TicketRow[] : [];
+      const assignees = filter.byAssignee ? this.db.prepare(
+        `SELECT assignee_employee_id AS employeeId, MIN(assignee) AS name, COUNT(*) AS count ${scope}
+         GROUP BY assignee_employee_id,
+           CASE WHEN assignee_employee_id IS NULL THEN LOWER(TRIM(assignee)) END
+         ORDER BY name COLLATE NOCASE, employeeId LIMIT 100`,
+      ).all(...params) as TaskAssigneeCount[] : undefined;
+      return { count, tasks: tasks.map(toTicket), assignees };
+    })();
+  }
+
+  private queryTickets(ctx: ServiceContext, filter: VisibleTicketsInput, audience?: { group?: TicketGroup }): Ticket[] {
+    const { where, params } = ticketAudience(ctx, !!audience);
+    const group = audience?.group;
+    if (group) {
+      where.push("g.channel = ? AND g.conversation_id = ?");
+      params.push(group.channel, group.conversationId);
+    }
     if (filter.status) {
       where.push("status = ?");
       params.push(filter.status);
@@ -136,7 +202,24 @@ export class SqliteTicketService implements TicketService {
       where.push("(LOWER(assignee) = LOWER(?) OR INSTR(LOWER(assignee), LOWER(?) || ' ') = 1)");
       params.push(filter.assignee, filter.assignee);
     }
-    const sql = `SELECT * FROM tickets WHERE ${where.join(" AND ")} ORDER BY id DESC LIMIT ?`;
+    const join = group ? "JOIN group_tickets g ON g.company_id = tickets.company_id AND g.ticket_id = tickets.id" : "";
+    let order = group ? "g.ticket_id DESC" : "tickets.id DESC";
+    if (filter.briefing) {
+      where.push("assignee_employee_id = ? AND status <> 'done'");
+      const { employeeId, day, time } = filter.briefing;
+      params.push(employeeId, day, day, time, day);
+      // Interleave deadlines before LIMIT so a backlog can't hide all of today's work.
+      const byDate = "due_date IS NULL, due_date, COALESCE(due_time, '99:99'), tickets.id DESC";
+      order = `ROW_NUMBER() OVER (PARTITION BY CASE
+        WHEN due_date IS NULL THEN 3
+        WHEN due_date < ? OR (due_date = ? AND due_time < ?) THEN 0
+        WHEN due_date = ? THEN 1 ELSE 2 END ORDER BY ${byDate}), ${byDate}`;
+    } else if (filter.nextDueFrom) {
+      where.push("due_date >= ?");
+      params.push(filter.nextDueFrom);
+      order = "due_date, COALESCE(due_time, '99:99'), tickets.id DESC";
+    }
+    const sql = `SELECT tickets.* FROM tickets ${join} WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ?`;
     const rows = this.db.prepare(sql).all(...params, filter.limit ?? 20) as TicketRow[];
     return rows.map(toTicket);
   }
@@ -146,6 +229,17 @@ export class SqliteTicketService implements TicketService {
       .prepare(`SELECT * FROM tickets WHERE id = ? AND company_id = ?`)
       .get(ticketId, companyId) as TicketRow | undefined;
   }
+}
+
+function ticketAudience(ctx: ServiceContext, scoped: boolean) {
+  const where = ["tickets.company_id = ?"];
+  const params: unknown[] = [ctx.companyId];
+  // Match canReadTicket before count or LIMIT so other employees' private work cannot affect either.
+  if (scoped && !can(ctx.actor, "tasks.view_team")) {
+    where.push("(assignee_employee_id IS NULL OR assignee_employee_id = ? OR created_by = ?)");
+    params.push(ctx.actor.employeeId ?? null, ctx.actor.userId);
+  }
+  return { where, params };
 }
 
 function toTicket(r: TicketRow): Ticket {

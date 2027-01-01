@@ -5,6 +5,7 @@ import type { Runtime } from "../bootstrap";
 import { canReadArtifacts, sendArtifact } from "../adapters/http/businessArtifacts";
 import { turnAttachments } from "../business/attachments";
 import type { Actor } from "../contracts";
+import { redactApprovalCodes } from "../harness/approvalText";
 import type { AgentTurnResult, ChatMessage, ToolExecutionResult } from "../harness/types";
 import { PHOTON_MANAGER_CHANNEL } from "../memory";
 import { INLINE_CHAT_CHARS, MAX_INTAKE_CHARS } from "../scheduling/intake/limits";
@@ -69,6 +70,7 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
     toolResult?: ToolExecutionResult;
     result?: AgentTurnResult;
     messages?: ChatMessage[];
+    privateApproval?: boolean;
     proposal?: ReturnType<ReturnType<typeof managerActions>["proposal"]>;
     attachments?: ManagerAttachment[];
   } = {}) => {
@@ -76,12 +78,13 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
     rt.db.transaction(() => {
       if (opts.proposal) store.propose(id, opts.proposal);
       store.finish(id, status, reply, opts.toolResult, attachments);
-      rt.harness.sessions.append(sessionKey, opts.messages ?? [
-        { role: "user", content: input.text },
-        { role: "assistant", content: reply },
+      const messages = opts.messages ?? (opts.privateApproval ? [] : [
+        { role: "user", content: redactApprovalCodes(input.text) },
+        { role: "assistant", content: redactApprovalCodes(reply) },
       ]);
+      if (messages.length) rt.harness.sessions.append(sessionKey, messages);
       if (opts.result) rt.harness.sessions.putProcessed?.(sessionKey, sourceId(input.messageId), opts.result);
-      record(actor, input, reply);
+      if (!opts.privateApproval) record(actor, input, opts.result?.fileReview ? undefined : reply);
     }).immediate();
     return { reply, status, executionId: id, replayed: false, attachments };
   };
@@ -179,6 +182,7 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
       if (routed) {
         return void res.json(finish(actor, input, id, routed.status ?? "completed", routed.reply, {
           toolResult: routed.toolResult,
+          privateApproval: routed.privateApproval,
           attachments: routed.attachments,
           proposal: routed.proposal,
         }));
@@ -199,7 +203,7 @@ export async function createManagerApp(rt: Runtime, connection: ManagerConnectio
           const reply = managerReply(rt, raw);
           const result = { ...raw, reply };
           const last = messages.map((message) => message.role).lastIndexOf("assistant");
-          const spoken = last < 0 ? messages : messages.map((message, i) => i === last ? { ...message, content: reply } : message);
+          const spoken = last < 0 ? messages : messages.map((message, i) => i === last ? { ...message, content: redactApprovalCodes(reply) } : message);
           finish(actor, input, id, "completed", reply, { result, messages: spoken, proposal: actions.proposal() });
         },
       });

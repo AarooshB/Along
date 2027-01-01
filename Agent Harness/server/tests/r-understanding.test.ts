@@ -22,10 +22,11 @@ function start(replies: string[] = [], relay: "pending" | "instant" = "pending")
   const queue: (Understanding | null)[] = [];
   seen = [];
   rt = testRuntime(new MockLLMClient(replies.map((r) => say(r))), {
-    config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", apiKey: undefined, wakeWord: "along", relay } },
+    config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", contactsOnly: false, apiKey: undefined, wakeWord: "along", relay } },
     interpreter: { interpret: async (input) => { seen.push(input); return queue.shift() ?? null; } },
   });
   return async (sender: string, text: string, acts?: Act[], extra: { topic?: Understanding["topic"]; messageId?: string } = {}): Promise<ImessageOutcome> => {
+    queue.length = 0;
     if (acts) queue.push({ acts, topic: extra.topic ?? "chat" });
     return rt.imessage.handle({ conversationId: `dm-${sender}`, messageId: extra.messageId ?? `r${++n}`, sender, text, chatType: "dm" });
   };
@@ -38,6 +39,18 @@ afterEach(() => rt?.db.close());
 const askFriday = act({ intent: "ask_person", person: "the manager", text: "Can I take Friday off?" });
 
 describe("R questions and answers between people", () => {
+  it("answers an inbox check from the waiting questions, including one being delivered right now", async () => {
+    const text = start(["No questions right now."]);
+    await text(MAYA, "Ask the manager if I can take Friday off", [askFriday]);
+    const first = await text(ALEX, "any questions for me?");
+    expect(first.reply).toMatch(/^Maya asks:.*Friday off/i);
+    expect(first.reply?.match(/Friday off/gi)).toHaveLength(1);
+    expect((await text(ALEX, "Do I have any questions for me?")).reply).toMatch(/Maya.*Friday off/i);
+    await text(ALEX, "yes");
+    expect((await text(ALEX, "any questions for me?")).reply).toMatch(/no .*questions/i);
+    expect((rt.llm as MockLLMClient).callCount).toBe(0);
+  });
+
   it("asks the manager, brings back the actual answer, and only then books the day off", async () => {
     const text = start();
     const asked = await text(MAYA, "Ask the manager if I can take Friday off", [askFriday]);
@@ -153,6 +166,21 @@ describe("R tasks", () => {
     expect(await tickets()).toEqual([expect.objectContaining({ title: "checkup 3", assignee: "Maya Patel" })]);
   });
 
+  it("shows and completes active tasks behind a full page of completed tasks", async () => {
+    const text = start();
+    const manager = { companyId: COMPANIES.crunch, actor: { userId: "crunch-manager", role: "manager" as const } };
+    const create = (title: string, status: "open" | "in_progress" | "done") =>
+      rt.services.tickets.createTicket(manager, { title, status, assignee: "Maya Patel", assigneeEmployeeId: "ct-t1" });
+    const { ticket } = await create("prepare packets", "open");
+    await create("grade papers", "in_progress");
+    for (let i = 0; i < 100; i++) await create("finished " + i, "done");
+    const list = await text(MAYA, "What tasks do I have?", [act({ intent: "list_tasks", person: "me" })]);
+    expect(list.reply).toMatch(/2 open tasks.*prepare packets.*grade papers/s);
+    expect(seen[0].tasks.map(t => t.title)).toEqual(["grade papers", "prepare packets"]);
+    await text(MAYA, `mark #${ticket.id} done`, [act({ intent: "change_task", change: "done" })]);
+    expect((await rt.services.tickets.getTicket(manager, ticket.id))?.status).toBe("done");
+  });
+
   it("lists from the task list every time, so a new task shows up at once", async () => {
     const text = start();
     const mine = act({ intent: "list_tasks", person: "me" });
@@ -209,6 +237,31 @@ describe("R who can do what", () => {
 });
 
 describe("R routing", () => {
+  it("answers exact business questions from the profile even when both models are unavailable", async () => {
+    const text = start();
+    const result = await text(MAYA, "What time do we open on Saturday?");
+    expect(result.reply).toMatch(/Sat.*9am/);
+    expect((await text(MAYA, "What is our company called?")).reply).toContain("Crunch Tutor");
+    expect((await text(MAYA, "What time do we open on Weds?")).reply).toMatch(/Wed.*3pm/);
+    expect((await text(MAYA, "When do we close Thur?")).reply).toMatch(/Thu.*9pm/);
+    expect((await text(ALEX, "What's our pricing?")).reply).toContain("$50");
+    expect((await text(MAYA, "What's our cancellation policy?")).reply).toMatch(/cancel/i);
+    expect(seen).toHaveLength(0);
+    expect((rt.llm as MockLLMClient).callCount).toBe(0);
+    expect(rt.harness.sessions.get({ companyId: COMPANIES.crunch, userId: "crunch-employee",
+      sessionId: "imessage:dm-" + MAYA })[1]?.content).toBe(result.reply);
+  });
+
+  it("keeps combined questions, unknown facts and new manager notices in context", async () => {
+    const text = start(["Both questions", "Unknown policy", "Check with Alex", "Alex says we're closed."]);
+    expect((await text(MAYA, "What are our hours and what’s on my list?")).reply).toBe("Both questions");
+    expect((await text(ALEX, "What's our free pizza policy?")).reply).toBe("Unknown policy");
+    await text(ALEX, "tell Maya we are closed tomorrow", [act({ intent: "pass_message", person: "Maya", text: "we are closed tomorrow" })]);
+    const out = await text(MAYA, "Are we open tomorrow?");
+    expect(out.reply).toMatch(/Check with Alex.*closed tomorrow/is);
+    expect((await text(MAYA, "What time do we open tomorrow?")).reply).toMatch(/Alex.*closed/i);
+  });
+
   it("availability is still saved for the schedule, next to anything else in the text", async () => {
     const text = start();
     const out = await text(MAYA, "I can't work saturday, and add a task for me to fix the printer", [

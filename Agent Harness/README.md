@@ -1,10 +1,8 @@
 # Agent Harness
 
-**A local, company-scoped assistant for small businesses, built around a 4B model that runs on a laptop.** Qwen 3.5 4B (via Ollama) chooses tools and writes replies. Everything that has to be right is done by deterministic code: who you are, what you may do, what the company's facts are, what was saved, and what the schedule is.
+Along supports staff messaging through [Photon](docs/imessage-channel.md), [Telegram](docs/telegram.md) and [GREEN-API](docs/whatsapp.md). Use Claude or local Qwen with Ollama. Start with the [small service business example](examples/service-business/README.md) and [pilot guide, costs and evaluation results](docs/agent-reliability.md).
 
-It ships with a React **Playground** for testing every part of the harness, an in-browser **iMessage studio**, a dedicated **Photon manager API** for texting it from a real iPhone, and a standalone **CP-SAT scheduling service** in Python.
-
-> **On this branch (`business_integrations`):** document generation, file understanding, spreadsheets, a mock mailbox and a restricted browser, all routed through a single validated, approval-gated tool pipeline. They're [off by default](#business-integrations).
+Staff can ask for a [private work inbox, briefing or reminder](docs/telegram.md#private-checks-and-uploads) and opt in to [task completion or overdue alerts](docs/task-alerts.md). Managers can use [business tools](docs/business-integrations.md) to ask follow-up questions about uploads, review exact spreadsheet rows or approve proposed tasks. See [memory and visibility](docs/memory.md), [staff bookings](docs/staff-bookings.md) and [shift swaps](docs/shift-swaps.md).
 
 ## Contents
 
@@ -39,9 +37,11 @@ A few rules hold everywhere and are enforced in code, not in the prompt:
 - **Tenant isolation comes from the trusted identity.** The `companyId` comes only from `IdentityService.resolve()`. Trusted argument names are stripped from model tool calls, and every SQL query filters by company.
 - **Permissions are checked at execution.** Each tool declares `allowedRoles` and an access level. Hiding a tool from the model is a convenience, not the security boundary.
 - **No invented company facts.** The stored profile is rendered into the prompt with explicit `NOT PROVIDED` markers, and `get_company_profile({topic})` answers found / not provided deterministically. Writes (profile edits, ticket titles, due dates) must be grounded in the user's own text.
-- **The scheduler is a solver.** Schedules come from Google OR-Tools CP-SAT. The model only passes constraints.
+- **The scheduler is a solver.** Google OR-Tools CP-SAT builds drafts from validated constraints. The harness resolves the date range in company time, checks that restrictions match the named staff and days, and asks about ambiguity before solving. Managers can review the draft and its coverage gaps.
 - **Success claims are verified.** Writes are re-read after they run, and the reply guard blocks "done!" when verification didn't confirm it.
 - **Long-term memory is deterministic and read-only for the agent.** A consolidation job writes dated, sourced facts with an audience (`company`, `managers`, `person:<id>`), and every read filters by who can see it.
+
+The design uses repeatable tool workflows with permission checks and review at decision points. [OpenAI workspace agents](https://openai.com/index/introducing-workspace-agents-in-chatgpt/) describe the same design pattern.
 
 ## Quick start
 
@@ -90,15 +90,18 @@ Crunch Tutor's business facts come from its company sheet. Its staff, availabili
 
 | Area | What to try |
 | --- | --- |
-| **Chat** | Ask "What is our refund policy?" as an employee, or "Make next week's schedule. Theo can't work Tuesday and Sam can only do mornings" as the Harbor Lane Café manager. |
-| **Execution Inspector** | Each turn's offered tools, validated arguments, permission checks, solver exchange and verification outcome. |
+| **Chat** | Ask “What is our refund policy?” or attach a file and ask a question. Longer requests show progress from actual processing stages. The final reply reports the verified outcome. |
+| **Work** | See due work and pending actions. Open **Approvals** to inspect a proposal, including its source and exact changes, then approve or cancel it. A decision made in chat also updates its preview. |
+| **Execution Inspector** | Inspect the offered tools, validated arguments, permission checks, solver exchange and verification outcome in the developer tools. |
 | **Schedule Planner** | The draft calendar, assignments, coverage gaps, hours per employee and solver timing. Adjust availability or headcount under **Availability and coverage**, then use **Validate draft** to re-check a saved draft. **From text messages** builds a schedule from pasted lines like `Maya: I can't do Saturday`. |
 | **iMessage** | Text as any staff member or manager, by DM or in the staff group chat, on two side-by-side phones. Availability texts are collected per company. Problem reports become tasks, and "fixed it" closes them. Then, as the manager: "make next week's schedule from the staff texts". |
 | **Run with JSON** | Call any tool directly, or [call the solver API](docs/scheduling-api.md) with a complete problem. To see a shortage, set a shift's headcount above the roster. |
 | **Company Profile / Task Tickets** | Inspect and edit what the assistant knows, and the tickets it has filed. |
-| **Business** | Generated documents, uploaded files and spreadsheets (when business integrations are on). |
+| **Files** | Open generated documents, uploaded files and spreadsheets when business integrations are on. |
 
 Tool permissions follow the selected identity. Schedule changes are saved as drafts for review. Custom rosters submitted in the direct runner are previews only.
+
+The browser streams processing updates and can reconnect to the same request while it is in progress. When a requested web lookup returns no usable sources, Along says it could not verify the answer. Stored task and policy reads and straightforward sheet calculations can skip the model. [Microsoft's agent UX guidance](https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/ux-custom-engine-agent) and [OpenAI's latency guidance](https://developers.openai.com/api/docs/guides/latency-optimization) cover progress, citations and avoiding unnecessary model calls.
 
 ## Texting it from a real iPhone
 
@@ -168,12 +171,12 @@ Off by default. Set `BUSINESS_ENABLED=true` and a `BUSINESS_API_TOKEN` to regist
 | Capability | Tools | Notes |
 | --- | --- | --- |
 | Documents | `create_document` | Markdown, TXT, DOCX, PDF, CSV, XLSX from templates (reports, SOPs, invoices, proposals, …). The model supplies sections, and code renders them. |
-| Files | `file_list`, `file_search`, `file_read` | PDF, DOCX, TXT, MD, CSV, XLSX, JSON. Magic-byte and size checks, zip-bomb protection, keyword index. Content is untrusted. |
+| Files | `file_list`, `file_search`, `file_read` | PDF, DOCX, PPTX, PNG, JPG, TXT, MD, CSV, XLSX and JSON. OCR adds support for some scans. The index preserves source locations. |
 | Spreadsheets | `sheet_list`, `sheet_query`, `sheet_create`, `sheet_append`, `sheet_update`, `sheet_export`, `sheet_chart` | Revisioned workbooks. Code does the math. Formula injection is neutralized. |
 | Email (`BUSINESS_EMAIL=mock`) | `email_search`, `email_read`, `email_thread`, `email_draft`, `email_drafts`, `email_send` | A local SQLite mailbox. Sends need `APPROVE <token>`. |
 | Browser (`BUSINESS_BROWSER=fixture\|playwright`) | `browser_open`, `browser_inspect`, `browser_follow`, `browser_fill` | Exact host allowlist, private-network checks, per-session budgets. Form submissions need approval. |
 
-Every call passes through the same pipeline: ranked tool selection → schema validation → role and per-company policy (`BUSINESS_TOOL_POLICIES`) → approval → idempotency ledger → timeout-bounded execution → output validation → verification → outcome. Business tools are manager-only, and iMessage sessions don't get them yet. See [business integrations](docs/business-integrations.md) and its [benchmark](bench/business/README.md).
+The registry validates inputs, checks roles and company policy, collects approvals where needed, and verifies the result of writes. Business tools are manager-only and available in authorized private sessions. The browser and linked Telegram manager DMs accept uploads. See [business integrations](docs/business-integrations.md) and its [benchmark](bench/business/README.md).
 
 ### Benchmark results
 
@@ -213,6 +216,10 @@ Everything has a working default. These are the settings you're most likely to c
 
 ## Testing and benchmarks
 
+Run `./tests/check.sh` from the repository root for the complete offline check. Use Node 24.15 or later in the 24 series, run `npm ci` in both Agent Harness and Interaction Interface, and install `scheduling/requirements-dev.txt` into the harness's `.venv`. The script copies test inputs and installed packages into a temporary workspace and runs the harness, solver, simulated channel, browser, listener and launcher checks without live accounts or model calls.
+
+For just the harness, run these from `Agent Harness`.
+
 ```bash
 npm test              # Vitest: scripted LLM, temporary solver, SQLite test DBs (no Ollama)
 npm run test:solver   # pytest for the CP-SAT solver and FastAPI
@@ -231,7 +238,7 @@ Live benchmarks need Ollama and the solver running:
 | `npm run benchmark:external -- --variant after --repeat 2` | Web and utility tools ([results](bench/external/README.md)) |
 | `npx tsx scripts/benchmark-business.ts --mode selected --repeat 2` | Business integrations ([results](bench/business/README.md)) |
 
-When a live failure turns up: reproduce it, add a regression test (`server/tests/benchmark-regressions.test.ts` or the lettered suites), fix it in code rather than in the prompt, and re-run the benchmark.
+When a live failure turns up, reproduce it in an isolated fixture and verify both the reply and the resulting state. Keep held-out evaluations separate from cases used to develop the fix. [Anthropic's agent evaluation guide](https://www.anthropic.com/research/demystifying-evals-for-ai-agents) describes multi-turn evaluation and state-based grading.
 
 ## Project layout
 
@@ -274,6 +281,7 @@ docs/                    design docs (below)
 | Long-term memory | [memory.md](docs/memory.md) |
 | External knowledge and utility tools | [external-tools.md](docs/external-tools.md) |
 | Business integrations | [business-integrations.md](docs/business-integrations.md) |
+| Private completion and overdue watches | [task-alerts.md](docs/task-alerts.md) |
 | Testing strategy | [testing-strategy.md](docs/testing-strategy.md) |
 | Live Qwen scheduling evaluation | [scheduling-evaluation.md](docs/scheduling-evaluation.md) |
 | Progress and known limits | [progress.md](docs/progress.md) |

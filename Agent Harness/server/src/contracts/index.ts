@@ -385,8 +385,19 @@ export interface SchedulePlan {
   shifts: Shift[];
 }
 
+export interface ShiftSwapTarget {
+  employee: string;
+  /** ISO date, explicit relative day, or weekday occurring exactly once in the draft. */
+  day: string;
+  /** Local HH:MM, needed when the employee has multiple shifts on one date. */
+  start?: string;
+}
+export type ShiftSwapRequest = [ShiftSwapTarget, ShiftSwapTarget];
+
 export interface SchedulingService {
   generateSchedule(ctx: ServiceContext, request: ScheduleRequest): Promise<ScheduleResult>;
+  /** Validate two changed assignments against a complete snapshot, then append a new draft. */
+  swapShifts?(ctx: ServiceContext, request: ShiftSwapRequest): Promise<ScheduleResult>;
   listDrafts(ctx: ServiceContext, limit?: number): Promise<ScheduleDraft[]>;
   getDraft(ctx: ServiceContext, scheduleId?: number): Promise<ScheduleDraft | null>;
   validateDraft(ctx: ServiceContext, scheduleId?: number): Promise<SolverValidationResult>;
@@ -448,10 +459,44 @@ export interface CreateTicketResult {
   deduplicated: boolean;
 }
 
+/** Trusted conversation context, separate from the model's list filters. */
+export interface TicketGroup { channel: string; conversationId: string }
+
+export interface VisibleTicketsInput extends ListTicketsInput {
+  /** Private work briefing. Filter active assignments by stable roster ID before paging. */
+  briefing?: { employeeId: string; day: string; time: string };
+  /** If provided, return only deadlines on/after this date, earliest first. */
+  nextDueFrom?: string;
+}
+
+/** Read-only staff task view. Providers apply visibility and filters before totals and the display limit. */
+export interface TaskViewFilter {
+  status: TicketStatus | "active";
+  assignedTo?: { employeeId?: string; roles?: string[] };
+  deadline?: { from?: string; through?: string; before?: { day: string; time?: string }; missing?: true };
+  limit: number;
+  byAssignee?: boolean;
+}
+
+export interface TaskAssigneeCount {
+  employeeId: string | null;
+  name: string;
+  count: number;
+}
+
+export interface TaskView {
+  count: number;
+  tasks: Ticket[];
+  assignees?: TaskAssigneeCount[];
+}
+
 export interface TicketService {
   createTicket(ctx: ServiceContext, input: CreateTicketInput): Promise<CreateTicketResult>;
   /** Returns null if the ticket doesn't exist IN THIS COMPANY. */
   getTicket(ctx: ServiceContext, ticketId: number): Promise<Ticket | null>;
   updateTicket(ctx: ServiceContext, input: UpdateTicketInput): Promise<Ticket | null>;
   listTickets(ctx: ServiceContext, filter?: ListTicketsInput): Promise<Ticket[]>;
+  /** Providers with local audience data can apply visibility before the row limit. */
+  listVisibleTickets?(ctx: ServiceContext, filter: VisibleTicketsInput, group?: TicketGroup): Promise<Ticket[]>;
+  readTaskView?(ctx: ServiceContext, filter: TaskViewFilter): Promise<TaskView>;
 }

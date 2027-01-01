@@ -340,6 +340,25 @@ describe("calculate and date_time tools through the registry", () => {
     expect(noAmount.ok).toBe(false);
   });
 
+  it("finds the earliest visible deadline even behind 200 newer tasks per status", async () => {
+    const { rt, registry, ctx } = await setup();
+    const manager = await svcCtx(rt, USERS.crunchManager);
+    const staff = await toolCtx(rt, USERS.crunchEmployee);
+    const add = (title: string, status: "open" | "in_progress", dueTime?: string, assigneeEmployeeId?: string) =>
+      rt.services.tickets.createTicket(manager, { title, status, assignee: "desk", assigneeEmployeeId, dueDate: "2026-11-24", dueTime });
+    await add("Other employee", "open", "07:30", "someone-else");
+    await add("First visible", "in_progress", "08:00");
+    for (let i = 0; i < 200; i++) {
+      await add(`Later ${i}`, "open", "09:30");
+      await add(`Untimed ${i}`, "in_progress");
+    }
+    const args = { op: "until", event: "next_task_due" };
+    const mine = await registry.execute("date_time", args, staff);
+    expect(mine.ok && mine.output).toMatchObject({ time: "08:00", label: expect.stringContaining("First visible") });
+    const team = await registry.execute("date_time", args, ctx);
+    expect(team.ok && team.output).toMatchObject({ time: "07:30", label: expect.stringContaining("Other employee") });
+  });
+
   it("date_time until: a date, the next task due, and no saved shift", async () => {
     const { rt, registry, ctx } = await setup();
     const until = await registry.execute("date_time", { op: "until", date: "Dec 25" }, ctx);

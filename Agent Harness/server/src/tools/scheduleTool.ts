@@ -1,5 +1,6 @@
 import { canonicalJson } from "../harness/executionLedger";
-import type { ToolContext, ToolVerification } from "../harness/types";
+import type { RoutedCall } from "../harness/agent";
+import type { HarnessActor, ToolContext, ToolVerification } from "../harness/types";
 import type { ScheduleResult, SchedulingService } from "../contracts";
 import { ServiceError } from "../contracts/errors";
 import { agentScheduleRequestSchema, scheduleIdSchema, scheduleRequestSchema } from "../contracts/schemas";
@@ -8,12 +9,16 @@ import { errorForPeople, type ReplyGuardResult } from "../harness/replyGuard";
 import { defineTool, ToolInputError } from "../harness/toolRegistry";
 import { looksLikeThread } from "../scheduling/intake";
 import type { ToolResultSummary } from "../harness/types";
-import { describeConstraint } from "../scheduling/intake/service";
+import { describeConstraint, type IntakeService } from "../scheduling/intake/service";
 import type { ExtractedConstraint, IntakeQuestion } from "../scheduling/intake/types";
 import { serviceCtx } from "./common";
 import { needsAbsenceDate, schedulingIntent } from "./schedulingIntent";
+import { asksForLatestScheduleDraft } from "./savedScheduleQuery";
 
-export function createScheduleTools(service: SchedulingService) {
+export function createScheduleTools(service: SchedulingService, options: {
+  intake?: IntakeService;
+  timezoneOf: (companyId: string) => Promise<string>;
+}) {
   return [
     defineTool({
       name: "generate_schedule",
@@ -30,12 +35,16 @@ export function createScheduleTools(service: SchedulingService) {
       mutating: true,
       resultKind: "schedule",
       examples: SCHEDULE_EXAMPLES,
-      execute: (input, ctx) => {
-        if (ctx.source === "agent" && ctx.conversation && looksLikeThread(ctx.conversation.userMessage)) {
+      groundAgentInput: (input, ctx) => {
+        if (ctx.conversation && looksLikeThread(ctx.conversation.userMessage)) {
           throw new ToolInputError("The user pasted staff messages. Call schedule_from_messages instead; it reads them itself.");
         }
-        return service.generateSchedule(serviceCtx(ctx), ctx.confirmedProposal ? input : schedulingIntent(input, ctx));
+        if (ctx.conversation && asksForLatestScheduleDraft(ctx.conversation.userMessage)) {
+          throw new ToolInputError("This asks to see the latest saved draft. Call get_schedule to read it.");
+        }
+        return schedulingIntent(input, ctx, options);
       },
+      execute: (input, ctx) => service.generateSchedule(serviceCtx(ctx), input),
       formatForModel: summarizeSchedule,
     }),
     defineTool({
@@ -45,11 +54,15 @@ export function createScheduleTools(service: SchedulingService) {
       outputSchema: scheduleDraftSchema,
       resultKind: "schedule_draft",
       execute: async ({ scheduleId }, ctx) => {
+        if (ctx.actor.group && ctx.source === "agent") {
+          throw new ServiceError("permission_denied", "Please ask about one day in the group or request the draft privately.");
+        }
         const draft = await service.getDraft(serviceCtx(ctx), scheduleId);
         if (!draft) throw new ServiceError("not_found", scheduleId === undefined
           ? "No schedule draft is saved for this company."
           : `Schedule draft #${scheduleId} was not found for this company.`);
-        return draft;
+        // Notes can include the source of a staffing constraint from a private text.
+        return ctx.actor.group ? { ...draft, result: { ...draft.result, notes: [] } } : draft;
       },
       formatForModel: (draft) => summarizeSchedule(draft.result),
     }),
@@ -117,6 +130,7 @@ export function checkSchedulingReply(reply: string, results: ToolResultSummary[]
   if (!last || results.some((result) => result.ok && !names.includes(result.tool) && result.tool !== "get_company_profile")) return { reply };
   const corrected = (actual: string): ReplyGuardResult =>
     ({ reply: actual, reason: "rendered verified scheduling outcome" });
+  if (last.status === "awaiting_approval") return { reply };
 
   const fromMessages = last.tool === "schedule_from_messages" || last.tool === "schedule_from_staff_texts";
   if (!fromMessages && needsAbsenceDate(text)) return corrected("Which day does the employee need off?");
@@ -162,7 +176,7 @@ export function checkSchedulingReply(reply: string, results: ToolResultSummary[]
     }
     if (rejected) lines.push(`${rejected} statement(s) were not used.`);
     if (out.intake.model?.error) lines.push(`The model could not review all the ${source}. Check the draft against them.`);
-    if (out.staffTexts?.omitted) lines.push(`${out.staffTexts.omitted} older staff text(s) were left out to stay within the size limit; the newest ones were used.`);
+    if (out.staffTexts?.omitted) lines.push(`${out.staffTexts.omitted} older staff text(s) omitted for space. Active restrictions and open questions are included.`);
     r = scheduleResultSchema.parse(out.schedule);
   } else {
     r = last.tool === "get_schedule" ? scheduleDraftSchema.parse(last.output).result : scheduleResultSchema.parse(last.output);
@@ -174,12 +188,17 @@ export function checkSchedulingReply(reply: string, results: ToolResultSummary[]
     lines.push(...r.unfilledShifts.slice(0, 6).map((u) => `- ${shortage(u)}. ${u.reason}`));
     if (r.unfilledShifts.length > 6) lines.push(`${r.unfilledShifts.length - 6} more shifts have gaps. See Schedule Planner for the full list.`);
   }
-  if (r.feasible && (last.tool === "get_schedule" || /\b(list|show|who|assignments|every shift)\b/i.test(text))) {
+  if (last.tool === "get_schedule" || (r.feasible && /\b(list|show|who|assignments|every shift)\b/i.test(text))) {
     lines.push(...r.assignments.slice(0, 28).map((s) =>
       `- ${s.date} ${s.label ?? ""} ${s.start}–${s.end}: ${s.employeeNames.join(", ")}`));
     if (r.assignments.length > 28) lines.push("See Schedule Planner for all assignments.");
   }
   return corrected(lines.join("\n"));
+}
+
+export function routeSavedSchedule({ actor, text, offeredTools }: { actor: HarnessActor; text: string; offeredTools: string[] }): RoutedCall[] | undefined {
+  if (actor.group || !offeredTools.includes("get_schedule") || !asksForLatestScheduleDraft(text)) return undefined;
+  return [{ name: "get_schedule", arguments: {}, renderAnswer: (result) => checkSchedulingReply("", [result], text).reply }];
 }
 
 const SCHEDULE_EXAMPLES = [

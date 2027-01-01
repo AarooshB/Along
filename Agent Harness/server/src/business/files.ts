@@ -9,33 +9,45 @@ import type { HarnessActor } from "../harness/types";
 import type { DB } from "../local/db";
 import { MAX_INDEX_TEXT, readDocxText, readPdfText, type SourceSection } from "./documentRead";
 import { decodeUtf8 } from "./officeArchive";
+import { readPhoto } from "./ocr";
+import { readSlidesText } from "./slidesRead";
 import { parseSpreadsheet, type SpreadsheetTable } from "./spreadsheetRead";
 import { MAX_ARTIFACT_BYTES, type ArtifactRef, type ArtifactWorkspace } from "./workspace";
 
 const canonicalTypes = {
   pdf: "application/pdf",
+  png: "image/png",
+  jpg: "image/jpeg",
   docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   txt: "text/plain",
   md: "text/markdown",
   csv: "text/csv",
   xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   json: "application/json",
 } as const;
-const formatSchema = z.enum(["pdf", "docx", "txt", "md", "csv", "xlsx", "json"]);
+const formatSchema = z.enum(["pdf", "docx", "txt", "md", "csv", "xlsx", "json", "png", "jpg", "pptx"]);
 type FileFormat = z.infer<typeof formatSchema>;
 const metadataSchema = z.strictObject({
   format: formatSchema,
+  readerVersion: z.number().int().positive().optional(),
   title: z.string().optional(),
   pages: z.number().int().nonnegative().optional(),
+  slides: z.number().int().nonnegative().optional(),
+  ocrPages: z.array(z.number().int().positive()).optional(),
+  unreadPages: z.array(z.number().int().positive()).optional(),
   paragraphs: z.number().int().nonnegative().optional(),
   rows: z.number().int().nonnegative().optional(),
   sheets: z.array(z.string()).optional(),
   indexedChunks: z.number().int().nonnegative(),
   truncated: z.boolean(),
 });
-type FileMetadata = z.infer<typeof metadataSchema>;
+export type FileMetadata = z.infer<typeof metadataSchema>;
 const matchSchema = z.strictObject({ fileId: z.uuid(), name: z.string(), location: z.string(), excerpt: z.string() });
-const searchOutput = z.strictObject({ untrusted: z.literal(true), matches: z.array(matchSchema), truncated: z.boolean() });
+const searchOutput = z.strictObject({
+  untrusted: z.literal(true), matches: z.array(matchSchema), truncated: z.boolean(),
+  metadata: metadataSchema.optional(), nextOffset: z.number().int().positive().optional(),
+});
 type FileMatches = z.infer<typeof searchOutput>;
 const fileListSchema = z.strictObject({
   untrusted: z.literal(true),
@@ -47,6 +59,9 @@ const MAX_CHUNKS = 600;
 const MAX_EXCERPT = 850;
 const MAX_MATCHES = 6;
 const MAX_LIST = 12;
+const READER_VERSION = 2;
+const SUMMARY_EXCERPTS = 12;
+type ReadPurpose = "answer" | "summary" | "review";
 
 export interface PreparedFile {
   name: string;
@@ -65,8 +80,10 @@ export interface FileProvider {
   commitIndex(actor: HarnessActor, fileId: string, prepared: PreparedFile): FileMetadata;
   index(actor: HarnessActor, fileId: string, signal?: AbortSignal): Promise<FileMetadata>;
   list(actor: HarnessActor, limit?: number): FileList | Promise<FileList>;
-  search(actor: HarnessActor, query: string, limit?: number): FileMatches | Promise<FileMatches>;
-  read(actor: HarnessActor, fileId: string, query?: string, signal?: AbortSignal): Promise<FileMatches>;
+  search(actor: HarnessActor, query: string, limit?: number, fileId?: string): FileMatches | Promise<FileMatches>;
+  read(actor: HarnessActor, fileId: string, query?: string, signal?: AbortSignal, page?: number, offset?: number,
+    purpose?: ReadPurpose): Promise<FileMatches>;
+  resolveName?(actor: HarnessActor, name: string): string;
 }
 
 function identifyFile(name: string): { name: string; format: FileFormat } {
@@ -75,8 +92,8 @@ function identifyFile(name: string): { name: string; format: FileFormat } {
     throw new ToolInputError("Use a file name without paths or control characters.");
   }
   const extension = extname(normalized).toLowerCase().slice(1);
-  const format = formatSchema.safeParse(extension === "markdown" ? "md" : extension);
-  if (!format.success) throw new ToolInputError("Supported file types are PDF, DOCX, TXT, Markdown, CSV, XLSX and JSON.");
+  const format = formatSchema.safeParse(extension === "markdown" ? "md" : extension === "jpeg" ? "jpg" : extension);
+  if (!format.success) throw new ToolInputError("Supported file types are PDF, DOCX, PPTX, PNG, JPEG, TXT, Markdown, CSV, XLSX and JSON.");
   return { name: normalized, format: format.data };
 }
 
@@ -125,6 +142,21 @@ function sheetSections(tables: SpreadsheetTable[]): { sections: SourceSection[];
   return { sections, truncated: false };
 }
 
+/** Keep nearby short paragraphs together so a long Word file fits in the index. */
+function groupParagraphs(sections: SourceSection[]) {
+  const grouped: SourceSection[] = [];
+  for (const section of sections) {
+    const last = grouped.at(-1);
+    const previous = last && /^Paragraphs? (\d+)(?:–\d+)?$/.exec(last.location);
+    const next = /^Paragraph (\d+)$/.exec(section.location);
+    if (last && previous && next && last.text.length + section.text.length + 1 <= MAX_EXCERPT) {
+      last.text += "\n" + section.text;
+      last.location = `Paragraphs ${previous[1]}–${next[1]}`;
+    } else grouped.push({ ...section });
+  }
+  return grouped;
+}
+
 function chunkSections(sections: SourceSection[]): { chunks: SourceSection[]; truncated: boolean } {
   const chunks: SourceSection[] = [];
   let remaining = MAX_INDEX_TEXT;
@@ -133,7 +165,14 @@ function chunkSections(sections: SourceSection[]): { chunks: SourceSection[]; tr
     const text = section.text.trim();
     while (start < text.length) {
       if (chunks.length >= MAX_CHUNKS || remaining <= 0) return { chunks, truncated: true };
-      const end = Math.min(text.length, start + MAX_EXCERPT, start + remaining);
+      let end = Math.min(text.length, start + MAX_EXCERPT, start + remaining);
+      if (end < text.length) {
+        // Avoid breaking searchable words (or a Unicode pair) across excerpts.
+        const boundary = Math.max(text.lastIndexOf(" ", end), text.lastIndexOf("\n", end));
+        if (boundary > end - 120 && boundary > start) end = boundary;
+        else if (/[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+        if (end === start) return { chunks, truncated: true };
+      }
       const safe = clean(text.slice(start, end)).trim().slice(0, MAX_EXCERPT);
       if (safe) chunks.push({ location: section.location, text: safe });
       remaining -= end - start;
@@ -150,8 +189,16 @@ async function extract(name: string, format: FileFormat, bytes: Buffer, signal?:
     const { sections, ...metadata } = await readPdfText(bytes, signal);
     return { sections, metadata };
   }
+  if (format === "png" || format === "jpg") {
+    const text = await readPhoto(bytes, format, signal);
+    return { sections: [{ location: "Image (OCR)", text }], metadata: { pages: 1, ocrPages: [1], truncated: false } };
+  }
   if (format === "docx") {
     const { sections, ...metadata } = await readDocxText(bytes, signal);
+    return { sections: groupParagraphs(sections), metadata };
+  }
+  if (format === "pptx") {
+    const { sections, ...metadata } = await readSlidesText(bytes, signal);
     return { sections, metadata };
   }
   if (format === "csv" || format === "xlsx") {
@@ -173,7 +220,19 @@ function matchQuery(text: string): string | undefined {
   const words = (text.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((word) => !stopTerms.has(word));
   const terms = [...new Set(words.map(singular))].slice(0, 12);
   // No stemmer in unicode61: singular prefix terms let "sick days" find "sick day" and "sessions" find "session".
-  return terms.length ? terms.map((word) => `"${word.slice(0, 80)}"${word.length >= 4 ? "*" : ""}`).join(" OR ") : undefined;
+  // Words ending in y also need the plural spelling: "facility" is not a prefix of "facilities".
+  const inflected = terms.flatMap((word) => word.length > 4 && word.endsWith("y") ? [word, word.slice(0, -1) + "ies"] : [word]);
+  return inflected.length ? inflected.map((word) => `"${word.slice(0, 80)}"${word.length >= 4 ? "*" : ""}`).join(" OR ") : undefined;
+}
+
+// For a known document, the filename is identical on every page. Search only
+// the body and include common labels for totals found on bills and receipts.
+function readingQuery(text: string) {
+  const terms = matchQuery(text);
+  const money = /\b(?:total|amount|balance|how much|owe[ds]?|outstanding|unpaid)\b/i.test(text);
+  const labels = money ? '"total" OR "outstanding" OR "balance" OR "amount due" OR "payable"' : "";
+  const query = [terms, labels].filter(Boolean).join(" OR ");
+  return query ? "content : (" + query + ")" : undefined;
 }
 
 interface IndexRow { id: string; revision: number; sha256: string; metadata: string }
@@ -214,6 +273,7 @@ export class LocalFileProvider implements FileProvider {
       sha256: createHash("sha256").update(bytes).digest("hex"),
       metadata: {
         ...metadata,
+        ...(["pdf", "docx"].includes(file.format) ? { readerVersion: READER_VERSION } : {}),
         title: metadata.title ? clean(metadata.title).slice(0, 240) : undefined,
         format: file.format,
         indexedChunks: chunks.length,
@@ -259,21 +319,60 @@ export class LocalFileProvider implements FileProvider {
     };
   }
 
-  search(actor: HarnessActor, query: string, limit = 4): FileMatches {
+  search(actor: HarnessActor, query: string, limit = 4, fileId?: string): FileMatches {
     const { refs, entries } = this.currentFiles(actor);
-    return this.retrieve(actor, refs, entries, query, limit);
+    return this.retrieve(actor, fileId ? refs.filter((ref) => ref.id === fileId) : refs, entries, query, limit);
   }
 
-  async read(actor: HarnessActor, fileId: string, query?: string, signal?: AbortSignal): Promise<FileMatches> {
+  resolveName(actor: HarnessActor, value: string) {
+    return uniqueFileId(this.workspace.list(actor), value);
+  }
+
+  async read(actor: HarnessActor, fileId: string, query?: string, signal?: AbortSignal, page?: number, offset = 0,
+    purpose?: ReadPurpose): Promise<FileMatches> {
     const { ref } = this.workspace.read(actor, fileId);
     const row = this.db.prepare(`SELECT file_id AS id, revision, sha256, metadata FROM business_file_indexes
       WHERE company_id = ? AND file_id = ?`).get(actor.companyId, fileId) as IndexRow | undefined;
-    const metadata = row?.revision === ref.revision && row.sha256 === ref.sha256
-      ? metadataSchema.parse(JSON.parse(row.metadata)) : await this.index(actor, fileId, signal);
+    const cached = row?.revision === ref.revision && row.sha256 === ref.sha256
+      ? metadataSchema.parse(JSON.parse(row.metadata)) : undefined;
+    // Upgrade existing uploads on first use, without parsing the entire workspace at startup.
+    const stale = cached && ["pdf", "docx"].includes(cached.format) && (cached.readerVersion ?? 1) < READER_VERSION;
+    const metadata = !cached || stale ? await this.index(actor, fileId, signal) : cached;
     const entries = new Map([[fileId, metadata]]);
-    const found = this.retrieve(actor, [ref], entries, query, 3);
-    // Reading a named file never comes back empty: when the keywords miss, return its opening excerpts.
-    return query && !found.matches.length ? this.retrieve(actor, [ref], entries, undefined, 3) : found;
+    let location: string | undefined;
+    if (page !== undefined) {
+      const count = metadata.format === "pdf" ? metadata.pages : metadata.slides;
+      if (!count) throw new ToolInputError("Page numbers apply to PDFs and slide decks only.");
+      if (page > count) throw new ToolInputError(`That file has only ${count} ${metadata.slides ? "slides" : "pages"}.`);
+      location = `${metadata.slides ? "Slide" : "Page"} ${page}`;
+    }
+    // Broad overviews get excerpts from the full document. Targeted answers use
+    // the whole index for retrieval, with complete content only for short files.
+    if (purpose === "summary" && !page && !query && !offset && metadata.indexedChunks > SUMMARY_EXCERPTS) {
+      const selected = Array.from({ length: SUMMARY_EXCERPTS }, (_, i) =>
+        Math.round(i * (metadata.indexedChunks - 1) / (SUMMARY_EXCERPTS - 1)));
+      const sample = this.retrieve(actor, [ref], entries, undefined, SUMMARY_EXCERPTS, undefined, 0, true, selected);
+      return { ...sample, metadata, truncated: true };
+    }
+    const batch = purpose === "review" ? MAX_CHUNKS : purpose === "summary" ? SUMMARY_EXCERPTS : purpose === "answer" ? MAX_MATCHES : 4;
+    const get = (keywords?: string, start = offset) => this.retrieve(actor, [ref], entries, keywords, batch, location, start, true);
+    let found = get(purpose === "answer" && metadata.indexedChunks <= batch ? undefined : query);
+    // Preserve the explicit model tool's pagination and page fallback. A long
+    // document with no topic hit should never present its first page as evidence.
+    if (purpose !== "answer" && query && !found.matches.length &&
+        (!offset || !get(query, 0).matches.length)) found = get();
+    if (location && !found.matches.length && !offset && (purpose !== "answer" || !query)) {
+      throw new ToolInputError(`${location} has no indexed text. It may be blank, hidden or outside the reading limit.`);
+    }
+    if (purpose === "answer" && query && metadata.format === "docx") {
+      const matched = new Set(found.matches.map((match) => match.location));
+      const headings = [...new Set(found.matches.flatMap(({ location: label }) => {
+        const match = /^(.*\bTable \d+) row (\d+)$/.exec(label);
+        return match ? [match[1] + " row 1"] : [];
+      }))].filter((label) => !matched.has(label)).slice(0, 2);
+      if (headings.length) found.matches.push(...this.retrieve(actor, [ref], entries, undefined, headings.length, headings, 0, true).matches);
+    }
+    return { ...found, metadata };
   }
 
   private currentFiles(actor: HarnessActor): { refs: ArtifactRef[]; entries: Map<string, FileMetadata> } {
@@ -289,24 +388,30 @@ export class LocalFileProvider implements FileProvider {
     return { refs, entries };
   }
 
-  private retrieve(actor: HarnessActor, refs: ArtifactRef[], entries: Map<string, FileMetadata>, query: string | undefined, limit: number): FileMatches {
+  private retrieve(actor: HarnessActor, refs: ArtifactRef[], entries: Map<string, FileMetadata>, query: string | undefined, limit: number,
+    location?: string | string[], offset = 0, reading = false, ordinals?: number[]): FileMatches {
     const ids = refs.filter((ref) => entries.has(ref.id));
-    const ranked = query ? matchQuery(query) : undefined;
+    const ranked = query ? (reading ? readingQuery(query) : matchQuery(query)) : undefined;
     if (!ids.length || (query && !ranked)) return { untrusted: true, matches: [], truncated: false };
     const byId = new Map(ids.map((ref) => [ref.id, ref]));
-    const limitHits = Math.min(MAX_MATCHES, Math.max(1, limit));
+    const limitHits = Math.min(reading ? MAX_CHUNKS : MAX_MATCHES, Math.max(1, limit));
+    const locations = typeof location === "string" ? [location] : location;
     const rows = this.db.prepare(`
       SELECT file_id AS id, location, content AS excerpt FROM business_file_chunks
       WHERE company_id = ? AND file_id IN (${ids.map(() => "?").join(", ")})
+      ${locations ? `AND location IN (${locations.map(() => "?").join(", ")})` : ""}
+      ${ordinals ? `AND ordinal IN (${ordinals.map(() => "?").join(", ")})` : ""}
       ${ranked ? "AND business_file_chunks MATCH ? ORDER BY bm25(business_file_chunks, 0, 0, 0, 0, 0.4, 1), ordinal" : "ORDER BY ordinal"}
-      LIMIT ?
-    `).all(actor.companyId, ...ids.map(({ id }) => id), ...(ranked ? [ranked] : []), limitHits + 1) as ChunkRow[];
+      LIMIT ? OFFSET ?
+    `).all(actor.companyId, ...ids.map(({ id }) => id), ...(locations ?? []), ...(ordinals ?? []),
+      ...(ranked ? [ranked] : []), limitHits + 1, offset) as ChunkRow[];
     const matches = rows.slice(0, limitHits).map(({ id, location, excerpt }) => ({
       fileId: id, name: clean(byId.get(id)!.name), location, excerpt,
     }));
     return {
       untrusted: true,
       matches,
+      ...(rows.length > limitHits && ids.length === 1 ? { nextOffset: offset + limitHits } : {}),
       truncated: rows.length > limitHits || ids.some(({ id }) => entries.get(id)?.truncated),
     };
   }
@@ -317,11 +422,31 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** The model often passes the file name it was given instead of its ID. Accept one exact, unique match. */
 async function resolveFileId(provider: FileProvider, actor: HarnessActor, value: string): Promise<string> {
   if (UUID.test(value)) return value;
+  if (provider.resolveName) return provider.resolveName(actor, value);
+  return uniqueFileId((await provider.list(actor, MAX_LIST)).files, value);
+}
+
+export const mentionsFile = /\.\p{L}[\p{L}\p{N}]{0,11}(?![\p{L}\p{N}_-])/iu;
+
+/** Resolve whole file names, keeping equally named uploads ambiguous. */
+export function mentionedFiles<T extends { name: string }>(files: T[], text: string) {
+  const query = text.normalize("NFKC").toLowerCase();
+  return files.filter(file => {
+    const name = file.name.normalize("NFKC").toLowerCase();
+    let start = -1;
+    while ((start = query.indexOf(name, start + 1)) !== -1) {
+      if (start && /[\p{L}\p{N}_.-]$/u.test(query.slice(0, start))) continue;
+      if (!/^(?:[\p{L}\p{N}_-]|\.[\p{L}\p{N}])/u.test(query.slice(start + name.length))) return true;
+    }
+    return false;
+  });
+}
+
+function uniqueFileId(files: { id: string; name: string }[], value: string) {
   const key = (name: string) => name.normalize("NFKC").trim().toLowerCase();
   const stem = (name: string) => key(name).replace(/\.[a-z0-9]{1,5}$/, "");
-  const { files } = await provider.list(actor, MAX_LIST);
   const exact = files.filter((file) => key(file.name) === key(value));
-  const matches = exact.length ? exact : files.filter((file) => stem(file.name) === stem(value));
+  const matches = exact.length || mentionsFile.test(value) ? exact : files.filter((file) => stem(file.name) === stem(value));
   if (matches.length === 1) return matches[0].id;
   throw new ToolInputError(matches.length ? "Several files have that name. Call file_list and use the file ID." : "No file has that name. Call file_list for file names and IDs.");
 }
@@ -341,17 +466,21 @@ export function registerFileTools(registry: ToolRegistry, provider: FileProvider
   });
   registry.register(defineTool({
     ...common, name: "file_search", description: "Find relevant excerpts in indexed company files. Use short keywords.",
-    inputSchema: z.strictObject({ query, limit: limit(MAX_MATCHES) }), outputSchema: searchOutput,
+    inputSchema: z.strictObject({ query, limit: limit(MAX_MATCHES), fileId: z.uuid().optional() }), outputSchema: searchOutput,
     intent: (text) => /\b(?:search|find|look up|retrieve|read|check|what|which)\b[\s\S]*\b(?:files?|documents?|handbook|manual|upload\w*|attachment|employee policy)\b/i.test(text),
-    execute: ({ query, limit }, ctx) => provider.search(ctx.actor, query, limit),
+    execute: async ({ query, limit, fileId }, ctx) => {
+      const result = await provider.search(ctx.actor, query, limit, fileId);
+      return fileId ? { ...result, matches: result.matches.filter((m) => m.fileId === fileId) } : result;
+    },
     formatForModel: modelMatches,
     examples: [{ label: "Refund rules", input: { query: "refund cancellation policy" } }],
   }));
   registry.register(defineTool({
-    ...common, name: "file_read", description: "Read a few excerpts from a file by ID or exact name. Optional search keywords.",
-    inputSchema: z.strictObject({ fileId: z.string().trim().min(1).max(200), query: query.optional() }), outputSchema: searchOutput,
-    execute: async ({ fileId, query }, ctx) =>
-      provider.read(ctx.actor, await resolveFileId(provider, ctx.actor, fileId), query, ctx.signal),
+    ...common, name: "file_read", description: "Read a file by ID or exact name. For a PDF page or slide use page (starting at 1). To continue use nextOffset as offset, keeping other inputs unchanged.",
+    inputSchema: z.strictObject({ fileId: z.string().trim().min(1).max(200), query: query.optional(),
+      page: z.number().int().positive().optional(), offset: z.number().int().min(0).max(MAX_CHUNKS).optional() }), outputSchema: searchOutput,
+    execute: async ({ fileId, query, page, offset }, ctx) =>
+      provider.read(ctx.actor, await resolveFileId(provider, ctx.actor, fileId), query, ctx.signal, page, offset),
     formatForModel: modelMatches,
   }));
   registry.register(defineTool({

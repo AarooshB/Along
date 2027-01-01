@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { InteractionEngine } from "../src/engine.ts";
 import { HttpHarnessRelay } from "../src/harness.ts";
 import type { IncomingMessage, NormalizedMessage, OutboundFile, SendResult } from "../src/messaging.ts";
@@ -159,4 +160,161 @@ test("sends a file the harness returned, scoped to the sender", async (t) => {
   assert.equal(downloadedSender, PRIYA);
   assert.equal(files.length, 1);
   assert.equal(files[0].name, "open-tasks-report.pdf");
+});
+
+test("staff retries a lost response once with the original envelope, and discards conflicts", async () => {
+  const calls: RequestInit[] = [];
+  const relay = new HttpHarnessRelay("http://h", "key", async (_, init) => {
+    calls.push(init!);
+    if (calls.length === 1) throw new TypeError("dropped after processing");
+    if (calls.length === 2) return Response.json({ reply: "Saved" });
+    return Response.json({ error: "receipt conflict" }, { status: 409 });
+  });
+  const { signal } = new AbortController();
+  const envelope = inbound("add a task", "dm", []).message;
+  assert.equal(await relay.relay(envelope, signal), "Saved");
+  assert.equal(calls[0].body, calls[1].body);
+  assert.equal(calls[0].signal, calls[1].signal);
+  assert.equal(await relay.relay({ ...envelope, text: "different" }, signal), null);
+  assert.equal(calls.length, 3);
+});
+
+test("staff replays the original request if a result was truncated or failed in transit", async () => {
+  for (const partial of [new Response('{"reply":"sav'), new Response(null, { status: 500 })]) {
+    const calls: RequestInit[] = [];
+    const relay = new HttpHarnessRelay("http://h", "key", async (_, init) => {
+      calls.push(init!);
+      return calls.length === 1 ? partial : Response.json({ reply: "Saved once" });
+    }, 4000);
+    const original = inbound("add a task", "dm", []).message;
+    assert.equal(await relay.relay(original, new AbortController().signal), "Saved once");
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].body, calls[1].body);
+    assert.equal(calls[0].signal, calls[1].signal);
+  }
+});
+
+test("staff polls a busy receipt on the same deadline even after losing the initial response", async () => {
+  const calls: RequestInit[] = [];
+  const relay = new HttpHarnessRelay("http://h", "key", async (_, init) => {
+    calls.push(init!);
+    if (calls.length === 1) throw new TypeError("connection closed after processing began");
+    if (calls.length === 2) return Response.json({ code: "busy" }, { status: 409 });
+    return Response.json({ reply: "Saved once" });
+  }, 4000);
+  const original = inbound("add a task", "dm", []).message;
+  assert.equal(await relay.relay(original, new AbortController().signal), "Saved once");
+  assert.equal(calls.length, 3);
+  assert.equal(new Set(calls.map(c => c.signal)).size, 1);
+  assert.equal(new Set(calls.map(c => c.body)).size, 1);
+});
+
+test("a timeout during the original request or a busy retry keeps the inbox and send receipt recoverable", async (t) => {
+  const store = new ConversationStore(":memory:");
+  t.after(() => store.close());
+  for (const reason of ["busy", "slow"]) {
+    const sent: string[] = [];
+    let answered = false;
+    let done = 0;
+    const harness = new HttpHarnessRelay("http://h", "key", async (_, init) => {
+      if (answered) return Response.json({ reply: "Recovered" });
+      if (reason === "slow") await delay(2000, undefined, { signal: init!.signal! });
+      return Response.json({ code: "busy" }, { status: 409 });
+    }, 60);
+    const engine = new InteractionEngine(store, { mode: "harness", harness }, () => {});
+    const input = { ...inbound("save it " + reason, "dm", sent), done: () => { done++; } };
+    engine.receive(input);
+    await engine.drain();
+    assert.equal(done, 0);
+    assert.deepEqual(sent, []);
+    answered = true;
+    engine.receive(input);
+    await engine.drain();
+    assert.equal(done, 1);
+    assert.deepEqual(sent, ["Recovered"]);
+  }
+});
+
+test("a disconnected staff turn can recover on redelivery; a silent group turn stays completed", async (t) => {
+  const store = new ConversationStore(":memory:");
+  t.after(() => store.close());
+  const sent: string[] = [];
+  const relayed: string[] = [];
+  const engine = new InteractionEngine(store, { mode: "harness", harness: { async relay(m) {
+    relayed.push(m.text);
+    return m.chatType === "group" ? null : "Got it";
+  } } }, () => {});
+  const dm = inbound("add a task", "dm", sent);
+  engine.receive({ ...dm, canSend: () => false });
+  await engine.drain();
+  assert.deepEqual(sent, []);
+  engine.receive({ ...dm, message: { ...dm.message, text: "changed" } });
+  engine.receive(dm);
+  engine.receive(dm);
+  const group = inbound("free today", "group", sent);
+  engine.receive(group);
+  engine.receive(group);
+  await engine.drain();
+  assert.deepEqual(sent, ["Got it"]);
+  assert.deepEqual(relayed.filter((text) => text !== dm.message.text), ["free today"]);
+});
+
+test("deduplicates files and relays inside a turn and sends one private failure note without leaking provider diagnostics", async (t) => {
+  const store = new ConversationStore(":memory:");
+  t.after(() => store.close());
+  const sent: string[] = [];
+  const logs: string[] = [];
+  const relayed: string[] = [];
+  const files: string[] = [];
+  const another = { ...RELAY, text: "Also bring keys" };
+  const harness = {
+    relay: async () => ({ text: "Okay", attachments: [PDF, PDF], outbound: [RELAY, RELAY, another] }),
+    download: async () => ({ ...PDF, bytes: Buffer.from("pdf") }),
+  };
+  const engine = new InteractionEngine(store, { mode: "harness", harness }, (line) => logs.push(line));
+  engine.receive({
+    ...inbound("tell Alex and send a file", "dm", sent),
+    async sendTo(_, text) { relayed.push(text); throw new Error("private network diagnostic"); },
+    async sendFile(file) { files.push(file.name); return "accepted"; },
+  });
+  await engine.drain();
+  assert.deepEqual(files, [PDF.name]);
+  assert.deepEqual(relayed, [RELAY.text, another.text]);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1], /verify|confirm/);
+  assert.doesNotMatch(logs.join(" "), /private network diagnostic/);
+});
+
+test("a response cannot turn a group reply into a private artifact download", async (t) => {
+  const store = new ConversationStore(":memory:");
+  t.after(() => store.close());
+  const sent: string[] = [];
+  let downloads = 0;
+  const harness = {
+    relay: async () => ({ text: "Ask in a DM", attachments: [PDF], outbound: [] }),
+    download: async () => { downloads++; return { ...PDF, bytes: Buffer.from("pdf") }; },
+  };
+  const engine = new InteractionEngine(store, { mode: "harness", harness }, () => {});
+  engine.receive({ ...inbound("send report", "group", sent), sendFile: async () => "accepted" });
+  await engine.drain();
+  assert.equal(downloads, 0);
+  assert.deepEqual(sent, ["Ask in a DM"]);
+});
+
+test("attachment downloads stop at the byte limit, including a chunked response", async () => {
+  for (const length of ["9999999", "0"]) {
+    let pulls = 0;
+    let cancelled = false;
+    const relay = new HttpHarnessRelay("http://h", "key", async () => new Response(new ReadableStream({
+      pull(controller) {
+        pulls++;
+        controller.enqueue(new Uint8Array(1024 * 1024));
+        if (pulls === 10) controller.close();
+      },
+      cancel() { cancelled = true; },
+    }), { headers: { "content-length": length } }));
+    await assert.rejects(relay.download(PDF, new AbortController().signal, PRIYA), /too large/);
+    assert.equal(cancelled, true);
+    assert.ok(pulls <= (length === "0" ? 7 : 1));
+  }
 });

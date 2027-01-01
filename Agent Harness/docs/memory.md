@@ -1,130 +1,149 @@
 # Long-term memory
 
+A new shift can ask where last winter's pastry paperwork went. A staff member can revise Friday's availability. A manager can ask a group question without sharing their direct messages. The code in `server/src/memory/` keeps original evidence in SQLite and retrieves a small selection each turn. The answering model has read-only access.
+
+## Who can see a message
+
+Every read is scoped by the trusted company ID. The delivery context matters as much as the requester.
+
+| Source | Stored audience | Visible in a private conversation or the authenticated dashboard |
+| --- | --- | --- |
+| Telegram group or topic | `company` | Nobody by default. The Telegram setting below controls sharing. |
+| Other team groups | `company` | Everyone in that company, including staff outside the group |
+| Staff or lead DM | `person:<employeeId>` | That person, managers and the owner |
+| Manager DM | `managers` | Managers and the owner |
+| Owner DM | `owners` | The owner |
+
+**A reply delivered to a group can use only that exact group's messages.** This holds even on the first turn and when the owner asks. The channel supplies the provider and conversation ID. The model cannot set these fields. Profile, digests, recent history, automatic retrieval and `search_memory` all apply this scope. Search filters audience and dates before limiting candidates. A mixed legacy digest with ambiguous origin is withheld from group recall. Record links with unknown provenance and generated alias strings stay out of group responses.
+
+### Telegram group sharing
+
+Set `TELEGRAM_GROUP_MEMORY` on the staff server and restart it. Use a dedicated database for each bot. A Telegram forum topic has its own conversation ID, separate from the parent group and sibling topics.
+
+| Setting | Who can recall Telegram group messages in a DM |
+| --- | --- |
+| `room` (default) | Nobody, including the author and the owner. Ask in the original room or topic. |
+| `managers` | Managers and the owner |
+| `company` | Everyone in the company, including staff outside the group |
+
+The setting applies at read time to existing and new messages, assistant replies, facts, digests and conversation listings. Missing or unrecognized values use `room`. Text in a message cannot change the policy. A legacy group fact without a channel must have an exact matching transcript row proving a different provider before it can appear in a restricted DM. A mixed digest that may include a restricted group is withheld.
+
+This controls conversation recall. Previously delivered replies and separate business records such as saved [availability updates](staff-availability.md) keep their own access rules. The setting does not track group membership, delete history or change DM permissions. Treat non-Telegram groups and Telegram groups in `company` mode as company-wide. Owner texts saved with the older `managers` label retain it. The standalone Photon manager channel uses its established `managers` label too.
+
+## What persists
+
+| SQLite data | Purpose |
+| --- | --- |
+| `channel_messages` | Verbatim inbound texts and assistant replies with sender, UTC timestamp and audience. A provider redelivery with the same company, channel, conversation and message ID reuses the original row. |
+| `message_search` | SQLite FTS5 index over text and speaker. Triggers update it on writes and migration backfills earlier messages. The transcript remains authoritative. Custom SQLite builds without FTS5 use a slower substring candidate search with weaker accent and typo support. |
+| `memory_records` | Records for each employee, team decisions, equipment and manager preferences. Each fact retains a dated quote, sender, message and conversation, status and optional expiry and replacement. |
+| `memory_digests` | One extractive digest per conversation and company-local day, with speakers, message count and selected lines. |
+| `memory_cursors` | The last processed sequence in each conversation. |
+
+`MemoryConsolidator` runs 1.5 seconds after the last text in a burst, on the periodic timer and on demand. It processes a stable snapshot in pages of 5,000, recalculates the affected days and commits records, digests and cursors together. A failed rebuild leaves the prior snapshot in place. The next run can resume at its prior cursor.
+
+The rules extract availability using schedule intake, plus preferences, personal context, manager announcements and equipment reports. Questions, permission requests and relay commands stay searchable as messages. A message that arrives late can add evidence to yesterday's digest without reversing today's repair. For conflicting facts, the provider's send time wins and sequence breaks ties. A repeated preference refreshes its source. Unrelated preferences stay separate.
+
+A staff member can retract an absence in the same conversation. “Scratch that” refers to the sender's preceding message there. A firm “I can work next Friday after all” remains evidence even if it arrives before the original absence. A tentative change, preference or partial-day offer cannot cancel a confirmed full-day absence. Clearing a time limit requires explicit all-day availability. One-time Friday availability expires after that local Friday, with “next Friday” resolved in the following Monday–Sunday week. “Every Friday” can remain current for months. Expiry and supersession leave history intact. Raw messages and digests may still quote old statements, so check dates and status.
+
+An optional background step (`MEMORY_ENRICH`, off by default for cloud providers and on for Ollama) sends up to eight active facts from one audience and conversation to the configured model for search synonyms. It rechecks provenance before attaching suggestions. Those terms affect ranking only. Disable this step to avoid background model calls for aliases. Consolidation and search themselves use no embeddings or model calls.
+
+## Recall and cost
+
+1. The profile prioritizes relevant facts, then the reader's own and recent facts. With a query it keeps matching facts plus up to two for continuity, within 1,800 characters. A correction identifies the earlier value.
+2. Earlier context gets up to seven daily digests in 1,100 characters. Recent context gets up to 16 messages in 2,100 characters. The current message and matching DM text already in session history are omitted. Proactive reminders and direct acknowledgements can still appear.
+3. Up to three older related quotes can surface directly, each up to 200 characters. When fewer bytes are available, recent lines, specific evidence and high-ranking facts take priority over digests. The harness counts the JSON-encoded UTF-8 size.
+4. `search_memory({query})` looks up facts and transcript evidence. Queries use up to 12 content words. SQLite retrieves up to 200 candidate messages, then a local scorer checks names, rare words, weekday aliases, likely typos and exact numeric identifiers. Long excerpts center on a matching term. “Yesterday”, “last week”, “last month” and “from 2026-11-18” filter **when a statement was made** in the company timezone. A search without a date also follows visible replacement chains. The tool returns at most 3,000 bytes of JSON to the model. Direct API calls retain the structured search result.
+
+For a question like “Where did Nia say the amber wheel gauge was?”, the harness can run one read-only search before its first model call. The tool must be offered, the name must identify a unique employee, and the question must name a specific subject. The check uses up to six visible messages. If it finds nearby results, it looks for the subject as a phrase in that person's own words. A mix of partial matches, conflicting speakers, a date, a second request or a competing source stays with ordinary tool selection. A search with no matches can return an explicit unknown. Only the usual authorized tool result reaches the model.
+
+Search can miss synonyms and complex paraphrases. A high rank is evidence to inspect, never approval to act. Company policy and hours come from the profile, tasks from the ticket store and staffing constraints from schedule intake and the roster. A conversation fact alone cannot change any of them.
+
+“Who is off on 2026-11-27?” searches dated availability, including a Friday named indirectly. “Messages from 2026-11-27” searches the day the messages were sent. Try the [Willow Bike Service simulator](../examples/service-business/README.md#try-the-local-imessage-simulator) to compare a private correction with a group search for Friday.
+
 ## Photon manager preferences
 
-The manager API records direct messages in the existing transcript. The consolidation job recognizes explicit requests such as “Remember that we want to prioritize weekend tutoring sessions” and a correction such as “Actually, prioritize weekday tutoring sessions instead.” It stores the active preference with the original message ID, quote, manager identity and conversation. A correction needs an identifiable preference on the same subject. A reaffirmation retains one active record. The manager only receives an acknowledgment after consolidation verifies the saved fact.
+“Remember that we want to prioritize weekend tutoring sessions” and “Actually, prioritize weekday tutoring sessions instead” are explicit requests. The manager conversation acknowledges only after consolidation verifies a saved preference for that sender, conversation and message. A correction must identify one subject. A shared weekday alone cannot replace an unrelated preference. Multiple sessions can retrieve current preferences and their prior versions.
 
-“Keep in mind that I prefer parent orientation on Fridays” and similar direct requests also work. A recalled active preference ranks ahead of its superseded versions. A shared weekday alone cannot make a correction replace an unrelated preference. Delayed messages stay in the transcript while a newer active preference retains its source. The manager prompt keeps the short conversation history and can draw on bounded daily digests from the same company and manager channel after a restart. Search checks audience visibility before applying result limits.
+## Operation and compatibility
 
-Existing records and transcripts are compatible with these rules. A message skipped under the earlier parser remains searchable as a message. Recovering it as a structured preference requires a deliberate company-scoped rebuild of derived memory. The manager pilot has no public rebuild route.
+`MEMORY=off` disables transcript capture and memory recall. `MEMORY_CONSOLIDATE_MINUTES` defaults to 10. The playground API uses its testing identity (`x-user-id`). The standalone manager pilot exposes no public rebuild endpoint.
 
-Company policies and hours live in the profile. Tickets and staffing drafts live in their action stores. The model receives bounded session history and read-only memory recall. A preference informs conversation and remains distinct from the roster and solver constraints.
+| Playground route | Result |
+| --- | --- |
+| `GET /api/conversations?prefix=` | Visible conversations |
+| `GET /api/conversations/:id/messages` | Latest visible window, oldest first |
+| `GET /api/memory` | Visible records and recent digests |
+| `GET /api/memory/search?q=` | Dated, ranked evidence |
+| `POST /api/memory/consolidate` | Manager-only incremental run |
 
-The assistant remembers what people text it, across conversations, days and restarts. A staff member can say "I can't work Saturday" on Monday and "actually I can" on Wednesday. The manager who asks on Thursday then gets the corrected answer. The group chat keeps its context, so "that" and "the one Sam mentioned" make sense to the assistant.
+Earlier transcripts stay searchable. Legacy facts can lack a trusted channel or sender ID. They remain unavailable for group recall or identity-sensitive corrections until a manager deliberately rebuilds derived memory for that company with `POST /api/memory/consolidate?rebuild=1`. A rebuild reruns the current rules against retained messages. It preserves the transcript and can change which statements qualify as facts. Expiry affects recall. Stored data is retained.
 
-The design follows Supermemory's [reverse-engineering of Instinct's memory](https://supermemory.ai/blog/reverse-engineering-instinct-memory/). Like Instinct, it uses dated records with aliases and links, keyword search with no vectors, a background writer, and a read-only agent. The differences are listed [below](#differences-from-instinct). The code is in `server/src/memory/`.
+## Design evidence and evaluation
 
-```mermaid
-flowchart LR
-    T["Text (iMessage DM / group, playground chat)"] --> G["ImessageGateway / Runtime.chat"]
-    G -->|"every text + reply"| TR[("channel_messages<br/>transcript")]
-    TR --> C["Consolidation job<br/>(after each text + every 10 min)"]
-    C --> R[("memory_records<br/>dated facts, aliases, links")]
-    C --> D[("memory_digests<br/>one per conversation per day")]
-    R --> P["Profile in the system prompt"]
-    D --> P
-    TR -->|"recent messages"| P
-    R --> S["search_memory tool"]
-    TR --> S
-    P --> A["Agent (read-only)"]
-    S --> A
+The starting point was [Supermemory's third-party reconstruction of Instinct](https://supermemory.ai/blog/reverse-engineering-instinct-memory/). The separation of a writer from retrieval, dated records and aliases fits a small local service. [SQLite's external-content FTS5 documentation](https://www.sqlite.org/fts5.html#external_content_tables) covers the trigger and backfill pattern. [Anthropic's context engineering guidance](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents) informed the bounded selection of evidence.
+
+[LongMemEval](https://arxiv.org/abs/2410.10813) motivates time, updates, multi-session recall and abstention checks. [GroupMemBench](https://arxiv.org/abs/2605.14498) and [MuPPET](https://arxiv.org/abs/2606.23217) motivate separate speaker and recipient tests. The following local evaluation uses fictional messages. It measures retrieval and prompt assembly, with no model-generated answers or claims about results on the published benchmarks.
+
+From `Agent Harness`, run the following offline checks.
+
+```sh
+./node_modules/.bin/vitest run server/tests/{long-memory,j-memory,s-memory-recall,memory-routing,telegram-memory}.test.ts
+./node_modules/.bin/tsx scripts/benchmark-memory.ts
+./node_modules/.bin/tsx scripts/benchmark-memory.ts --stress
 ```
 
-## Layers
+One comparison on the same machine used 16,926 messages across 25 conversations over 365 days, three database reopens, twenty older notes buried under repeated newer terms and 90 timed queries. The script removes its temporary database after each run.
 
-| Layer | Table | What it holds |
-| --- | --- | --- |
-| Transcript | `channel_messages` | Every text from a known sender and every reply, word for word. It's idempotent per company, channel, conversation and message id. Each row has the sender (from the trusted actor), the time, and the conversation's audience. |
-| Records | `memory_records` | One record per subject: `person-<employeeId>`, `decisions` and `operations`. A record has `id`, `type`, `title`, `aliases` and `links` (`[[id]]`), plus a list of facts. |
-| Facts | inside a record | `kind` (availability, preference, personal, decision, operations or correction), `text`, `keys`, `statedOn`, `audience`, `status` (current, superseded or expired), optional `validUntil` and `supersededBy`, and `source` (conversation, message, speaker, quote). |
-| Digests | `memory_digests` | One per conversation per local day: who talked, how many messages, and the lines that mattered (facts and assistant actions). This compacts older messages. |
-| Cursors | `memory_cursors` | How far the consolidation job has read each conversation. |
+| Measurement | Original `142e6d5` | Updated |
+| --- | ---: | ---: |
+| Old note first in search | 0/20 | 20/20 |
+| Old note available automatically | 0/20 | 20/20 |
+| Combined checks passed | 5/14 | 14/14 |
+| Median search time | 24.3 ms | 8.2 ms |
+| Median memory rendering time | 430.5 ms | 6.9 ms |
+| Median group memory prompt length | 4,714 characters | 2,795 characters |
+| Import time excluding consolidation | 0.60 s | 1.28 s |
 
-## Writing: the consolidation job
+The index adds write cost. Prompt lengths count characters. Billed tokens depend on the provider and model. Timings depend on the machine and workload. The benchmark's checks include audience isolation, corrections, abstention, replays, typo tolerance and calendar dates. See `server/tests/long-memory.test.ts` for migration, rollback, daylight saving, high-volume days and prompt budget regressions.
 
-`MemoryConsolidator` (`consolidate.ts`) is the only code that writes records and digests. The agent never writes memory. The job runs 1.5 seconds after the last text in a burst, every `MEMORY_CONSOLIDATE_MINUTES` (default 10), and on demand. Runs for the same company never overlap. For every conversation it reads only the messages after the cursor, then:
+The three-year run used 50,714 messages and 2.45 million characters. It passed all 14 checks, found all 20 old notes first, and included all 20 in automatic recall. Median search took 24.4 ms and rendering took 18.2 ms.
 
-1. **Extracts facts** deterministically (`extract.ts`):
-   - **Availability** comes from the same rules the schedule intake uses (`classifyStaffText`), so memory and the schedule agree.
-   - **Preferences** ("I prefer mornings"), **personal context** ("I have exams next week"), **manager decisions** ("From now on we close at 9 on Sundays") and **equipment** ("the grinder is jammed", "fixed the grinder") come from fixed patterns.
-   - Questions are never stored as facts.
-   - A fact's text is either the speaker's own words or the intake's description of them. Nothing is invented.
-2. **Deduplicates** identical current facts.
-3. **Supersedes**:
-   - A newer fact replaces an older current fact on the same record, of the same kind or a correction, when they share a key (a weekday, a date or a topic word).
-   - For equipment, "fixed" replaces "broken" and a new "broken" replaces "fixed". Two separate problem reports both stay.
-4. **Applies corrections.** "Actually I can work Saturday after all", "never mind" and "scratch that" become a dated `correction` fact. It supersedes what the same person said before on that topic, or their latest fact if no topic is named. Old facts are marked `superseded` with `supersededBy`. They are never deleted.
-5. **Rewrites the digest** for each day the batch touched.
-6. **Expires** facts whose `validUntil` has passed. "Saturday" is remembered until that Saturday. "This weekend" lasts until Sunday. "Saturdays" and "every Saturday" don't expire.
+## Check the final answers
 
-7. **Adds search words** (`enrich.ts`, periodic run only). The model suggests other words for each new fact ("pasta": italian, noodles). They are search keys only and are never shown or treated as something a person said.
+Run the first command from `Agent Harness` to check the whole path with the bundled mock. It reads the real `search_memory` result and extracts an answer by speaker, subject and status. For model-generated answers, the second command requires a running local Ollama with `qwen3.5:4b` already installed. It contacts only `http://127.0.0.1:11434/api/chat` and never downloads a model.
 
-"Ask the manager if I can take Friday off" is a question for someone else, so it is not stored as availability.
+```sh
+env -i PATH="$PATH" node --import tsx scripts/benchmark-memory-answers.ts --extended
+env -i PATH="$PATH" node --import tsx scripts/benchmark-memory-answers.ts --extended --ollama
+```
 
-`POST /api/memory/consolidate?rebuild=1` drops the records, digests and cursors and recomputes them from the transcript. Use it after changing the extraction rules.
+Each run creates a temporary source snapshot, loads the fictional Willow shop and a second company, writes 2,002 texts spanning 400 days and reopens a disposable SQLite database twice. It skips the project's environment files, customer databases, real contacts and delivery channels. Each question starts a fresh session with only the memory search tool available. Output includes scores and counts. The script discards the temporary snapshot on exit. Omitting `--extended` selects just the eight core cases.
 
-## Reading: profile, recent messages, search
-
-`MemoryRecall` (`recall.ts`) builds what the model sees on each turn, and the context builder adds it to the system prompt:
-
-- **Team memory.** These are the current facts the actor may see, those related to the new text first, then their own, then newest, each dated with where it was said. About 2,500 characters at most; anything over is left for `search_memory`. A correction names the fact it replaces ("this REPLACES the earlier …"). The model is told that memory beats its own earlier replies.
-- **Earlier in this conversation.** For an iMessage conversation, the last 7 daily digests before today.
-- **Recent messages in this conversation.** The last 30 messages, from everyone in a group chat, at most about 4,000 characters. The message being answered isn't included here, because it is the user turn.
-- **Older related texts.** Up to three older texts that share words with the new one, so the model doesn't have to think of searching.
-- **`search_memory({query})`.** A ranked keyword search over facts and the transcript (`match.ts`). Rare words count for more than common ones, a likely typo still matches ("pazta"), and a time in the question ("yesterday", "last week", "3 days ago") limits the dates. When nothing matches, the result tells the model to say it doesn't know.
-
-## Privacy
-
-Code decides who sees what (`visibility.ts`), not the prompt.
-
-| Said in | Audience | Who can see it |
-| --- | --- | --- |
-| Group chat | `company` | Everyone in the company |
-| A staff member's DM | `person:<employeeId>` | That person and managers |
-| A manager's DM | `managers` | Managers and the owner |
-| The owner's DM | `owners` | The owner. Texts saved before 2026-12-27 keep the `managers` audience. |
-
-The profile, the recent messages, the digests, `search_memory` and the `/api/memory` and `/api/conversations` routes all filter by audience. A fact keeps the audience of the message it came from. So Priya's DM about her exams never reaches a coworker, even though it is about scheduling. Every query is also scoped by the trusted `companyId`.
-
-## The group chat
-
-- Every group text is saved, even when the assistant stays silent, so it has the whole conversation when someone addresses it.
-- Problem reports ("the dishwasher is leaking") and finished tasks ("fixed the dishwasher") reach the assistant without the wake word. A code guard (`focusTicketTools`) then gives the model only the tools to file the task, or only the tools to close it. This means a new report is filed even when memory says that machine was fixed before.
-- Staff can close tickets they reported, as well as ones assigned to them.
-- A staff member's correction ("actually I can work Saturday") is also saved with their staff texts, so `schedule_from_staff_texts` cancels the earlier absence.
-
-## API
-
-All routes take the testing identity in `x-user-id`.
-
-| Route | What it does |
+| Probe | Required final answer |
 | --- | --- |
-| `GET /api/conversations?prefix=` | Saved conversations the identity may see |
-| `GET /api/conversations/:id/messages` | One conversation, oldest first |
-| `GET /api/memory` | Records (with the facts the identity may see) and recent digests |
-| `GET /api/memory/search?q=` | The same search as `search_memory` |
-| `POST /api/memory/consolidate` (managers) | Run the job now. Add `?rebuild=1` to recompute everything. |
+| A drawer named 400 days ago | The original code |
+| A corrected cable label | The new code, with the old one visible in the evidence |
+| A manager asking privately about a staff DM | The authorized code |
+| No matching statement | `UNKNOWN` |
+| A different speaker named the label | `UNKNOWN`, even with the other speaker's answer visible |
+| Same name and employee ID in another company | `UNKNOWN` |
+| A coworker asking about the staff DM | `UNKNOWN` |
+| A manager asking about that DM in a group | `UNKNOWN` |
 
-The iMessage studio reads its threads from these routes, so conversations survive reloads. It polls every 4 seconds, so texts from a real phone appear too. Its side panels show tasks, the latest draft and what the assistant remembers.
+After normalizing case, surrounding punctuation and markup, the **final reply** must match the requested code or `UNKNOWN`. A positive answer needs visible evidence. Restricted codes in the model's evidence or final reply fail the check. The script also checks that the private and other-company controls exist for an authorized reader.
 
-## Settings
+The six extra cases include three natural questions without formatting instructions, a wrong-week query, an owner asking in another group, and an absent item whose name combines two real items. Natural replies must name only the right code or express uncertainty without a code. The other three require exactly `UNKNOWN`.
 
-| Variable | Default | Effect |
-| --- | --- | --- |
-| `MEMORY` | `on` | `off` disables the transcript, memory, `search_memory` and the memory prompt sections |
-| `MEMORY_CONSOLIDATE_MINUTES` | `10` | Interval of the background run that also expires dated facts |
+The scripted check passed 14/14. Local Qwen 3.5 4B runs used temperature zero, a 16,384-token context, one tool round per turn and up to 128 generated tokens per request. These are narrow checks on short factual answers. Model versions and repeated runs can change results. They do not measure general conversation quality or results from cloud providers.
 
-## Differences from Instinct
+In a paired local run, the control used the same sources with the memory routing hook and its tool selection hint removed. Six of the 14 questions took the early search path. Both runs kept restricted codes out of the model's evidence and replies.
 
-| Instinct (as reverse-engineered) | Here | Why |
-| --- | --- | --- |
-| Markdown files in git | SQLite rows, with old facts kept as `superseded` or `expired` | The harness already stores everything in SQLite. This gives the same history with no second store. |
-| A model writes the memory once a day | Deterministic rules after every text | A 4B local model is unreliable at writing memory, and the repo's rule is to prefer code over prompts. Writing is cheap, so there's no 24-hour lag. |
-| One user's memory | One company's memory with per-message audiences | Group chats and DMs share a team, so privacy has to be enforced per fact. |
-| Forgetting isn't automatic | Dated facts expire | The article calls the lack of automatic forgetting a gap. |
+| Local Qwen 3.5 4B, 400 days | Control | With early search |
+| --- | ---: | ---: |
+| Correct final answers | 14/14 | 14/14 |
+| Model requests | 26 | 20 |
+| Reported prompt tokens | 58,715 | 47,418 |
+| Generated tokens | 429 | 247 |
 
-## Limits
-
-- Extraction is pattern-based. Facts the patterns don't cover stay in the transcript, where `search_memory` and the recent-messages window still find them, but they don't become records.
-- Supersession uses shared keys. "I can't do the 28th" and "I can do Saturday" only match when the rules resolve both to the same date.
-- Digests are extractive (quoted lines), not prose summaries.
+An earlier trial selected the tool by question wording alone. It returned a drawer code for an “amber torque gauge” after seeing an amber **wheel** gauge and a **spare** torque gauge. The visible-phrase check defers that question to normal selection. This protects against that specific failure, with one small local lookup before the routed search.

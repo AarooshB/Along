@@ -1,241 +1,433 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { redactApprovalCodes } from "../../server/src/harness/approvalText";
 import { redactTrace } from "../../server/src/harness/traceRedaction";
 import {
   api,
   PlaygroundAccessError,
+  PlaygroundRequestError,
   setPlaygroundAccessToken,
   type Actor,
+  type AgentTurnResult,
+  type ArtifactRef,
+  type ChatRequest,
   type CompanySummary,
   type Health,
-  type ProfileResponse,
-  type ScheduleResult,
+  type ImessageOutcome,
   type ScheduleDraft,
-  type Ticket,
+  type ScheduleResult,
   type ToolExecutionResult,
   type ToolInfo,
   type TraceEvent,
-  type ImessageOutcome,
 } from "./api";
-import { ChatPanel, type ChatEntry } from "./components/ChatPanel";
+import { ChatConnectionError, type ChatProgress } from "./chatStream";
+import { MAX_UPLOAD_BYTES } from "./components/BusinessArtifacts";
+import { ChatPanel, approvalDecisions, approvalExpired, approvalKey, replyEntry, userEntry, type ChatEntry } from "./components/ChatPanel";
 import { ImessageStudio } from "./components/ImessageStudio";
-import { ResultsPanel } from "./components/ResultsPanel";
 import { SchedulePlanner } from "./components/SchedulePlanner";
 import { ScenarioPanel, type ScenarioRun } from "./components/ScenarioPanel";
 import { ToolRunner } from "./components/ToolRunner";
 import { TracePanel, type TraceTurn } from "./components/TracePanel";
+import { WorkRail, WorkView, type WorkTab } from "./components/WorkView";
+import { AlongMark, WorkspaceIcon } from "./components/WorkspaceIcon";
 import type { Scenario } from "./scenarios";
+import { errorMessage, useWorkspaceData } from "./workspaceData";
 
 const newSessionId = () => `web-${crypto.randomUUID().slice(0, 8)}`;
 const STORAGE_KEY = "harness.identity";
+const scheduleTools = ["generate_schedule", "validate_schedule", "get_schedule", "schedule_from_messages", "schedule_from_staff_texts"];
+const taskWrites = ["create_ticket", "update_ticket"];
+type View = "chat" | "work" | "schedule" | "imessage" | "testing";
+type TestingTab = "trace" | "runner" | "scenarios";
+type Scope = Pick<ChatRequest, "userId" | "sessionId">;
+
+function initialScope(): Scope {
+  let userId = "cafe-manager";
+  try {
+    userId = localStorage.getItem(STORAGE_KEY) ?? userId;
+  } catch {
+    // A blocked storage API only affects the remembered testing identity.
+  }
+  return { userId, sessionId: newSessionId() };
+}
+
+const loadSchedule = async (uid: string) => (await api.schedules(uid))[0]?.result ?? null;
+const loadProfile = async (uid: string) => {
+  try {
+    return await api.profile(uid);
+  } catch (error) {
+    if (error instanceof PlaygroundRequestError && error.status === 404) return null;
+    throw error;
+  }
+};
 
 export function App() {
+  const [scope, setScope] = useState(initialScope);
+  const activeScope = useRef(scope);
+  const { userId, sessionId } = scope;
   const [companies, setCompanies] = useState<CompanySummary[]>([]);
   const [identities, setIdentities] = useState<Actor[]>([]);
-  const [userId, setUserId] = useState<string>(() => {
-    try {
-      return localStorage.getItem(STORAGE_KEY) ?? "cafe-manager";
-    } catch {
-      return "cafe-manager";
-    }
-  });
-  const [view, setView] = useState<"playground" | "schedule" | "imessage">("playground");
-  const activeUser = useRef(userId);
-  activeUser.current = userId;
-  const [sessionId, setSessionId] = useState(newSessionId);
-  const [messages, setMessages] = useState<ChatEntry[]>([]);
+  const [view, setView] = useState<View>("chat");
+  const [workTab, setWorkTab] = useState<WorkTab>("tasks");
+  const [settings, setSettings] = useState(false);
+  const [testingTab, setTestingTab] = useState<TestingTab>("trace");
+  const [scenarioRuns, setScenarioRuns] = useState<Record<string, ScenarioRun>>({});
   const [turns, setTurns] = useState<TraceTurn[]>([]);
-  const [busy, setBusy] = useState(false);
+  const [messages, setMessages] = useState<ChatEntry[]>([]);
+  const [draft, setDraft] = useState("");
+  const [focusRevision, setFocusRevision] = useState(0);
+  const [approvalFocusRevision, setApprovalFocusRevision] = useState(0);
   const [health, setHealth] = useState<Health | null>(null);
   const [accessIssue, setAccessIssue] = useState<PlaygroundAccessError | null>(null);
   const [accessRevision, setAccessRevision] = useState(0);
-  const [tools, setTools] = useState<ToolInfo[]>([]);
-  const [schedule, setSchedule] = useState<ScheduleResult | null>(null);
-  const [tickets, setTickets] = useState<Ticket[]>([]);
-  const [profile, setProfile] = useState<ProfileResponse | null>(null);
-  const [middleTab, setMiddleTab] = useState<"trace" | "runner" | "scenarios">("trace");
-  const [flash, setFlash] = useState<string | null>(null);
-  const [artifactRefresh, setArtifactRefresh] = useState(0);
-  const [scenarioRuns, setScenarioRuns] = useState<Record<string, ScenarioRun>>({});
+  const [loading, setLoading] = useState(true);
+  const [connectionError, setConnectionError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [uploadBusy, setUploadBusy] = useState(false);
+  const [uploadNotice, setUploadNotice] = useState("");
+  const [uploadError, setUploadError] = useState("");
+  const [downloadError, setDownloadError] = useState("");
+  const [progress, setProgress] = useState<ChatProgress | null>(null);
+  const [, setApprovalClock] = useState(0);
+  const [interrupted, setInterrupted] = useState<{ request: ChatRequest; notice: string } | null>(null);
+  const requestActive = useRef<AbortController | null>(null);
+  const interruptedRequest = useRef<ChatRequest | null>(null);
+  const uploadActive = useRef(false);
+  const setupActive = useRef(false);
+  const [scenarioBusy, setScenarioBusy] = useState(false);
 
-  const actor = identities.find((i) => i.userId === userId) ?? null;
-  const company = companies.find((c) => c.companyId === actor?.companyId) ?? null;
-  const connected = health !== null;
+  const actor = identities.find((entry) => entry.userId === userId) ?? null;
+  const company = companies.find((entry) => entry.companyId === actor?.companyId) ?? null;
+  const companyName = company?.businessName ?? actor?.companyId ?? null;
+  const manager = actor?.role === "manager";
   const protectTrace = health?.businessEnabled === true;
-  const scopedSchedule = schedule?.companyId === actor?.companyId ? schedule : null;
+  const ready = !!health && !!actor;
+  const fileAccess = ready && protectTrace && manager;
+  const operationsBlocked = busy || uploadBusy || scenarioBusy || !!interrupted;
+  const userScope = ready ? userId : null;
+
+  const tasks = useWorkspaceData(userScope, api.tickets);
+  const files = useWorkspaceData(fileAccess ? userId : null, api.artifacts);
+  const profile = useWorkspaceData(userScope, loadProfile, view === "work" && workTab === "profile");
+  const schedule = useWorkspaceData(userScope, loadSchedule, view === "schedule" || (view === "work" && workTab === "schedule"));
+  const tools = useWorkspaceData<ToolInfo[]>(ready ? "playground" : null, api.tools, view === "testing" && testingTab === "runner");
   const scopedTurns = turns.filter((turn) => turn.userId === userId);
-  const companyIdentities = useMemo(
-    () => identities.filter((i) => i.companyId === actor?.companyId),
-    [identities, actor?.companyId],
-  );
+  const now = Date.now();
+  const decisions = approvalDecisions(messages, interrupted?.request.messageId ?? (busy ? messages.at(-1)?.id : undefined));
+  const nextApprovalExpiry = Math.min(Infinity, ...messages.flatMap((entry) => entry.proposals?.items
+    .filter((item) => !approvalExpired(item, now) && !decisions.has(approvalKey(item)))
+    .map((item) => Date.parse(item.expiresAt)).filter(Number.isFinite) ?? []));
+  const pendingApprovals = new Set(messages.flatMap((entry) => entry.proposals?.items
+    .filter((item) => !decisions.has(approvalKey(item)) && !approvalExpired(item, now))
+    .map(approvalKey) ?? [])).size;
+
+  useEffect(() => {
+    if (!Number.isFinite(nextApprovalExpiry)) return;
+    const timer = setTimeout(() => setApprovalClock((revision) => revision + 1), Math.max(0, nextApprovalExpiry - Date.now() + 25));
+    return () => clearTimeout(timer);
+  }, [nextApprovalExpiry]);
+
+  const changeScope = useCallback((next: Scope) => {
+    activeScope.current = next;
+    setScope(next);
+    setDraft("");
+    setFocusRevision(0);
+    setApprovalFocusRevision(0);
+    setMessages([]);
+    setInterrupted(null);
+    interruptedRequest.current = null;
+    setUploadNotice("");
+    setUploadError("");
+    setDownloadError("");
+    try {
+      localStorage.setItem(STORAGE_KEY, next.userId);
+    } catch {
+      // Browsers with storage disabled can still select an identity per tab.
+    }
+  }, []);
 
   const loadDirectory = useCallback(async () => {
-    const [cs, ids] = await Promise.all([api.companies(), api.identities()]);
-    setCompanies(cs);
-    setIdentities(ids);
-    return ids;
-  }, []);
-
-  const refreshData = useCallback(async (uid: string) => {
-    await Promise.all([
-      api.tickets(uid).catch(() => []).then((rows) => { if (activeUser.current === uid) setTickets(rows); }),
-      api.profile(uid).catch(() => null).then((row) => { if (activeUser.current === uid) setProfile(row); }),
-      api
-        .schedules(uid)
-        .catch(() => [])
-        .then((drafts) => { if (activeUser.current === uid) setSchedule(drafts[0]?.result ?? null); }),
-    ]);
+    const [availableCompanies, availableIdentities] = await Promise.all([api.companies(), api.identities()]);
+    return { availableCompanies, availableIdentities };
   }, []);
 
   useEffect(() => {
-    api.health().then((result) => {
-      setHealth(result);
-      setAccessIssue(null);
-      api.tools().then(setTools).catch(() => {});
-      loadDirectory().then((ids) => {
-        if (!ids.some((i) => i.userId === activeUser.current) && ids[0]) setUserId(ids[0].userId);
-      }).catch(() => {});
-    }).catch((err: unknown) => {
-      setHealth(null);
-      setAccessIssue(err instanceof PlaygroundAccessError ? err : null);
+    let active = true;
+    queueMicrotask(async () => {
+      if (!active) return;
+      setLoading(true);
+      setConnectionError("");
+      try {
+        const result = await api.health();
+        if (!active) return;
+        setHealth(result);
+        setAccessIssue(null);
+        const { availableCompanies, availableIdentities } = await loadDirectory();
+        if (!active) return;
+        if (!availableIdentities.some((entry) => entry.userId === activeScope.current.userId) && availableIdentities[0]) {
+          changeScope({ userId: availableIdentities[0].userId, sessionId: newSessionId() });
+        }
+        setCompanies(availableCompanies);
+        setIdentities(availableIdentities);
+        if (!availableIdentities.length) setConnectionError("This workspace has no testing identities.");
+      } catch (error) {
+        if (!active) return;
+        setHealth(null);
+        if (error instanceof PlaygroundAccessError) setAccessIssue(error);
+        else setConnectionError("Couldn’t connect to the workspace.");
+      } finally {
+        if (active) setLoading(false);
+      }
     });
-  }, [accessRevision, loadDirectory]);
+    return () => { active = false; };
+  }, [accessRevision, changeScope, loadDirectory]);
 
-  // Switching identity (and therefore possibly company) starts a fresh conversation
-  // and reloads every panel for that identity's company.
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, userId);
-    } catch {
-      /* ignore */
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    function resize() {
+      // On mobile, the keyboard often resizes only the visual viewport.
+      if (!viewport) return;
+      if (viewport.scale === 1) {
+        document.documentElement.style.setProperty("--workspace-height", `${Math.round(viewport.height)}px`);
+      } else {
+        document.documentElement.style.removeProperty("--workspace-height");
+      }
     }
-    setSessionId(newSessionId());
-    setMessages([]);
-    setSchedule(null);
-    setTickets([]);
-    setProfile(null);
-    if (connected) refreshData(userId);
-  }, [userId, refreshData, connected]);
+    resize();
+    viewport.addEventListener("resize", resize);
+    return () => {
+      viewport.removeEventListener("resize", resize);
+      document.documentElement.style.removeProperty("--workspace-height");
+    };
+  }, []);
 
-  // Texts (iMessage studio or a real phone) change tickets and drafts on the server: reload on every view switch.
-  useEffect(() => {
-    if (connected) refreshData(activeUser.current);
-  }, [view, refreshData, connected]);
+  function switchIdentity(next: string) {
+    if (next !== activeScope.current.userId && !operationsBlocked) {
+      changeScope({ userId: next, sessionId: newSessionId() });
+      if (workTab === "files") setWorkTab("tasks");
+    }
+  }
 
   function switchCompany(companyId: string) {
-    const ids = identities.filter((i) => i.companyId === companyId);
-    const sameRole = ids.find((i) => i.role === actor?.role) ?? ids[0];
-    if (sameRole) setUserId(sameRole.userId);
+    const ids = identities.filter((entry) => entry.companyId === companyId);
+    const next = ids.find((entry) => entry.role === actor?.role) ?? ids[0];
+    if (next) switchIdentity(next.userId);
   }
 
-  const applyToolOutput = useCallback(
-    (kind: string | undefined, output: unknown) => {
-      if (activeUser.current !== userId) return;
-      if (kind === "schedule" || kind === "schedule_draft") {
-        setSchedule(kind === "schedule_draft" ? (output as ScheduleDraft).result : output as ScheduleResult);
-        setFlash(`schedule:${Date.now()}`);
-      } else if (kind === "schedule_intake") {
-        // schedule_from_messages returns { intake, schedule }; show the schedule like generate_schedule does.
-        const result = (output as { schedule?: ScheduleResult } | null)?.schedule;
-        if (result) {
-          setSchedule(result);
-          setFlash(`schedule:${Date.now()}`);
-        }
-      } else if (kind === "ticket" || kind === "tickets") {
-        api.tickets(userId).then((rows) => { if (activeUser.current === userId) setTickets(rows); }).catch(() => {});
-        setFlash(`tickets:${Date.now()}`);
-      } else if (kind === "company_profile" || kind === "company_profile_update") {
-        api.profile(userId).then((row) => { if (activeUser.current === userId) setProfile(row); }).catch(() => {});
-        setFlash(`profile:${Date.now()}`);
-      }
-    },
-    [userId],
-  );
+  function openWork(tab: WorkTab) {
+    setWorkTab(tab);
+    setView("work");
+  }
 
-  async function send(text: string, asUser = userId, session = sessionId) {
-    setMessages((m) => [...m, { role: "user", content: text }]);
+  function ask(text: string) {
+    if (!ready || interruptedRequest.current) return;
+    setDraft((previous) => previous && previous !== text ? `${previous.trimEnd()}\n\n${text}` : text);
+    setView("chat");
+    setFocusRevision((old) => old + 1);
+  }
+
+  function applyToolOutputs(outputs: Pick<AgentTurnResult["toolResults"][number], "tool" | "resultKind" | "output" | "ok">[]) {
+    if (activeScope.current.userId !== userId) return;
+    let updateTasks = false;
+    let updateProfile = false;
+    let updateFiles = false;
+    for (const { tool, resultKind, output, ok } of outputs) {
+      if (!ok) continue;
+      if (resultKind === "schedule") schedule.setValue(output as ScheduleResult);
+      else if (resultKind === "schedule_draft") schedule.setValue((output as ScheduleDraft).result);
+      else if (resultKind === "schedule_intake") {
+        const draft = (output as { schedule?: ScheduleResult } | null)?.schedule;
+        if (draft) schedule.setValue(draft);
+      }
+      updateTasks ||= resultKind === "ticket" || taskWrites.includes(tool);
+      updateProfile ||= resultKind === "company_profile_update";
+      updateFiles ||= resultKind === "artifact" || resultKind === "spreadsheet_update";
+    }
+    if (updateTasks) void tasks.refresh();
+    if (updateProfile) void profile.refresh();
+    if (updateFiles) void files.refresh();
+  }
+  const currentToolOutput = useRef(applyToolOutputs);
+  currentToolOutput.current = applyToolOutputs;
+
+  function addTrace(result: AgentTurnResult, label: string, source = "Request") {
+    const turnUser = result.actor.userId;
+    setTurns((previous) => [{
+      id: result.turnId,
+      source: "chat",
+      userId: turnUser,
+      label: protectTrace ? `${source} ${result.turnId.slice(0, 8)}` : redactApprovalCodes(label),
+      who: protectTrace ? result.actor.role : `${result.actor.displayName} @ ${companies.find((entry) => entry.companyId === result.actor.companyId)?.businessName ?? result.actor.companyId}`,
+      events: result.trace ?? [],
+      at: new Date(),
+      durationMs: result.durationMs,
+    }, ...previous.filter((turn) => turn.id !== result.turnId)]);
+  }
+
+  async function runRequest(request: ChatRequest, retry = false) {
+    if (requestActive.current || uploadActive.current || activeScope.current.userId !== request.userId ||
+        activeScope.current.sessionId !== request.sessionId) return null;
+    const controller = new AbortController();
+    requestActive.current = controller;
     setBusy(true);
+    setInterrupted(null);
+    setProgress(null);
+    if (!retry) setMessages((previous) => [...previous, userEntry(request.messageId, request.message, previous)]);
+
     try {
-      const result = await api.chat(asUser, session, text);
-      if (activeUser.current === asUser) setMessages((m) => [
-        ...m,
-        {
-          role: result.failed ? "error" : "assistant",
-          content: result.reply,
-          durationMs: result.durationMs,
-          tools: result.toolResults.map((t) => ({ name: t.tool, ok: t.ok, errorType: t.errorType })),
-        },
-      ]);
-      setTurns((t) => [
-        {
-          id: crypto.randomUUID(),
-          source: "chat",
-          userId: asUser,
-          label: protectTrace ? `Request ${result.turnId.slice(0, 8)}` : text,
-          who: protectTrace ? result.actor.role : `${result.actor.displayName} @ ${company?.businessName ?? result.actor.companyId}`,
-          events: result.trace ?? [],
-          at: new Date(),
-          durationMs: result.durationMs,
-        },
-        ...t,
-      ]);
-      for (const r of result.toolResults ?? []) if (r.ok) applyToolOutput(r.resultKind, r.output);
+      const result = await api.chatStream(request, setProgress, controller.signal);
+      if (result.actor.userId !== request.userId || result.sessionId !== request.sessionId) {
+        throw new ChatConnectionError();
+      }
+      interruptedRequest.current = null;
+      if (activeScope.current.sessionId !== request.sessionId) return null;
+      setMessages((previous) => [...previous.filter((message) => message.id !== result.turnId), replyEntry(result, request.messageId)]);
+      addTrace(result, request.message);
+      currentToolOutput.current(result.toolResults);
       return result;
-    } catch (err) {
-      if (activeUser.current === asUser) setMessages((m) => [...m, { role: "error", content: `Request failed: ${String(err)}` }]);
+    } catch (error) {
+      if (activeScope.current.sessionId !== request.sessionId) return null;
+      if (error instanceof ChatConnectionError ||
+          error instanceof PlaygroundAccessError ||
+          (error instanceof PlaygroundRequestError && (error.status === 429 || error.status === 503))) {
+        interruptedRequest.current = request;
+        const notice = controller.signal.aborted
+          ? "You stopped waiting. Along may still be working on this request."
+          : error instanceof PlaygroundAccessError ? error.message : errorMessage(error);
+        setInterrupted({ request, notice });
+        if (error instanceof PlaygroundAccessError) setAccessIssue(error);
+      } else {
+        interruptedRequest.current = null;
+        setMessages((previous) => [...previous, { id: `error-${request.messageId}`, role: "error", content: errorMessage(error) }]);
+      }
       return null;
     } finally {
-      setBusy(false);
+      if (requestActive.current === controller) {
+        requestActive.current = null;
+        setBusy(false);
+        setProgress(null);
+      }
     }
   }
 
-  async function reset() {
-    await api.resetChat(userId, sessionId).catch(() => {});
-    setSessionId(newSessionId());
-    setMessages([]);
+  function send(message: string) {
+    if (!ready || requestActive.current || uploadActive.current || setupActive.current || interruptedRequest.current) return;
+    void runRequest({ ...activeScope.current, message, messageId: crypto.randomUUID() });
+    setDraft((previous) => previous.trim() === message ? "" : previous);
   }
 
-  async function runScenario(s: Scenario) {
-    // Each scenario runs in a fresh session as its own identity.
-    if (s.userId !== userId) setUserId(s.userId);
-    for (const step of s.setup ?? []) await api.callTool(step.userId, step.tool, step.args).catch(() => {});
-    const session = newSessionId();
-    setSessionId(session);
-    setMessages([]);
-    setMiddleTab("scenarios");
-    const result = await send(s.prompt, s.userId, session);
-    if (result) {
-      setScenarioRuns((r) => ({
-        ...r,
-        [s.id]: {
+  function reset() {
+    if (operationsBlocked || requestActive.current || uploadActive.current || setupActive.current) return;
+    const current = activeScope.current;
+    changeScope({ ...current, sessionId: newSessionId() });
+    if (ready && messages.length) void api.resetChat(current.userId, current.sessionId).catch(() => {});
+  }
+
+  function leaveRequest() {
+    const request = interruptedRequest.current;
+    if (!request) return;
+    interruptedRequest.current = null;
+    setInterrupted(null);
+    setMessages((previous) => [...previous, {
+      id: `left-${request.messageId}`,
+      role: "error",
+      content: "You left this request. If it was already running, it may still finish.",
+    }]);
+  }
+
+  async function upload(file: File) {
+    if (!fileAccess || uploadActive.current || requestActive.current || setupActive.current || interruptedRequest.current) return;
+    setUploadNotice("");
+    setUploadError("");
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setUploadError("This file is larger than 5 MiB. Choose a smaller file.");
+      return;
+    }
+    const current = activeScope.current;
+    uploadActive.current = true;
+    setUploadBusy(true);
+    try {
+      const artifact = await api.uploadArtifact(current.userId, file, current.sessionId);
+      if (activeScope.current !== current) return;
+      const { name, metadata, suggestion } = artifact;
+      const notes = [metadata.indexedChunks ? `${name} is ready for questions.` : `Along could save ${name}, but found no searchable text.`];
+      if (metadata.ocrPages?.length) notes.push("Read with OCR. Check important names and numbers against the original.");
+      if (metadata.unreadPages?.length) notes.push(`Couldn’t read all text on pages ${metadata.unreadPages.join(", ")}.`);
+      if (metadata.truncated) notes.push("Only part of the file was indexed.");
+      if (suggestion) notes.push(suggestion);
+      const notice = notes.join("\n");
+      setUploadNotice(notice);
+      setMessages((previous) => [...previous, {
+        id: `upload-${artifact.id}`,
+        role: "upload",
+        content: notice,
+        files: [artifact],
+      }]);
+      if (files.data.value) files.setValue((known) => [artifact, ...(known ?? []).filter((entry) => entry.id !== artifact.id)]);
+      else void files.refresh();
+    } catch (error) {
+      if (activeScope.current === current) setUploadError(`Couldn’t upload the file. ${errorMessage(error)}`);
+    } finally {
+      uploadActive.current = false;
+      setUploadBusy(false);
+    }
+  }
+
+  async function download(artifact: ArtifactRef) {
+    if (!fileAccess) return;
+    const current = activeScope.current;
+    setDownloadError("");
+    try {
+      const blob = await api.downloadArtifact(current.userId, artifact.id);
+      if (activeScope.current !== current) return;
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = artifact.name;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1_000);
+    } catch (error) {
+      if (activeScope.current === current) setDownloadError(errorMessage(error));
+    }
+  }
+
+  async function runScenario(scenario: Scenario) {
+    if (operationsBlocked || requestActive.current || uploadActive.current || setupActive.current) return;
+    setupActive.current = true;
+    setScenarioBusy(true);
+    const next = { userId: scenario.userId, sessionId: newSessionId() };
+    changeScope(next);
+    try {
+      for (const step of scenario.setup ?? []) await api.callTool(step.userId, step.tool, step.args);
+      const result = await runRequest({ ...next, message: scenario.prompt, messageId: crypto.randomUUID() });
+      if (result) setScenarioRuns((previous) => ({
+        ...previous,
+        [scenario.id]: {
           reply: result.reply,
-          tools: result.toolResults.map((t) => `${t.tool}${t.ok ? "" : ` (${t.errorType})`}`),
+          tools: result.toolResults.map((tool) => `${tool.tool}${tool.ok ? "" : ` (${tool.errorType})`}`),
           durationMs: result.durationMs,
           verdict: null,
         },
       }));
+    } catch (error) {
+      setScenarioRuns((previous) => ({
+        ...previous,
+        [scenario.id]: { reply: errorMessage(error), tools: [], durationMs: 0, verdict: null },
+      }));
+    } finally {
+      setupActive.current = false;
+      setScenarioBusy(false);
     }
-    refreshData(s.userId);
   }
 
   function onImessage(text: string, outcome: ImessageOutcome) {
     const turn = outcome.turn;
     if (turn) {
-      setTurns((t) => [
-        {
-          id: crypto.randomUUID(),
-          source: "chat",
-          userId,
-          label: protectTrace ? `iMessage request ${turn.turnId.slice(0, 8)}` : `iMessage: ${text}`,
-          who: protectTrace ? turn.actor.role : `${turn.actor.displayName} @ ${company?.businessName ?? turn.actor.companyId} (by text)`,
-          events: turn.trace ?? [],
-          at: new Date(),
-          durationMs: turn.durationMs,
-        },
-        ...t,
-      ]);
-      for (const r of turn.toolResults ?? []) if (r.ok) applyToolOutput(r.resultKind, r.output);
+      addTrace(turn, `iMessage: ${text}`, "iMessage request");
+      applyToolOutputs(turn.toolResults);
+    } else {
+      void tasks.refresh();
     }
-    refreshData(userId);
   }
 
   function onDirectResult(tool: string, args: unknown, status: number, result: ToolExecutionResult) {
@@ -247,242 +439,303 @@ export function App() {
       })),
       result.ok
         ? {
-            seq: (result.httpTrace?.length ?? 0) + 2,
-            timestamp: now,
-            type: "tool_result",
-            iteration: 0,
-            callId: "direct",
-            tool,
-            input: result.input,
-            output: result.output,
-            resultKind: result.resultKind,
-            ignoredArguments: result.ignoredArguments,
-            durationMs: result.durationMs,
-            status: result.status,
-            verification: result.verification,
-            attempts: result.attempts,
+            seq: (result.httpTrace?.length ?? 0) + 2, timestamp: now, type: "tool_result", iteration: 0, callId: "direct", tool,
+            input: result.input, output: result.output, resultKind: result.resultKind, ignoredArguments: result.ignoredArguments,
+            durationMs: result.durationMs, status: result.status, verification: result.verification, attempts: result.attempts,
             permission: result.permission,
           }
         : {
-            seq: (result.httpTrace?.length ?? 0) + 2,
-            timestamp: now,
-            type: "tool_error",
-            iteration: 0,
-            callId: "direct",
-            tool,
-            errorType: result.errorType,
-            message: result.message,
-            input: result.input,
-            issues: result.issues,
-            durationMs: result.durationMs,
-            status: result.status,
-            verification: result.verification,
-            attempts: result.attempts,
+            seq: (result.httpTrace?.length ?? 0) + 2, timestamp: now, type: "tool_error", iteration: 0, callId: "direct", tool,
+            errorType: result.errorType, message: result.message, input: result.input, issues: result.issues,
+            durationMs: result.durationMs, status: result.status, verification: result.verification, attempts: result.attempts,
             permission: result.permission,
           },
     ];
-    setTurns((t) => [
+    setTurns((previous) => [
       {
-        id: crypto.randomUUID(),
-        source: "direct",
-        userId,
-        label: `${tool} → HTTP ${status}`,
-        who: protectTrace ? actor?.role ?? "operator" : `${actor?.displayName ?? userId} @ ${company?.businessName ?? ""}`,
-        events: protectTrace ? events.map(redactTrace) : events,
-        at: new Date(),
-        durationMs: result.durationMs,
+        id: crypto.randomUUID(), source: "direct", userId, label: `${tool} · HTTP ${status}`,
+        who: protectTrace ? actor?.role ?? "operator" : `${actor?.displayName ?? userId} @ ${companyName ?? ""}`,
+        events: protectTrace ? events.map(redactTrace) : events, at: new Date(), durationMs: result.durationMs,
       },
-      ...t,
+      ...previous,
     ]);
-    if (result.ok) applyToolOutput(result.resultKind, result.output);
+    if (result.ok) applyToolOutputs([{ tool, resultKind: result.resultKind, output: result.output, ok: true }]);
   }
 
-  async function createCompany() {
-    const name = prompt("Business name for a new (empty) onboarding company:");
-    if (!name) return;
-    const tz = prompt("IANA timezone:", "America/Chicago");
-    if (!tz) return;
-    try {
-      const { manager } = await api.createCompany(name, tz);
-      await loadDirectory();
-      setUserId(manager.userId);
-    } catch (err) {
-      alert(String(err));
-    }
-  }
-
-  if (accessIssue) return <PlaygroundAccess issue={accessIssue} onAccess={(value) => {
+  if (accessIssue) return <PlaygroundAccess issue={accessIssue} loading={loading} attempted={accessRevision > 0} onAccess={(value) => {
     setPlaygroundAccessToken(value);
     setAccessRevision((attempt) => attempt + 1);
   }} />;
 
+  const workProps = {
+    tasks: tasks.data, files: files.data, canUseFiles: fileAccess, uploadBusy,
+    actionsBlocked: !ready || operationsBlocked, onAsk: ask, onOpen: openWork, onDownload: download,
+    onRefresh: (tab: WorkTab) => ({ tasks, files, schedule, profile })[tab].refresh(),
+    pendingApprovals, openApprovals: () => {
+      setView("chat");
+      setApprovalFocusRevision((old) => old + 1);
+    },
+  };
+  const shortRole = actor?.role === "manager" ? "Manager" : "Staff";
   return (
-    <div className="app">
-      <header className="topbar">
-        <div className="brand">
-          <span className="brand-mark">◆</span> Agent Harness Playground
-        </div>
-        <div className="selectors">
-          <label className="select-label">
-            <span>Company</span>
-            <select value={actor?.companyId ?? ""} onChange={(e) => switchCompany(e.target.value)}>
-              {companies.map((c) => (
-                <option key={c.companyId} value={c.companyId}>
-                  {c.businessName}
-                  {c.dataClassification === "fictional_demo" ? " (fictional demo)" : " (onboarding)"}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="select-label">
-            <span>Testing identity</span>
-            <select value={userId} onChange={(e) => setUserId(e.target.value)}>
-              {companyIdentities.map((i) => (
-                <option key={i.userId} value={i.userId}>
-                  {i.displayName} · {i.role}
-                </option>
-              ))}
-            </select>
-          </label>
-          {actor && <span className={`badge role ${actor.role}`}>{actor.role}</span>}
-          <button className="link small" onClick={createCompany} title="Create an empty company to test onboarding">
-            + onboarding company
+    <div className="app along-app">
+      <header className="along-header">
+        <button type="button" className="along-brand" onClick={() => setView("chat")} aria-label="Along home">
+          <AlongMark /> <span>Along</span>
+        </button>
+        <nav className="along-nav" aria-label="Workspace">
+          <button type="button" aria-current={view === "chat" ? "page" : undefined} onClick={() => setView("chat")}>
+            <WorkspaceIcon name="chat" size={19} /> Chat
           </button>
-        </div>
-        <div className="topbar-meta">
-          <span className="mono muted small">session {sessionId}</span>
-          <HealthBadge health={health} />
-        </div>
+          <button type="button" aria-current={view === "work" ? "page" : undefined} onClick={() => openWork(workTab)}>
+            <WorkspaceIcon name="work" size={19} /> Work
+          </button>
+        </nav>
+        <button type="button" className="workspace-picker" onClick={() => setSettings(true)} aria-haspopup="dialog"
+          aria-label={`Workspace settings${companyName ? `, ${companyName}` : ""}`}>
+          <span className="workspace-avatar">{monogram(companyName ?? "Workspace")}</span>
+          <span className="picker-name">
+            <strong>{companyName ?? "Workspace"}</strong>
+            {actor && <span>{actor.displayName}
+              {!/\((?:[^)]*\/)?(?:manager|staff|employee)\)$/i.test(actor.displayName) && <> <span aria-hidden="true">·</span> {shortRole}</>}
+            </span>}
+          </span>
+          <WorkspaceIcon name="down" size={15} />
+        </button>
       </header>
-
-      <nav className="workspace-tabs" aria-label="Workspace">
-        <button className={`tab ${view === "playground" ? "active" : ""}`} aria-current={view === "playground" ? "page" : undefined}
-          onClick={() => setView("playground")}>Playground</button>
-        <button className={`tab ${view === "schedule" ? "active" : ""}`} aria-current={view === "schedule" ? "page" : undefined}
-          onClick={() => setView("schedule")}>Schedule Planner</button>
-        <button className={`tab ${view === "imessage" ? "active" : ""}`} aria-current={view === "imessage" ? "page" : undefined}
-          onClick={() => setView("imessage")}>iMessage</button>
-      </nav>
-
-      {view === "imessage" ? (
-        <ImessageStudio
-          companyId={actor?.companyId}
-          companyName={company?.businessName ?? ""}
-          identities={identities}
-          onOutcome={onImessage}
-          openPlanner={() => setView("schedule")}
-        />
-      ) : view === "schedule" ? (
-        <SchedulePlanner key={userId} actor={actor} schedule={scopedSchedule}
-          turns={scopedTurns.filter((turn) => turn.events.some((e) =>
-            e.type === "tool_call" && ["generate_schedule", "validate_schedule", "get_schedule", "schedule_from_messages", "schedule_from_staff_texts"].includes(e.tool)))}
-          onResult={onDirectResult}
-          onSchedule={(result) => {
-            if (activeUser.current !== userId) return;
-            setSchedule(result);
-            setFlash(`schedule:${Date.now()}`);
-          }} />
-      ) : <main className="columns">
-        <section className="panel">
-          <ChatPanel
-            messages={messages}
-            busy={busy}
-            onSend={(t) => send(t)}
-            onReset={reset}
-            actor={actor}
-            companyName={company?.businessName ?? null}
-          />
-        </section>
-
-        <section className="panel">
-          <div className="panel-head tabs">
-            <button className={middleTab === "trace" ? "tab active" : "tab"} onClick={() => setMiddleTab("trace")}>
-              Execution inspector {scopedTurns.length > 0 && <span className="count">{scopedTurns.length}</span>}
-            </button>
-            <button className={middleTab === "runner" ? "tab active" : "tab"} onClick={() => setMiddleTab("runner")}>
-              Call tool directly
-            </button>
-            <button className={middleTab === "scenarios" ? "tab active" : "tab"} onClick={() => setMiddleTab("scenarios")}>
-              Test scenarios
-            </button>
-            {middleTab === "trace" && scopedTurns.length > 0 && (
-              <button className="link" onClick={() => setTurns((all) => all.filter((turn) => turn.userId !== userId))}>
-                clear
+      {connectionError && <div className="connection-banner" role="status">
+        <WorkspaceIcon name="info" size={17} /> {connectionError}
+        <button type="button" className="fade-button" onClick={() => setAccessRevision((attempt) => attempt + 1)}>Retry connection</button>
+      </div>}
+      {view === "chat" ? (
+        <main className="conversation-layout">
+          <section className="conversation" aria-label="Chat with Along">
+            <header className="conversation-header">
+              <div>
+                <span className="conversation-title desktop-conversation-title">Conversation</span>
+                <span className="conversation-title mobile-conversation-title">{companyName ?? "Conversation"}</span>
+                {!!pendingApprovals && <button type="button" className="mobile-approval-count fade-button"
+                  onClick={workProps.openApprovals}>{pendingApprovals} to review</button>}
+              </div>
+              <button type="button" className="quiet-button new-chat" onClick={reset} disabled={operationsBlocked}>
+                <WorkspaceIcon name="plus" size={18} /> New chat
               </button>
-            )}
-          </div>
-          {middleTab === "trace" && <TracePanel turns={scopedTurns} />}
-          {middleTab === "runner" && <ToolRunner key={userId} tools={tools} actor={actor} onResult={onDirectResult} />}
-          {middleTab === "scenarios" && (
-            <ScenarioPanel
-              busy={busy}
-              runs={scenarioRuns}
-              identities={identities}
-              companies={companies}
+            </header>
+            <ChatPanel key={sessionId} messages={messages} draft={draft} onDraft={setDraft} busy={busy}
+              uploadBusy={uploadBusy} uploadError={uploadError || downloadError} progress={progress}
+              retryNotice={interrupted?.notice ?? null} ready={ready && !scenarioBusy} loading={loading}
+              manager={manager} companyName={companyName} canUpload={fileAccess}
+              focusRevision={focusRevision} approvalFocusRevision={approvalFocusRevision}
+              onFocusHandled={() => setFocusRevision(0)} onApprovalFocusHandled={() => setApprovalFocusRevision(0)}
+              onSend={send} onStop={() => requestActive.current?.abort()}
+              onRetry={() => { if (interrupted) void runRequest(interrupted.request, true); }}
+              onLeaveRequest={leaveRequest}
+              onAsk={ask} onUpload={upload} onDownload={download} decisionStates={decisions} now={now} />
+          </section>
+          <WorkRail {...workProps} />
+        </main>
+      ) : view === "work" ? (
+        <WorkView {...workProps} tab={workTab} actor={actor} schedule={schedule.data} profile={profile.data}
+          onUpload={upload} uploadNotice={uploadNotice} uploadError={uploadError} downloadError={downloadError}
+          companyName={companyName}
+          openPlanner={() => setView("schedule")}
+          onSaveProfile={async (value) => {
+            const saved = await api.saveProfile(userId, value);
+            if (activeScope.current.userId !== userId) return;
+            profile.setValue(saved);
+            setCompanies((previous) => previous.map((entry) => entry.companyId === saved.profile.companyId
+              ? { ...entry, businessName: saved.profile.businessName, businessType: saved.profile.businessType }
+              : entry));
+          }} />
+      ) : view === "schedule" ? (
+        <SchedulePlanner key={userId} actor={actor} schedule={schedule.data.value}
+          turns={scopedTurns.filter((turn) => turn.events.some((event) =>
+            event.type === "tool_call" && scheduleTools.includes(event.tool)))}
+          onResult={onDirectResult} onSchedule={schedule.setValue} />
+      ) : view === "imessage" ? (
+        <ImessageStudio key={actor?.companyId} companyId={actor?.companyId} companyName={companyName ?? ""} identities={identities}
+          onOutcome={onImessage} openPlanner={() => setView("schedule")} />
+      ) : (
+        <main className="testing-page">
+          <header><h1>Testing tools</h1><p>Inspect requests or run tests using the selected identity.</p></header>
+          <nav className="work-tabs" aria-label="Testing tools">
+            {([
+              ["trace", "Execution inspector"], ["runner", "Call tool directly"], ["scenarios", "Test scenarios"],
+            ] as const).map(([tab, label]) => <button key={tab} type="button" aria-current={testingTab === tab ? "page" : undefined}
+              onClick={() => setTestingTab(tab)}>{label}</button>)}
+          </nav>
+          {testingTab === "trace" && <>
+            {scopedTurns.length > 0 && <button type="button" className="quiet-button clear-traces"
+              onClick={() => setTurns((previous) => previous.filter((turn) => turn.userId !== userId))}>
+              Clear traces
+            </button>}
+            <TracePanel turns={scopedTurns} />
+          </>}
+          {testingTab === "runner" && <>
+            {tools.data.status === "error" && <div className="work-data-error" role="status">Couldn’t load tools.
+              <button type="button" className="fade-button" onClick={tools.refresh}>Retry</button></div>}
+            {tools.data.status === "loading" && !tools.data.value && <p role="status">Loading tools…</p>}
+            {tools.data.value && <ToolRunner key={userId} tools={tools.data.value} actor={actor} onResult={onDirectResult} />}
+          </>}
+          {testingTab === "scenarios" && <>
+            {!!interrupted && <div className="work-data-error">There’s a request waiting in chat.
+              <button type="button" className="fade-button" onClick={() => setView("chat")}>Open chat</button></div>}
+            <ScenarioPanel busy={operationsBlocked} runs={scenarioRuns} identities={identities} companies={companies}
               onRun={runScenario}
-              onVerdict={(id, verdict) =>
-                setScenarioRuns((r) => (r[id] ? { ...r, [id]: { ...r[id], verdict } } : r))
-              }
-            />
-          )}
-        </section>
-
-        <section className="panel">
-          <ResultsPanel
-            actor={actor}
-            schedule={scopedSchedule}
-            openPlanner={() => setView("schedule")}
-            tickets={tickets}
-            profile={profile}
-            flash={flash}
-            artifactRevision={protectTrace ? `${scopedTurns[0]?.id ?? ""}:${artifactRefresh}` : undefined}
-            onRefresh={() => {
-              refreshData(userId);
-              if (protectTrace) setArtifactRefresh((revision) => revision + 1);
-            }}
-            onSaveProfile={async (p) => {
-              const saved = await api.saveProfile(userId, p);
-              setProfile(saved);
-              loadDirectory();
-              setFlash(`profile:${Date.now()}`);
-            }}
-          />
-        </section>
-      </main>}
+              onVerdict={(id, verdict) => setScenarioRuns((previous) => previous[id]
+                ? { ...previous, [id]: { ...previous[id], verdict } }
+                : previous)} />
+          </>}
+        </main>
+      )}
+      {settings && <WorkspaceSettings close={() => setSettings(false)} actor={actor} companies={companies}
+        identities={identities.filter((entry) => entry.companyId === actor?.companyId)}
+        health={health} loading={loading} actionsBlocked={operationsBlocked} sessionId={sessionId}
+        onCompany={switchCompany} onIdentity={switchIdentity}
+        onCreate={async (name, timezone) => {
+          const { manager: next } = await api.createCompany(name, timezone);
+          const directory = await loadDirectory();
+          setCompanies(directory.availableCompanies);
+          setIdentities(directory.availableIdentities);
+          switchIdentity(next.userId);
+        }}
+        open={(next) => { setView(next); setSettings(false); }} />}
     </div>
   );
 }
 
-function PlaygroundAccess({ issue, onAccess }: { issue: PlaygroundAccessError; onAccess: (token: string) => void }) {
+function monogram(name: string) {
+  return name.trim().split(/\s+/).slice(0, 2).map((word) => [...word][0]).join("").toUpperCase();
+}
+
+function PlaygroundAccess({ issue, loading, attempted, onAccess }: {
+  issue: PlaygroundAccessError; loading: boolean; attempted: boolean; onAccess: (token: string) => void;
+}) {
   const [token, setToken] = useState("");
   return (
-    <main className="access-gate panel">
-      <h1>Agent Harness Playground</h1>
+    <main className="access-gate along-access">
+      <AlongMark className="welcome-mark" />
+      <h1>Open Along</h1>
       {issue.code === "business_api_unconfigured" ? <p>{issue.message}</p> : (
-        <form onSubmit={(event) => {
-          event.preventDefault();
-          if (token.trim()) onAccess(token);
-          setToken("");
-        }}>
-          <label className="field">
-            <span>Playground access token</span>
-            <input type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} required />
-          </label>
-          <button type="submit" disabled={!token.trim()}>Open playground</button>
-        </form>
+        <>
+          <p>{attempted && !loading ? "This token didn’t open the workspace. Check it and try again." :
+            "Enter your playground access token to open the workspace."}</p>
+          <form onSubmit={(event) => {
+            event.preventDefault();
+            if (token.trim()) onAccess(token);
+            setToken("");
+          }}>
+            <label className="field">
+              <span>Playground access token</span>
+              <input type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} required />
+            </label>
+            <button type="submit" disabled={!token.trim() || loading}>{loading ? "Opening…" : "Open workspace"}</button>
+          </form>
+        </>
       )}
     </main>
   );
 }
 
-function HealthBadge({ health }: { health: Health | null }) {
-  if (!health) return <span className="badge bad">API offline</span>;
+function WorkspaceSettings(props: {
+  close: () => void;
+  actor: Actor | null;
+  companies: CompanySummary[];
+  identities: Actor[];
+  health: Health | null;
+  loading: boolean;
+  actionsBlocked: boolean;
+  sessionId: string;
+  onCompany: (companyId: string) => void;
+  onIdentity: (userId: string) => void;
+  onCreate: (name: string, timezone: string) => Promise<void>;
+  open: (view: View) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [create, setCreate] = useState(false);
+  const [name, setName] = useState("");
+  const [timezone, setTimezone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const element = dialog.current;
+    if (!element) return;
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    element.showModal();
+    return () => {
+      element.close();
+      queueMicrotask(() => { if (document.activeElement === document.body) trigger?.focus(); });
+    };
+  }, []);
+
   return (
-    <span
-      className={`badge ${health.llm.ok ? "good" : "bad"}`}
-      title={`${health.llm.message} · profile context: ${health.profileContextMode} · engines: action=${health.adapters.action}, memory=${health.adapters.memory}`}
-    >
-      {health.llm.name} · {health.llm.ok ? "ready" : health.llm.message}
-    </span>
+    <dialog ref={dialog} className="workspace-settings" aria-labelledby="settings-title"
+      onCancel={(event) => { event.preventDefault(); props.close(); }}
+      onClick={(event) => { if (event.target === event.currentTarget) props.close(); }}>
+      <div className="settings-content">
+        <header>
+          <h2 id="settings-title">Workspace settings</h2>
+          <button type="button" className="icon-button" aria-label="Close workspace settings" onClick={props.close}>
+            <WorkspaceIcon name="close" size={20} />
+          </button>
+        </header>
+        <div className="settings-fields">
+          <label className="field"><span>Company</span>
+            <select value={props.actor?.companyId ?? ""} disabled={props.actionsBlocked || saving || !props.actor}
+              onChange={(event) => props.onCompany(event.target.value)}>
+              {!props.actor && <option value="">No company selected</option>}
+              {props.companies.map((company) => <option key={company.companyId} value={company.companyId}>
+                {company.businessName}{company.dataClassification === "fictional_demo" ? " (fictional demo)" : ""}
+              </option>)}
+            </select>
+          </label>
+          <label className="field"><span>Testing identity</span>
+            <select value={props.actor?.userId ?? ""} disabled={props.actionsBlocked || saving || !props.actor}
+              onChange={(event) => props.onIdentity(event.target.value)}>
+              {!props.actor && <option value="">No identity selected</option>}
+              {props.identities.map((identity) => <option key={identity.userId} value={identity.userId}>
+                {identity.displayName} ({identity.role === "manager" ? "manager" : "staff"})
+              </option>)}
+            </select>
+          </label>
+        </div>
+        {props.actionsBlocked && <p className="settings-hint">Finish the current request before switching identities.</p>}
+        <div className="settings-links">
+          <button type="button" onClick={() => props.open("schedule")}><WorkspaceIcon name="calendar" size={18} /> Schedule Planner <WorkspaceIcon name="right" size={17} /></button>
+          <button type="button" onClick={() => props.open("imessage")}><WorkspaceIcon name="chat" size={18} /> iMessage Studio <WorkspaceIcon name="right" size={17} /></button>
+          <button type="button" onClick={() => props.open("testing")}><WorkspaceIcon name="settings" size={18} /> Testing tools <WorkspaceIcon name="right" size={17} /></button>
+        </div>
+        {create ? <form className="onboarding-form" onSubmit={async (event) => {
+          event.preventDefault();
+          if (saving || props.actionsBlocked) return;
+          setSaving(true);
+          setError("");
+          try {
+            await props.onCreate(name.trim(), timezone.trim());
+            setCreate(false);
+          } catch (failure) {
+            setError(errorMessage(failure));
+          } finally {
+            setSaving(false);
+          }
+        }}>
+          <label className="field"><span>Business name</span><input required maxLength={200} value={name} onChange={(event) => setName(event.target.value)} /></label>
+          <label className="field"><span>Time zone (IANA)</span><input required value={timezone} onChange={(event) => setTimezone(event.target.value)} /></label>
+          {error && <p className="error-box" role="alert">{error}</p>}
+          <div className="row">
+            <button type="submit" disabled={saving || props.actionsBlocked || !name.trim() || !timezone.trim()}>{saving ? "Creating…" : "Create company"}</button>
+            <button type="button" className="quiet-button" disabled={saving} onClick={() => setCreate(false)}>Cancel</button>
+          </div>
+        </form> : <button type="button" className="fade-button create-company" disabled={!props.health || props.actionsBlocked}
+          onClick={() => setCreate(true)}>
+          <WorkspaceIcon name="plus" size={17} /> Create onboarding company
+        </button>}
+        <footer className="settings-status">
+          <span className={`connection-dot ${props.health?.llm.ok ? "online" : ""}`} />
+          <span>{props.loading ? "Connecting…" : props.health?.llm.ok ? "Connected" : props.health ? "Model unavailable" : "Offline"}</span>
+          <code title="Conversation session">{props.sessionId}</code>
+        </footer>
+      </div>
+    </dialog>
   );
 }

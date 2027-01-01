@@ -38,8 +38,17 @@ export function guardReply(
 ): ReplyGuardResult {
   const mutating = toolResults.filter((r) => isMutating(r.tool));
   const succeeded = new Set(mutating.filter((r) => r.ok).map((r) => r.tool));
-  const unresolved = mutating.filter((r) => r.status === "uncertain" || r.status === "partial" || r.status === "awaiting_approval");
+  // Private reads can require the same explicit approval as a change. Never
+  // replace the approval instructions with a model's claim that it read the data.
+  const unresolved = toolResults.filter((r) => r.status === "awaiting_approval" ||
+    (isMutating(r.tool) && (r.status === "uncertain" || r.status === "partial")));
   if (unresolved.length) return { reply: [...new Set(unresolved.map(renderToolOutcome))].join("\n"), reason: "rendered unresolved changes" };
+  // A successful directory lookup may still mean "no phone on file". A
+  // deferred message is also distinct from one accepted for instant delivery.
+  const relays = toolResults.filter((r) => r.resultKind === "relay");
+  if (relays.length && toolResults.every((r) => r.tool === "message_person")) {
+    return { reply: [...new Set(relays.map(renderToolOutcome))].join("\n"), reason: "reported actual relay outcome" };
+  }
   // A failure counts if that tool never succeeded AND no other state change succeeded after it
   // (e.g. a wrong update_ticket followed by the right create_ticket is a recovered turn).
   const failedOnly = mutating.filter(
@@ -47,7 +56,7 @@ export function guardReply(
   );
   // "I'll ask Alex" is a promise only message_person can keep (live 2026-12-27: promised with no tool call).
   const promise = PROMISED_MESSAGE.exec(reply);
-  if (promise && !toolResults.some((r) => r.tool === "message_person" && r.ok)) {
+  if (promise && !relays.some((r) => (r.output as { delivered?: boolean }).delivered)) {
     const who = /manager/i.test(promise[1]) ? "your manager" : promise[1];
     return { reply: `I haven't passed anything on to ${who}. If you want me to, tell me what to say.`, reason: "message promised without sending one" };
   }
@@ -60,6 +69,11 @@ export function guardReply(
     const first = failedOnly[0];
     // Loop-guard refusals (call_limit) are instructions to the model, never user-facing text.
     const detail = first.errorType === "call_limit" ? "" : truncate(errorForPeople(first.error ?? ""), 200);
+    if (first.tool === "message_person") {
+      const explanation = first.errorType === "permission_denied"
+        ? "Staff messages aren't available for that request." : detail || "Please check the recipient and wording.";
+      return { reply: `I didn't send a message. ${explanation}`, reason: "unacknowledged relay failure" };
+    }
     return { reply: `${first.tool.replaceAll("_", " ")} did not complete. ${detail}`.trim(), reason: `unacknowledged ${first.tool} failure` };
   }
 

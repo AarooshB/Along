@@ -22,6 +22,8 @@ function start(replies: string[] = []) {
   llm = new MockLLMClient(replies.map((r) => say(r)));
   rt = testRuntime(llm, { config: { scheduleIntake: { useModel: false } } as never, interpreter: { interpret: async () => queue.shift() ?? null } });
   return async (sender: string, text: string, acts?: Act[], topic: Understanding["topic"] = "chat"): Promise<ImessageOutcome> => {
+    // A deterministic reply may not need the interpreter. Readings belong to this text only.
+    queue.length = 0;
     if (acts) queue.push({ acts, topic });
     return rt.imessage.handle({ conversationId: `dm-${sender}`, messageId: `t${++n}`, sender, text, chatType: "dm" });
   };
@@ -201,7 +203,7 @@ describe("T reading the schedule", () => {
 
 it("T the agent knows who is on the team and what they can teach", async () => {
   const text = start(["Jordan can."]);
-  await text(ALEX, "who can teach science", [act({ intent: "other" })], "company");
+  await text(ALEX, "tell me how the tutoring team divides its work", [act({ intent: "other" })], "company");
   expect(String(llm.requests[0].messages[0].content)).toMatch(/Jordan Kim.*Science/);
 });
 
@@ -340,7 +342,7 @@ it("T questions about what we do stay off the web", () => {
 describe("T approving something by text", () => {
   const pending = (count: number) => {
     vi.spyOn(rt.registry, "pendingApprovals").mockReturnValue(count);
-    return vi.spyOn(rt.registry, "resolveOnly").mockResolvedValue({ pending: count });
+    return vi.spyOn(rt.registry, "resolveApproval").mockResolvedValue({ pending: count, claimed: count === 1 });
   };
   const askOff = [act({ intent: "ask_person", person: "the manager", text: "can I have friday off" })];
 

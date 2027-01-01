@@ -18,6 +18,7 @@ import { createTicketTools } from "./ticketTools";
 import { createSearchMemoryTool } from "./searchMemoryTool";
 import { createMessagePersonTool } from "./messagePersonTool";
 import type { PeopleMessenger } from "../channels/messenger";
+import type { GroupStore } from "../channels/groups";
 import type { MemoryRecall } from "../memory/recall";
 
 /** Everything the harness depends on. Each entry is an interface from ../contracts. */
@@ -50,7 +51,7 @@ export interface Services {
 export function registerDefaultTools(
   registry: ToolRegistry,
   services: Services,
-  opts: { profileMode?: "full" | "tool"; defaultTimezone?: string; intake?: IntakeService; staffTexts?: StaffTextStore; memory?: MemoryRecall; messenger?: PeopleMessenger } = {},
+  opts: { profileMode?: "full" | "tool"; defaultTimezone?: string; intake?: IntakeService; staffTexts?: StaffTextStore; memory?: MemoryRecall; messenger?: PeopleMessenger; groups?: GroupStore } = {},
 ): ToolRegistry {
   const register = (tool: ToolDefinition, category: string, keywords: string[], timeoutMs = 12_000) => {
     const scheduleWrite = category === "schedule" && tool.mutating;
@@ -74,7 +75,7 @@ export function registerDefaultTools(
   };
   for (const tool of createCompanyProfileTools(services.companyProfile, { profileMode: opts.profileMode ?? "full" }))
     register(tool, "profile", ["policy", "hours", "refund", "onboarding", "price", "company", "our"]);
-  for (const tool of createScheduleTools(services.scheduling)) {
+  for (const tool of createScheduleTools(services.scheduling, { intake: opts.intake, timezoneOf })) {
     const keywords = tool.name === "generate_schedule" ? ["make", "next", "draft", "generate", "create"]
       : tool.name === "validate_schedule" ? ["validate", "conflict", "check", "verify"] : ["read", "who", "latest", "get", "show", "working"];
     register(tool, "schedule", keywords, 35_000);
@@ -88,7 +89,10 @@ export function registerDefaultTools(
       defaultTimezone: opts.defaultTimezone ?? "UTC",
     }), "schedule", ["texts", "staff", "availability"], 75_000);
   }
-  for (const tool of createTicketTools({ tickets: services.tickets, employees: services.employees, companyProfile: services.companyProfile, timezoneOf }))
+  for (const tool of createTicketTools({
+    tickets: services.tickets, employees: services.employees, companyProfile: services.companyProfile, timezoneOf, groups: opts.groups,
+    canReadProfile: (ctx) => registry.allowsWithoutApproval("get_company_profile", ctx.actor, ctx.sessionId),
+  }))
     register(tool, "tickets", ["task", "ticket", "todo", "reminder", "order", "fix", "restock", "done", "stock"]);
   if (opts.memory) register(createSearchMemoryTool(opts.memory, timezoneOf), "memory", ["said", "remember", "preference", "recall", "previous"]);
   if (opts.messenger) register(createMessagePersonTool(opts.messenger), "relay", ["tell", "ask", "message", "let", "pass", "relay", "forward"]);

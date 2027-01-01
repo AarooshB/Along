@@ -8,7 +8,7 @@
  * The model only gets the result and writes the answer, citing [id]. Findings are always exact
  * substrings of the page text (or of the search snippet when the page was not read).
  */
-import type { ExternalCallLog, ResearchConfig, ResearchFinding, ResearchResult, ResearchSource, SearchResult } from "./types";
+import type { ExternalCallLog, ResearchConfig, ResearchFinding, ResearchOutcome, ResearchResult, ResearchSource, SearchResult } from "./types";
 import { WebError } from "./types";
 import { REMOVED_MARKER } from "./injection";
 import { sanitizeQuery } from "./privacy";
@@ -162,8 +162,9 @@ export class ResearchService {
     }
     if (redacted.size) notes.push(`Removed private details from the search queries (${[...redacted].join(", ")}).`);
 
-    const result = (sources: ResearchSource[], findings: ResearchFinding[], searches: number, pagesFetched: number): ResearchResult => ({
+    const result = (outcome: ResearchOutcome, sources: ResearchSource[], findings: ResearchFinding[], searches: number, pagesFetched: number): ResearchResult => ({
       question: input.question,
+      outcome,
       queries,
       sources,
       findings,
@@ -179,7 +180,7 @@ export class ResearchService {
     });
     if (!queries.length) {
       notes.push("No searchable words were left after removing private details; nothing was searched.");
-      return result([], [], 0, 0);
+      return result("no_query", [], [], 0, 0);
     }
 
     // b. Search (sequential, within the deadline).
@@ -201,9 +202,9 @@ export class ResearchService {
         errors.push(e);
       }
     }
-    if (errors.length && errors.length === searches) {
-      notes.push(`Web search failed (${[...new Set(errors.map((e) => e.code))].join(", ")}); no sources could be checked.`);
-      return result([], [], searches, 0);
+    if (errors.length === searches) {
+      if (errors.length) notes.push(`Web search failed (${[...new Set(errors.map((e) => e.code))].join(", ")}); no sources could be checked.`);
+      return result("unavailable", [], [], searches, 0);
     }
     if (errors.length) notes.push(`${errors.length} of ${searches} searches failed (${[...new Set(errors.map((e) => e.code))].join(", ")}).`);
 
@@ -234,7 +235,7 @@ export class ResearchService {
     if (dropped) notes.push(`Ignored ${dropped} search result${dropped === 1 ? "" : "s"} that did not match the question.`);
     if (!relevant.length) {
       notes.push("No relevant results found. Say you could not find this; do not guess.");
-      return result([], [], searches, 0);
+      return result("empty", [], [], searches, 0);
     }
     const chosen = relevant.slice(0, MAX_SOURCES);
 
@@ -298,7 +299,7 @@ export class ResearchService {
       }
     }
     if (!findings.length) notes.push("Sources were found but no passage answered the question directly.");
-    return result(sources, findings, searches, pagesFetched);
+    return result(findings.length ? "evidence" : "no_evidence", sources, findings, searches, pagesFetched);
   }
 }
 

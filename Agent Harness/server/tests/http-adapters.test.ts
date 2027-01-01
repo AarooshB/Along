@@ -3,6 +3,7 @@
  * mode "http" against the reference engine server (no Photon, no real engines).
  * Proves the HTTP adapters and the documented wire format work end to end.
  */
+import { once } from "node:events";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -21,11 +22,17 @@ const engineDb = openDatabase(":memory:");
 
 beforeAll(async () => {
   const { services } = createLocalServices(testConfig(), engineDb, () => FIXED_NOW);
-  server = createReferenceEngineApp(services, { apiKey: API_KEY }).listen(0);
-  await new Promise((r) => server.once("listening", r));
+  server = createReferenceEngineApp(services, { apiKey: API_KEY }).listen(0, "127.0.0.1");
+  await once(server, "listening");
   url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
-afterAll(() => server.close());
+afterAll(async () => {
+  try {
+    if (server) await new Promise<void>(resolve => server.close(() => resolve()));
+  } finally {
+    engineDb.close();
+  }
+});
 
 const httpRuntime = (llm = new MockLLMClient([])) =>
   testRuntime(llm, {
@@ -42,6 +49,19 @@ const httpRuntime = (llm = new MockLLMClient([])) =>
   });
 
 describe("HTTP adapters against the reference engine API", () => {
+  it("uses a valid page size for a deadline lookup against the reference engine", async () => {
+    const rt = httpRuntime();
+    try {
+      const service = await svcCtx(rt, USERS.crunchManager);
+      const { ticket } = await rt.services.tickets.createTicket(service, {
+        title: "Order paper", assignee: "manager", dueDate: "2026-11-20",
+      });
+      const ctx = await toolCtx(rt, USERS.crunchManager);
+      const result = await rt.registry.execute("date_time", { op: "until", event: "next_task_due" }, ctx);
+      expect(result).toMatchObject({ ok: true, output: { found: true, label: expect.stringContaining(`#${ticket.id} `) } });
+    } finally { rt.db.close(); }
+  });
+
   it("chat turn: profile from the Memory Engine, ticket created in the Action Engine", async () => {
     const llm = new MockLLMClient([
       (req) => {

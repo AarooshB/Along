@@ -9,6 +9,15 @@
     }
   },
   {
+    "sender": "+13105550401",
+    "conversationId": "dm-manager",
+    "id": "mgr-task",
+    "text": "remind me to order whiteboard markers by friday",
+    "expect": {
+      "match": "whiteboard markers"
+    }
+  },
+  {
     "id": "mgr-file",
     "sender": "+13105550401",
     "conversationId": "dm-manager",

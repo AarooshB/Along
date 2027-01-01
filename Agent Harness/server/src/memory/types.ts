@@ -11,7 +11,7 @@
  *
  * Every fact carries the audience of the conversation it came from, so a staff member's
  * DM is never shown to their coworkers:
- *   company           – said in a group chat everyone in the company is in
+ *   company           – group message, subject to the provider's DM sharing policy
  *   managers          – said by a manager in a DM
  *   owners            – said by the owner in a DM (not visible to managers)
  *   person:<employee> – said in that employee's DM (visible to them and to managers)
@@ -27,6 +27,8 @@ export type FactKind = (typeof FACT_KINDS)[number];
 export interface MemoryFact {
   id: string;
   kind: FactKind;
+  /** Corrections replace one kind of fact. An unrelated new preference shouldn't reopen an absence. */
+  correctedKind?: FactKind;
   /** Grounded: either the speaker's own words or a rule-parsed description of them. */
   text: string;
   /** Lowercase match keys (weekdays, dates, topic words). A newer fact with an overlapping key supersedes. */
@@ -41,7 +43,11 @@ export interface MemoryFact {
   validUntil?: string;
   /** Id of the fact that corrected this one. Corrections are kept, not overwritten. */
   supersededBy?: string;
-  source: { conversationId: string; messageId: string; speaker: string; quote: string; userId?: string; seq?: number };
+  source: {
+    conversationId: string; messageId: string; speaker: string; quote: string;
+    /** Optional for existing databases. A legacy fact with no verified channel stays out of group replies. */
+    channel?: string; sentAt?: string; userId?: string; employeeId?: string; seq?: number;
+  };
 }
 
 export function factSequence(fact: MemoryFact): number {

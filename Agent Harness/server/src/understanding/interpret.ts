@@ -9,7 +9,7 @@ const field = z.string().max(1000).transform((s) => s.trim());
 const understandingSchema = z.object({
   acts: z.array(z.object({
     intent: z.enum(INTENTS), person: field, text: field, answer: z.enum(ANSWERS), task: field, change: z.enum(CHANGES), due: field,
-  })).min(1).max(4),
+  })).min(1).max(3),
   topic: z.enum(TOPICS),
 });
 
@@ -23,7 +23,7 @@ export const NOT_ON_TEAM = "someone not on the team list";
  */
 export function formatFor(i: InterpretInput) {
   const intents = INTENTS.filter((x) => (x !== "answer_request" || i.waitingForSender.length) && (x !== "change_task" || i.tasks.length));
-  const person = { type: "string", enum: ["", "me", "everyone", "the manager", ...i.team, NOT_ON_TEAM] };
+  const person = { type: "string", enum: [...new Set(["", "me", "everyone", "the manager", ...i.team, NOT_ON_TEAM])] };
   return {
     type: "object",
     properties: {
@@ -76,10 +76,33 @@ Along just asked: Who should do it? | "lee" → create_task, person Lee, with th
 "again" or "check again" → the same thing the sender last asked for
 "who's working tomorrow" → other, topic schedule`;
 
+// Exact, self-contained reads. No person lookup, task choice, answer, correction
+// or write can originate here. Unrecognized wording and combinations go through
+// the regular interpreter. The normal code still checks access and reads records.
+function simpleRead(text: string): Understanding | undefined {
+  const query = text.toLowerCase().trim().replace(/[‘’]/g, "'").replace(/\s+/g, " ")
+    .replace(/^please /, "").replace(/[.?!]+$/, "").replace(/,? please$/, "");
+  const read = (intent: Act["intent"], topic: Understanding["topic"]): Understanding => ({
+    topic, acts: [{ intent, person: intent === "list_tasks" ? "me" : "", text, answer: "none", task: "", change: "none", due: "" }],
+  });
+  if (/^(?:(?:show(?: me)?|list|what are) my (?:open )?(?:tasks|to-?dos)|what(?:'s| is) on my (?:list|plate)|my (?:open )?tasks)$/.test(query))
+    return read("list_tasks", "tasks");
+  if (/^(?:any (?:new )?(?:messages|replies|responses)(?: for me)?|(?:check|show(?: me)?) my (?:messages|replies)|did (?:anyone|anybody) (?:reply|respond))$/.test(query))
+    return read("check_messages", "chat");
+  if (/^(?:when do i work|when am i (?:working|scheduled)|(?:show(?: me)? )?my (?:shifts|schedule)|(?:am i working|do i work|who(?:'s| is) (?:working|on)) (?:today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday))$/.test(query))
+    return read("other", "schedule");
+  // The agent still sees the company profile, retrieval tools and memory corrections.
+  if (/^(?:what(?:'s| is) (?:the|our) (?:(?:business|company) (?:name|called)|address|phone number)|what are (?:the|our) (?:business |opening )?hours|what time do we (?:open|close)(?: today| tomorrow)?)$/.test(query))
+    return read("other", "company");
+}
+
 export class ModelInterpreter implements Interpreter {
   constructor(private readonly llm: LLMClient, private readonly opts: { timeoutMs?: number; log?: (line: string) => void } = {}) {}
 
   async interpret(input: InterpretInput): Promise<Understanding | null> {
+    input.signal?.throwIfAborted();
+    const read = simpleRead(input.text);
+    if (read) return read;
     const timeout = AbortSignal.timeout(this.opts.timeoutMs ?? 20_000);
     try {
       const response = await this.llm.chat({
@@ -89,7 +112,15 @@ export class ModelInterpreter implements Interpreter {
         maxOutputTokens: 500,
         signal: input.signal ? AbortSignal.any([input.signal, timeout]) : timeout,
       });
-      return tidy(understandingSchema.parse(JSON.parse(response.content)));
+      input.signal?.throwIfAborted();
+      // A provider may emit a complete-looking first act before a truncation.
+      // The interpreter is a form only and never requests tool calls.
+      if (timeout.aborted || response.incomplete || response.toolCalls.length) return null;
+      // Some providers do not enforce length bounds in structured output.
+      // Splitting a folded act can also exceed the stated limit of three.
+      const parsed = tidy(understandingSchema.parse(JSON.parse(response.content)));
+      if (parsed.acts.length > 3) return null;
+      return parsed;
     } catch (err) {
       input.signal?.throwIfAborted();
       this.opts.log?.(`understanding failed, using keyword routing: ${err instanceof Error ? err.name : "error"}`);
@@ -125,11 +156,12 @@ function lastQuestion(i: InterpretInput): string {
 export function situation(i: InterpretInput): string {
   return [
     `Sender: ${i.sender.name} (${i.sender.level}). Managers: ${i.managers.join(", ") || "none"}. Team: ${i.team.join(", ")}.\n`,
-    list("Waiting for the sender's answer", i.waitingForSender.map((r) => `${r.from} asks "${oneLine(r.text)}"`)),
+    list("Waiting for the sender's answer", i.waitingForSender.slice(-12).map((r) => `${r.from} asks "${oneLine(r.text)}"`)),
     list("The sender asked", i.askedBySender.map((r) => `${r.to}: "${oneLine(r.text)}" (${r.status})`)),
     list("Open tasks", i.tasks.map((t) => `#${t.id} ${oneLine(t.title, 80)} (${t.assignee})`)),
     list("Recent texts, oldest first", i.recent.map((m) => `${m.from}: ${oneLine(m.text)}`)),
     lastQuestion(i),
-    `New text from ${i.sender.name}: ${i.text.slice(0, 2000)}`,
+    // The gateway already limits this to 4000 characters. Keep any corrections at the end.
+    `New text from ${i.sender.name}: ${i.text}`,
   ].filter(Boolean).join("\n");
 }

@@ -8,14 +8,17 @@ import type { Actor, CompanyProfile, CompanyProfileService, ServiceContext } fro
 import { companyIdSchema, timezoneSchema } from "./contracts/schemas";
 import { createContextBuilder } from "./context/contextBuilder";
 import { AgentHarness } from "./harness/agent";
+import { FileRequests } from "./business/fileRequests";
 import { ToolRegistry } from "./harness/toolRegistry";
 import { PermissionPolicy, SqliteApprovalStore, parseCompanyPolicies } from "./harness/permissions";
 import { SqliteExecutionLedger } from "./harness/executionLedger";
 import { redactTrace } from "./harness/traceRedaction";
 import type { AgentTurnResult, LLMClient, SessionKey, TraceEvent } from "./harness/types";
-import { OllamaClient } from "./llm/ollamaClient";
+import type { RunningAgentTurn } from "./harness/turnProgress";
+import { createLLM } from "./llm/createLLM";
 import { openDatabase, type DB } from "./local/db";
 import { LocalDirectory } from "./local/localDirectory";
+import { normalizeStaffHandle, telegramUserId } from "./channels/phone";
 import { LocalSchedulingService } from "./local/scheduler/localSchedulingService";
 import { loadCompanySeeds, type CompanySeed } from "./local/seeds";
 import { SqliteCompanyProfileService } from "./local/sqliteCompanyProfileService";
@@ -26,23 +29,33 @@ import { SchedulingApi } from "./adapters/scheduling";
 import { projectScheduleThread } from "./scheduling/intake/transcript";
 import { createIntakeService, type IntakeService } from "./scheduling/intake/service";
 import { registerDefaultTools, type Services } from "./tools";
-import { checkSchedulingReply } from "./tools/scheduleTool";
+import { checkSchedulingReply, routeSavedSchedule } from "./tools/scheduleTool";
 import { focusScheduleTools } from "./tools/scheduleFromMessagesTool";
 import { focusTicketTools } from "./tools/ticketTools";
 import { ImessageGateway } from "./channels/imessageGateway";
+import { GroupStore } from "./channels/groups";
+import { StaffBookings } from "./bookings";
 import { SqliteStaffTextStore, type StaffTextStore } from "./channels/staffTexts";
 import { SqlitePendingRelayStore } from "./channels/pendingRelays";
+import { OutboxStore } from "./channels/outbox";
+import { Reminders } from "./reminders/service";
+import { WorkBriefings } from "./reminders/briefing";
+import { SourceChecks } from "./reminders/sources";
+import { TaskAlerts } from "./reminders/taskAlerts";
 import { PeopleMessenger } from "./channels/messenger";
 import { RequestStore } from "./channels/requests";
+import { TelegramTeam } from "./channels/telegramTeam";
 import { parseAccessLevels } from "./access/levels";
 import { ModelInterpreter } from "./understanding/interpret";
 import type { Interpreter } from "./understanding/types";
 import { dateInTimezone } from "./util/dates";
 import { LongTermMemory } from "./memory";
+import { routeMemory } from "./memory/route";
 import { suggestAliases } from "./memory/enrich";
 import { registerExternalTools, type ExternalOverrides } from "./tools/externalTools";
-import { missingBusinessOperand, routeExternal } from "./tools/externalRouting";
+import { missingBusinessOperand, requiredWebLookup, routeExternal } from "./tools/externalRouting";
 import { createBusinessIntegrations, type BusinessIntegrations, type BusinessOverrides } from "./business";
+import { recentEmailReply } from "./business/email";
 
 export interface ChatRequest {
   /** Authenticated user id (Photon: resolved from the sender's phone number; playground: a testing identity). */
@@ -68,6 +81,7 @@ export interface Runtime {
   harness: AgentHarness;
   clock: () => Date;
   /** Inbound iMessage texts → identity → staff-text capture / agent turn → reply. */
+  telegramTeam?: TelegramTeam;
   imessage: ImessageGateway;
   /** Staff availability texts collected from the text channel (company-scoped). */
   staffTexts: StaffTextStore;
@@ -80,6 +94,8 @@ export interface Runtime {
   local?: { directory: LocalDirectory; profiles: SqliteCompanyProfileService };
   /** The single entry point for any interaction channel (HTTP playground, Photon, tests). */
   chat(req: ChatRequest): Promise<AgentTurnResult>;
+  /** Starts or joins the same playground turn after the HTTP adapter resolves the testing identity. */
+  streamChat(actor: Actor, req: Omit<ChatRequest, "userId"> & { messageId: string }): RunningAgentTurn;
   resetChat(userId: string, sessionId: string): Promise<void>;
   /** Resolve a user to their trusted identity or throw UnknownUserError. */
   resolveActor(userId: string): Promise<Actor>;
@@ -112,10 +128,11 @@ export interface RuntimeOverrides {
 export function createLocalServices(
   config: AppConfig, db: DB, clock: () => Date, schedulingProfiles?: CompanyProfileService,
   seeds = loadCompanySeeds(config.companiesDir),
+  contactsOnly = config.imessage.contactsOnly,
 ) {
   const profiles = new SqliteCompanyProfileService(db, clock);
   profiles.seed(seeds.map((s) => s.profile));
-  const directory = new LocalDirectory(db);
+  const directory = new LocalDirectory(db, contactsOnly);
   directory.seed(seeds);
   const services: Services = {
     scheduling: new LocalSchedulingService({
@@ -135,7 +152,12 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
   const http = createHttpServices(config);
   const profileSource = overrides.services?.companyProfile ??
     (config.adapters.memory === "http" ? http.companyProfile : undefined);
-  const local = createLocalServices(config, db, clock, profileSource, overrides.companySeeds);
+  const local = createLocalServices(config, db, clock, profileSource, overrides.companySeeds,
+    !overrides.managerOnly && config.imessage.contactsOnly);
+  if (!overrides.managerOnly) applyContactOverrides(local.directory, config.imessage.contacts, config.staffChannel);
+  const manager = config.staffChannel === "telegram" && config.telegramRoster === "crunch-tutor" &&
+    config.imessage.contactsOnly && telegramUserId(local.directory.phoneFor("crunch-tutor", { userId: "crunch-manager" }) ?? "");
+  const telegramTeam = manager ? new TelegramTeam(db, local.directory, manager, clock) : undefined;
   const services: Services = {
     ...local.services,
     ...(config.adapters.action === "http" ? { scheduling: http.scheduling, tickets: http.tickets, employees: http.employees } : {}),
@@ -143,20 +165,9 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     ...overrides.services,
   };
 
-  /** Parsing and reading tasks run at temperature 0, so the same text gives the same result. */
-  const precise = () => overrides.llm ?? new OllamaClient({
-    host: config.ollama.host, model: config.ollama.model, think: false, numCtx: config.ollama.numCtx, temperature: 0, timeoutMs: config.ollama.timeoutMs,
-  });
-  const llm =
-    overrides.llm ??
-    new OllamaClient({
-      host: config.ollama.host,
-      model: config.ollama.model,
-      think: config.ollama.think,
-      numCtx: config.ollama.numCtx,
-      temperature: config.ollama.temperature,
-      timeoutMs: config.ollama.timeoutMs,
-    });
+  /** Parsing and reading tasks run at temperature 0 on the local model, so the same text gives the same result. */
+  const precise = () => overrides.llm ?? createLLM(config, { precise: true });
+  const llm = overrides.llm ?? createLLM(config);
 
   const intake = createIntakeService({
     scheduling: services.scheduling,
@@ -166,8 +177,8 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     clock,
     useModel: config.scheduleIntake.useModel,
   });
-  if (!overrides.managerOnly) applyContactOverrides(local.directory, config.imessage.contacts);
   const staffTexts = new SqliteStaffTextStore(db, clock);
+  const groups = new GroupStore(db);
   for (const { companyId, employeeId, level } of parseAccessLevels(config.accessLevels)) local.directory.setLevel(companyId, employeeId, level);
   const timezoneOf = async (companyId: string) =>
     (await services.companyProfile.getCompanyProfile({ companyId, actor: { userId: "system", role: "manager" } }).catch(() => null))?.timezone ?? config.defaultTimezone;
@@ -182,10 +193,13 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     // A remote roster can't be written from here: the manager is then not told it was marked off.
     approveTimeOff: services.employees === local.directory
       ? (companyId, employeeId, date, by) => local.directory.approveTimeOff(companyId, employeeId, date, by, clock()) : undefined,
+    revokeTimeOff: services.employees === local.directory
+      ? (companyId, employeeId, date) => local.directory.revokeTimeOff(companyId, employeeId, date) : undefined,
   });
   const memory = config.memory.enabled
     ? new LongTermMemory({
         db,
+        telegramGroupMemory: config.memory.telegramGroupMemory,
         employees: services.employees,
         companyProfile: services.companyProfile,
         defaultTimezone: config.defaultTimezone,
@@ -194,9 +208,10 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
         log: config.traceLog ? (line) => console.log(`[memory] ${line}`) : undefined,
       })
     : undefined;
+  const approvals = new SqliteApprovalStore(db);
   const registry = registerDefaultTools(new ToolRegistry({
     policy: new PermissionPolicy(parseCompanyPolicies(config.business?.companyPolicies)),
-    approvals: new SqliteApprovalStore(db),
+    approvals,
     ledger: new SqliteExecutionLedger(db),
   }), services, {
     profileMode: config.profileContextMode,
@@ -204,21 +219,55 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     intake,
     staffTexts: overrides.managerOnly ? undefined : staffTexts,
     memory: memory?.recall,
+    groups,
     messenger,
   });
   // Optional tools: calculator, dates, and (when configured) web search / fetch / research.
-  registerExternalTools(registry, services, config, overrides.external);
+  registerExternalTools(registry, services, config, overrides.external, timezoneOf);
   const business = config.business?.enabled ? createBusinessIntegrations(config.business, db, registry, clock, overrides.business) : undefined;
   for (const name of config.external.disabledTools) registry.unregister(name);
 
+  const identities = services.identities.resolvePhone ? services.identities : local.directory;
+  const bookings = overrides.managerOnly ? undefined : new StaffBookings({
+    db, clock,
+    // A missing company zone must not silently reserve a customer slot in the server default zone.
+    timezoneOf: async (companyId) => (await services.companyProfile.getCompanyProfile({
+      companyId, actor: { userId: "system", role: "manager" },
+    }))?.timezone ?? "",
+  });
+  const outbox = new OutboxStore(db, clock);
+  const replyOnly = config.imessage.relay !== "instant";
+  const reminders = !overrides.managerOnly
+    ? new Reminders({
+        outbox, messenger, clock, timezoneOf, replyOnly,
+        identities, bookings,
+        taskAlerts: new TaskAlerts({
+          db, outbox, clock, replyOnly, messenger, identities, registry,
+          localTickets: services.tickets === local.services.tickets,
+          tickets: services.tickets, companyProfile: services.companyProfile,
+        }),
+        briefings: new WorkBriefings({
+          registry, messenger, clock, tickets: services.tickets, bookings,
+          sources: new SourceChecks({ registry, clock, employees: services.employees, business }),
+        }),
+      })
+    : undefined;
+
   const harness = new AgentHarness({
+    fileRequests: business && !overrides.managerOnly ? new FileRequests({
+      db, business, registry, approvals, llm, employees: services.employees, timezoneOf,
+    }) : undefined,
     llm,
     registry,
     clock,
+    groupForSession: (actor, id) => id.startsWith("imessage:") ? memory?.groupOf(actor.companyId, id.slice("imessage:".length)) : undefined,
     maxIterations: config.maxIterations,
     maxToolCallsPerRound: overrides.managerOnly ? 4 : undefined,
     llmRetries: config.llmRetries,
+    requiredWebLookup,
     checkToolReply: (reply, results, text) => {
+      const mail = recentEmailReply(text, results);
+      if (mail) return mail;
       const missing = missingBusinessOperand(text);
       if (missing && !results.some((r) => r.tool === "sheet_query" && r.ok)) {
         return { reply: `What was your ${missing}?`, reason: "requested the missing calculation operand" };
@@ -228,7 +277,10 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     // Scheduling routing first (pasted threads, staff texts), then task texts (report / resolve).
     focusTools: (input) => focusScheduleTools(input) ?? focusTicketTools(input),
     // Unambiguous outside lookups (a URL, explicit research, pure arithmetic) run before the model.
-    preRoute: async (input) => (config.external.routing ? routeExternal(input) : undefined) ?? await business?.routeNamedSource(input),
+    preRoute: async (input) => routeSavedSchedule(input)
+      ?? (config.external.routing ? routeExternal(input) : undefined)
+      ?? await business?.routeNamedSource(input)
+      ?? routeMemory(input, memory?.transcript, () => local.directory.roster(input.actor.companyId)?.employees),
     projectUserMessage: projectScheduleThread,
     // Budget serialized bytes conservatively and leave room for completion tokens.
     promptBudgetBytes: config.ollama.numCtx * 1.5,
@@ -240,6 +292,8 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     sessions: new SqliteSessionStore(db, 240, clock),
     buildContext: createContextBuilder({
       companyProfile: services.companyProfile,
+      timezoneOf,
+      canRead: (name, actor, sessionId) => registry.allowsWithoutApproval(name, actor, sessionId),
       defaultTimezone: config.defaultTimezone,
       profileMode: config.profileContextMode,
       employees: services.employees,
@@ -253,13 +307,20 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
 
   const imessage = new ImessageGateway({
     // Phone lookup comes from the identity service when it supports it, else the local contact table.
-    identities: services.identities.resolvePhone ? services.identities : local.directory,
+    identities,
     employees: services.employees,
+    tickets: services.tickets,
+    scheduling: services.scheduling,
     companyProfile: services.companyProfile,
     harness,
     staffTexts,
+    groups,
     memory,
     messenger,
+    reminders,
+    helpChannels: { replyOnly, telegramUploads: config.staffChannel === "telegram" &&
+      !!config.imessage.apiKey?.trim() && !!config.business?.apiToken?.trim() },
+    bookings,
     registry,
     db,
     interpreter: overrides.interpreter !== undefined ? overrides.interpreter ?? undefined
@@ -277,6 +338,29 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     return actor;
   };
 
+  function startChat(actor: Actor, req: Omit<ChatRequest, "userId">, streamed = false): RunningAgentTurn {
+    const run = harness.startMessage({ sessionId: req.sessionId, actor, text: req.message, messageId: req.messageId }, streamed);
+    return {
+      ...run,
+      result: run.result.then((result) => {
+        // Playground chats are remembered too (as a DM with the assistant), so facts said there carry over.
+        if (memory && !result.replayed && !result.fileReview && !result.approvalReview && !result.approvalDecision) {
+          memory.recordExchange({
+            actor,
+            channel: "playground",
+            conversationId: `playground:${req.sessionId}`,
+            chatType: "dm",
+            messageId: req.messageId ?? result.turnId,
+            text: req.message,
+            sentAt: clock().toISOString(),
+            reply: result.failed ? null : result.reply,
+          });
+        }
+        return result;
+      }),
+    };
+  }
+
   return {
     config,
     db,
@@ -286,6 +370,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     intake,
     harness,
     imessage,
+    telegramTeam,
     business,
     staffTexts,
     memory,
@@ -312,22 +397,9 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     }),
     async chat(req) {
       const actor = await resolveActor(req.userId);
-      const result = await harness.handleMessage({ sessionId: req.sessionId, actor, text: req.message, messageId: req.messageId });
-      // Playground chats are remembered too (as a DM with the assistant), so facts said there carry over.
-      if (memory && !result.replayed) {
-        memory.recordExchange({
-          actor,
-          channel: "playground",
-          conversationId: `playground:${req.sessionId}`,
-          chatType: "dm",
-          messageId: req.messageId ?? result.turnId,
-          text: req.message,
-          sentAt: clock().toISOString(),
-          reply: result.failed ? null : result.reply,
-        });
-      }
-      return result;
+      return startChat(actor, req).result;
     },
+    streamChat: (actor, req) => startChat(actor, req, true),
     async resetChat(userId, sessionId) {
       const actor = await resolveActor(userId);
       const key: SessionKey = { companyId: actor.companyId, userId: actor.userId, sessionId };
@@ -380,22 +452,31 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
  * IMESSAGE_CONTACTS="+14155550123=cafe-manager, +14155550124=harbor-lane-cafe/cafe-3".
  * Lets a tester text from their real phone as a seeded person without editing seed files.
  */
-export function applyContactOverrides(directory: LocalDirectory, spec: string): void {
-  for (const entry of spec.split(/[,;\n]/).map((s) => s.trim()).filter(Boolean)) {
-    const [phone, target] = entry.split("=").map((s) => s.trim());
-    if (!phone || !target) throw new Error(`IMESSAGE_CONTACTS entry "${entry}" must look like +14155550123=userId`);
-    const user = directory.userCompany(target);
-    if (user) {
-      directory.addContact({ phone, companyId: user, userId: target });
-      continue;
+export function applyContactOverrides(directory: LocalDirectory, spec: string, channel?: string): void {
+  const handles = new Set<string>();
+  const targets = new Set<string>();
+  const contacts = spec.split(/[,;\n]/).map((s) => s.trim()).filter(Boolean).map((entry, i) => {
+    const error = (message: string) => new StaffContactError(`Staff contact ${i + 1} ${message}`);
+    const [raw, target, extra] = entry.split("=").map((s) => s.trim());
+    const phone = normalizeStaffHandle(raw);
+    if (!phone || !target || extra !== undefined) throw error("must look like handle=userId or handle=companyId/employeeId.");
+    if (channel && (channel === "telegram") !== !!telegramUserId(phone)) throw error("uses a handle from a different channel.");
+    const user = directory.contactAccount(target);
+    const [companyId, employeeId, part] = target.split("/");
+    if (!user && (!employeeId || part !== undefined || !directory.roster(companyId)?.employees.some((e) => e.id === employeeId))) {
+      throw error("refers to neither a user id nor companyId/employeeId on a roster.");
     }
-    const [companyId, employeeId] = target.split("/");
-    if (!companyId || !employeeId || !directory.roster(companyId)?.employees.some((e) => e.id === employeeId)) {
-      throw new Error(`IMESSAGE_CONTACTS: "${target}" is neither a user id nor companyId/employeeId on a roster.`);
-    }
-    directory.addContact({ phone, companyId, employeeId });
-  }
+    if (channel && user && !user.employeeId) throw error("needs a roster employee to receive proactive messages.");
+    const key = JSON.stringify([user?.companyId ?? companyId, user?.employeeId ?? employeeId, user && !user.employeeId ? target : null]);
+    if (handles.has(phone) || targets.has(key)) throw error("duplicates an earlier handle or staff member.");
+    handles.add(phone);
+    targets.add(key);
+    return user ? { phone, companyId: user.companyId, userId: target } : { phone, companyId, employeeId };
+  });
+  for (const contact of contacts) directory.addContact(contact);
 }
+
+export class StaffContactError extends Error {}
 
 /** Compact one-line-per-event console trace. */
 export function logTrace(sessionId: string, e: TraceEvent): void {

@@ -88,6 +88,19 @@ describe("data-aware tool selection", () => {
 });
 
 describe("write intent clauses", () => {
+  it.each([
+    ["write a one page parent letter about the monday closure as a word doc", false],
+    ["draft a PDF note for the front desk", false],
+    ["write a letter as a Word document and draft an email to pat@example.test", true],
+  ] as const)("offers only the requested outputs for %s", async (text, email) => {
+    const { rt, llm } = business();
+    const actor = await rt.resolveActor(USERS.crunchManager);
+    await rt.harness.handleMessage({ sessionId: "document", actor, text });
+    const tools = offered(llm.requests[0]);
+    expect(tools).toContain("create_document");
+    expect(tools.includes("email_draft")).toBe(email);
+  });
+
   const draft = (t: string) => /\b(?:let|tell)\b[^.!?]{1,40}\bby email\b/i.test(t);
   it("keeps honorific abbreviations inside one clause", () => {
     expect(requestedWrite("Let Mr. Ahmed know by email that his invoice is ready", draft)).toBe(true);

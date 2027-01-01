@@ -8,6 +8,7 @@ export interface SpreadsheetTable {
   name: string;
   rows: SpreadsheetCell[][];
   hasFormulas: boolean;
+  unavailableCells?: Array<{ row: number; column: number }>;
 }
 
 const MAX_ROWS = 10_000;
@@ -148,7 +149,15 @@ function formatExcelDate(value: number, style: DateStyle, date1904: boolean): Sp
   return iso;
 }
 
-interface OpenCell { column: number; type: string; style: number; value: string; text: string; part?: "value" | "text" }
+interface OpenCell {
+  column: number;
+  type: string;
+  style: number;
+  value: string;
+  text: string;
+  formula?: boolean;
+  part?: "value" | "text";
+}
 
 function cellValue(cell: OpenCell, strings: string[], styles: Array<DateStyle | undefined>, date1904: boolean): SpreadsheetCell {
   if (cell.type === "inlineStr") return cell.text || null;
@@ -172,6 +181,7 @@ function readSheet(
   date1904: boolean, budget: { cells: number; rows: number }, signal?: AbortSignal,
 ): SpreadsheetTable {
   const rows: SpreadsheetCell[][] = [];
+  const unavailableCells: NonNullable<SpreadsheetTable["unavailableCells"]> = [];
   let row: SpreadsheetCell[] | undefined;
   let cell: OpenCell | undefined;
   let hasFormulas = false;
@@ -202,7 +212,10 @@ function readSheet(
       if (!cell) return;
       if (tag === "v") cell.part = "value";
       if (tag === "t" && cell.type === "inlineStr") cell.part = "text";
-      if (tag === "f") hasFormulas = true;
+      if (tag === "f") {
+        hasFormulas = true;
+        cell.formula = true;
+      }
     },
     text(value) { if (cell?.part) cell[cell.part] += value; },
     close(tag) {
@@ -213,12 +226,15 @@ function readSheet(
       if (cell.value.length > MAX_CELL_TEXT || cell.text.length > MAX_CELL_TEXT) {
         throw new ToolInputError("A workbook cell exceeds the text limit.");
       }
+      const value = cellValue(cell, strings, styles, date1904);
+      // A missing formula result or Excel error is unknown, which is different from a blank cell.
+      if (cell.type === "e" || (cell.formula && value === null)) unavailableCells.push({ row: rows.length, column: cell.column });
       while (row.length < cell.column) row.push(null);
-      row.push(cellValue(cell, strings, styles, date1904));
+      row.push(value);
       cell = undefined;
     },
   }, signal);
-  return { name: info.name, rows, hasFormulas };
+  return { name: info.name, rows, hasFormulas, ...(unavailableCells.length ? { unavailableCells } : {}) };
 }
 
 /** Read values only. Formulas and external relationships are never executed. */

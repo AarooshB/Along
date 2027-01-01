@@ -2,6 +2,7 @@
  * Category I: iMessage channel. Inbound texts → phone identity → staff-text capture / agent turn,
  * and a manager building a schedule from the collected staff texts.
  */
+import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app";
@@ -165,7 +166,7 @@ describe("I inbound routing", () => {
   });
 
   it("in a group chat, stores availability silently and only answers when addressed", async () => {
-    const llm = new MockLLMClient([say("Nobody is scheduled yet.")]);
+    const llm = new MockLLMClient([say("I'm here.")]);
     const rt = runtime(llm);
     const group = { chatType: "group" as const, conversationId: "group-cafe" };
     const avail = await rt.imessage.handle(text(PHONES.priya, "I can't work Saturday", group));
@@ -176,8 +177,11 @@ describe("I inbound routing", () => {
     expect(llm.callCount).toBe(0);
 
     const asked = await rt.imessage.handle(text(PHONES.lena, "Along, who's working friday?", group));
-    expect(asked).toMatchObject({ route: "agent", reply: "Nobody is scheduled yet." });
-    expect(llm.requests[0].messages.at(-1)).toMatchObject({ role: "user", content: "who's working friday?" });
+    expect(asked).toMatchObject({ route: "understood", reply: expect.stringMatching(/can.t verify/i) });
+    expect(llm.callCount).toBe(0);
+    const greeting = await rt.imessage.handle(text(PHONES.lena, "Along, are you there?", group));
+    expect(greeting).toMatchObject({ route: "agent", reply: "I'm here." });
+    expect(llm.requests[0].messages.at(-1)).toMatchObject({ role: "user", content: "are you there?" });
   });
 
   it("keeps each company's staff texts separate", async () => {
@@ -273,13 +277,19 @@ describe("I schedule from staff texts", () => {
 });
 
 describe("I HTTP channel", () => {
-  let close: (() => void) | undefined;
-  afterEach(() => close?.());
+  let close: (() => Promise<void>) | undefined;
+  afterEach(async () => {
+    await close?.();
+    close = undefined;
+  });
 
   async function start(rt: TestRuntime) {
-    const server = createApp(rt).listen(0);
-    await new Promise((r) => server.once("listening", r));
-    close = () => server.close();
+    const server = createApp(rt).listen(0, "127.0.0.1");
+    close = () => new Promise<void>(resolve => server.close(() => {
+      rt.db.close();
+      resolve();
+    }));
+    await once(server, "listening");
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     return (path: string, body?: unknown, headers: Record<string, string> = {}) =>
       fetch(base + path, {
@@ -291,7 +301,7 @@ describe("I HTTP channel", () => {
 
   it("requires the channel key when one is configured and validates the body", async () => {
     const rt = testRuntime(new MockLLMClient([]), {
-      config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", apiKey: "s3cret", wakeWord: "along", relay: "pending" } },
+      config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", contactsOnly: false, apiKey: "s3cret", wakeWord: "along", relay: "pending" } },
     });
     const send = await start(rt);
     const msg = text(PHONES.priya, "I can't work Saturday");
@@ -347,9 +357,9 @@ describe("I channel attachments", () => {
   });
 
   it("returns no attachments for a plain text turn", async () => {
-    const rt = businessRuntime(new MockLLMClient([say("Our refund policy is on file.")]));
+    const rt = businessRuntime(new MockLLMClient([say("I can explain the invoice workflow.")]));
     try {
-      const out = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "what's our refund policy"));
+      const out = await rt.imessage.handle(text(PHONES_CRUNCH.manager, "can you explain how we use invoices?"));
       expect(out.route).toBe("agent");
       expect(out.attachments ?? []).toEqual([]);
     } finally {
@@ -395,13 +405,16 @@ describe("I channel attachments", () => {
 });
 
 describe("I channel artifact download", () => {
-  let close: (() => void) | undefined;
-  afterEach(() => close?.());
+  let close: (() => Promise<void>) | undefined;
+  afterEach(async () => {
+    await close?.();
+    close = undefined;
+  });
 
   async function serve(rt: TestRuntime) {
-    const server = createApp(rt).listen(0);
-    await new Promise((r) => server.once("listening", r));
-    close = () => server.close();
+    const server = createApp(rt).listen(0, "127.0.0.1");
+    close = () => new Promise<void>(resolve => server.close(() => resolve()));
+    await once(server, "listening");
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     return (path: string, init: RequestInit = {}) => fetch(base + path, init);
   }
@@ -413,7 +426,7 @@ describe("I channel artifact download", () => {
       config: {
         business: { ...config.business, enabled: true, apiToken: BIZ },
         scheduleIntake: { useModel: false },
-        imessage: { contacts: "", apiKey: CHAN, wakeWord: "along", relay: "pending" },
+        imessage: { contacts: "", contactsOnly: false, apiKey: CHAN, wakeWord: "along", relay: "pending" },
       },
     });
   // Channel calls present the channel key (route) and the business token (playground middleware).
@@ -456,7 +469,7 @@ describe("I channel artifact download", () => {
 const CRUNCH = { manager: "+13105550401", maya: "+13105550403", jordan: "+13105550404" };
 // Instant relay (Option A): the tool returns a phone and the gateway emits an outbound directive.
 const instant = (llm: MockLLMClient) =>
-  testRuntime(llm, { config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", apiKey: undefined, wakeWord: "along", relay: "instant" } } });
+  testRuntime(llm, { config: { scheduleIntake: { useModel: false }, imessage: { contacts: "", contactsOnly: false, apiKey: undefined, wakeWord: "along", relay: "instant" } } });
 const relayScript = (to: string, message: string) =>
   new MockLLMClient([callTools(["message_person", { to, message }]), say("Passed it on.")]);
 type ChatResult = Awaited<ReturnType<TestRuntime["chat"]>>;

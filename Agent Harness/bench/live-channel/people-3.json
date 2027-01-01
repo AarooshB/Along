@@ -57,7 +57,8 @@
   "conversationId": "dm-401",
   "text": "any questions for me?",
   "expect": {
-   "match": "doctors appointment"
+   "match": "doctors appointment",
+   "notMatch": "no (?:new |pending )?questions|nothing (?:new|waiting)"
   }
  },
  {

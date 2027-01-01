@@ -134,7 +134,8 @@
   "conversationId": "dm-403",
   "text": "So yes or Nov",
   "expect": {
-   "match": "said yes"
+   "match": "said yes|Alex approved",
+   "approvedDays": 1
   }
  },
  {

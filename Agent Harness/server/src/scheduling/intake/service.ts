@@ -7,6 +7,7 @@
  * the analysis' own messages before building the request; failures are dropped and reported.
  */
 import { z } from "zod";
+import type { StaffText } from "../../channels/staffTexts";
 import type {
   CompanyProfileService, Employee, EmployeeDirectory, ScheduleRequest, ScheduleResult, SchedulingService, ServiceContext,
 } from "../../contracts";
@@ -17,6 +18,7 @@ import { addDays, dateInTimezone, nextMonday } from "../../util/dates";
 import { looksLikeThread, runIntake, toScheduleRequest } from "./index";
 import { MAX_INTAKE_CHARS, MAX_INTAKE_CONSTRAINTS, MAX_INTAKE_MESSAGES } from "./limits";
 import { createModelExtractor } from "./modelExtractor";
+import { reviewStaffHistory, type StaffReview, type StaffReviewOptions } from "./staffHistory";
 import type { ExtractedConstraint, IntakeContext, IntakeMessageInput, IntakeMode, IntakeResult } from "./types";
 
 export interface AnalyzeInput {
@@ -31,6 +33,8 @@ export interface AnalyzeInput {
   actorName?: string;
   /** Trusted reference clock for a previously approved input, set only by the caller. */
   referenceTime?: Date;
+  /** Chat requests anchor explicitly qualified weekdays to the sender's company-local date. */
+  anchorExplicitWeeks?: boolean;
 }
 
 /** An analysis as received back from a client: `request` is ignored and rebuilt server-side. */
@@ -55,6 +59,8 @@ export interface GenerateOutput {
 
 export interface IntakeService {
   analyze(ctx: ServiceContext, input: AnalyzeInput): Promise<IntakeResult>;
+  /** Internal only. The manager cannot provide or override staff sender identities. */
+  analyzeStaff(ctx: ServiceContext, rows: Iterable<StaffText>, options: Omit<StaffReviewOptions, "companyId">): Promise<StaffReview>;
   generate(ctx: ServiceContext, input: GenerateInput): Promise<GenerateOutput>;
 }
 
@@ -143,6 +149,11 @@ export function createIntakeService(opts: IntakeServiceOptions): IntakeService {
   const roster = async (ctx: ServiceContext): Promise<Employee[]> => opts.employees.listEmployees(ctx);
 
   return {
+    async analyzeStaff(ctx, rows, options) {
+      managerOnly(ctx);
+      return reviewStaffHistory(rows, await roster(ctx), { ...options, companyId: ctx.companyId });
+    },
+
     async analyze(ctx, input) {
       managerOnly(ctx);
       if (!input.text?.trim() && !input.messages?.length) {
@@ -181,6 +192,7 @@ export function createIntakeService(opts: IntakeServiceOptions): IntakeService {
         actorName: actorEmployee?.name ?? personName(input.actorName) ?? "Manager",
         timezone: profile.timezone,
         now,
+        anchorExplicitWeeks: input.anchorExplicitWeeks,
         period: { weekStart, periodEnd },
       };
       const useModel = opts.useModel && input.useModel !== false && extractor !== undefined;

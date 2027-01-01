@@ -1,14 +1,18 @@
 import type { AppConfig } from "../config";
 import type { ToolRegistry } from "../harness/toolRegistry";
+import type { RoutedCall } from "../harness/agent";
 import type { DB } from "../local/db";
 import { LocalDocumentProvider, registerDocumentTools } from "./documents";
-import { LocalFileProvider, registerFileTools } from "./files";
+import { LocalFileProvider, mentionedFiles, mentionsFile, registerFileTools } from "./files";
 import { LocalSpreadsheetProvider, registerSpreadsheetTools, type SpreadsheetProvider } from "./spreadsheets";
-import { MockEmailProvider, registerEmailTools, type EmailProvider } from "./email";
+import { MockEmailProvider, recentEmailRoute, registerEmailTools, type EmailProvider } from "./email";
 import { createBrowserIntegration } from "./browserTools";
 import type { BrowserProvider } from "./browser";
 import { ArtifactWorkspace } from "./workspace";
 import { contentTerms } from "../harness/probeTerms";
+import { requestsOutstandingTotal, totalWorkbook, unpaidListWorkbook } from "./billing";
+import { namedSheetAggregateRoute } from "./sheetAnswers";
+import { ReviewedSheetAppend } from "./reviewedSheetAppend";
 
 export interface BusinessOverrides {
   documents?: import("./documents").DocumentProvider;
@@ -30,15 +34,44 @@ export function createBusinessIntegrations(
   registerSpreadsheetTools(registry, spreadsheet);
   const email = overrides?.email ?? (config.email === "mock" ? new MockEmailProvider(db, workspace) : undefined);
   if (email) registerEmailTools(registry, email);
+  const reviewedSheetAppend = new ReviewedSheetAppend(registry, workspace,
+    spreadsheet instanceof LocalSpreadsheetProvider ? spreadsheet : undefined, email);
   const browser = createBrowserIntegration(config, registry, overrides?.browser);
   registerSelectionProbes(registry, { workspace, files, email }, clock);
   const routeFile = namedFileRoute(workspace);
   const routeSender = namedSenderRoute(email, clock);
-  /** Named-source pre-routing: a named uploaded file first, then a named mailbox sender. */
-  const routeNamedSource = async (input: Parameters<typeof routeFile>[0]): Promise<Array<{ name: string; arguments: unknown }> | undefined> => {
-    try { return routeFile(input) ?? await routeSender(input); } catch { return undefined; }
+  const routeSheetAggregate = namedSheetAggregateRoute(spreadsheet, clock);
+  /** Pre-read only unambiguous, authorized sources before asking the model to draft from them. */
+  const routeNamedSource = async (input: Parameters<typeof routeFile>[0]): Promise<RoutedCall[] | undefined> => {
+    try {
+      const { text, actor, offeredTools } = input;
+      const recent = recentEmailRoute(email, input);
+      if (recent) return recent;
+      const aggregate = await routeSheetAggregate(input);
+      if (aggregate) return aggregate;
+      const file = routeFile(input);
+      if (file) {
+        // A policy document and the original email are separate inputs to a reply.
+        // Fetch them together only when the operator explicitly asked for their inbox.
+        const mail = /\b(?:inbox|mailbox|e-?mail from)\b/i.test(text) ? await routeSender(input) : undefined;
+        return mail ? [...mail, ...file] : file;
+      }
+      if (requestsOutstandingTotal(text) && offeredTools.includes("sheet_query")) {
+        const book = totalWorkbook(text, spreadsheet.list({ actor }));
+        return book ? [{ name: "sheet_query", arguments: { workbook: book.id, metrics: [{ op: "sum", column: "Amount" }] } }] : undefined;
+      }
+      if (offeredTools.includes("sheet_query") && spreadsheet instanceof LocalSpreadsheetProvider) {
+        const book = unpaidListWorkbook(text, () => spreadsheet.list({ actor }));
+        if (book) return [{ name: "sheet_query", arguments: { workbook: book.id } }];
+      }
+      const mail = await routeSender(input);
+      if (mail && offeredTools.includes("get_company_profile") && /\b(?:my|our|company)\s+(?:rates?|pricing|prices?)\b/i.test(text)) {
+        return [...mail, { name: "get_company_profile", arguments: { topic: "pricing" } }];
+      }
+      return mail;
+    } catch { return undefined; }
   };
-  return { workspace, documents, files, spreadsheet, email, browser, routeNamedSource };
+  return { workspace, documents, files, spreadsheet, email, browser, reviewedSheetAppend, routeNamedSource };
 }
 
 export type BusinessIntegrations = ReturnType<typeof createBusinessIntegrations>;
@@ -56,6 +89,7 @@ function registerSelectionProbes(
   const { workspace, files, email } = providers;
   const tabular = (name: string) => /\.(?:csv|xlsx)$/i.test(name);
   const fileHits = async (text: string, actor: Parameters<typeof workspace.list>[0]) => {
+    if (!registry.isAvailable("file_search") || !registry.allowsWithoutApproval("file_search", actor)) return [];
     const terms = contentTerms(text);
     return terms.length ? (await files.search(actor, terms.join(" "), 3)).matches : [];
   };
@@ -70,11 +104,14 @@ function registerSelectionProbes(
       const terms = contentTerms(text);
       if (!terms.length) return false;
       const sheets = workspace.list(actor).filter((ref) => ref.kind === "spreadsheet" || (ref.kind === "upload" && tabular(ref.name)));
+      if (unpaidListWorkbook(text, () => sheets)) return true;
+      if (requestsOutstandingTotal(text) && sheets.some((ref) => /\b(?:payments?|invoices?|balances?|receivables?|billing)\b/i.test(ref.name))) return true;
       return nameHit(sheets.map((ref) => ref.name), terms) || (await fileHits(text, actor)).some((m) => tabular(m.name));
     });
   }
   if (email && registry.has("email_search")) {
     registry.addProbe("email_search", async ({ text, actor }) => {
+      if (recentEmailRoute(email, { text, actor, offeredTools: ["email_search"] })) return true;
       const ctx = { actor, now: clock() };
       for (const term of contentTerms(text, 6)) if ((await email.search(term, 1, ctx)).length) return true;
       return false;
@@ -113,15 +150,33 @@ export function namedFileRoute(workspace: ArtifactWorkspace) {
   return ({ actor, text, offeredTools }: { actor: Parameters<ArtifactWorkspace["list"]>[0]; text: string; offeredTools: string[] }) => {
     if ((!offeredTools.includes("file_read") && !offeredTools.includes("file_search")) || /https?:\/\//i.test(text)) return undefined;
     const terms = contentTerms(text, 16);
-    const candidates = workspace.list(actor, "upload").filter((ref) => !/\.(?:csv|xlsx|json)$/i.test(ref.name)).flatMap((ref) => {
+    const docs = workspace.list(actor, "upload").filter(ref => !/\.(?:csv|xlsx)$/i.test(ref.name));
+    const exact = mentionedFiles(docs, text);
+    if (!exact.length && mentionsFile.test(text)) return undefined;
+    const page = /\b(page|slide)\s*#?\s*([1-9]\d{0,5})\b/i.exec(text);
+    const candidates = (exact.length ? exact : docs).flatMap((ref) => {
       const words = contentTerms(ref.name.replace(/\.[a-z0-9]{1,5}$/i, ""), 8);
       const hits = words.filter((word) => terms.includes(word));
-      return words.length && hits.length >= Math.min(2, words.length) ? [{ ref, words }] : [];
+      return exact.length || (words.length && hits.length >= Math.min(2, words.length)) ? [{ ref, words }] : [];
     });
+    if (page && offeredTools.includes("file_read")) {
+      const slides = page[1].toLowerCase() === "slide";
+      const matches = (candidates.length ? candidates.map(c => c.ref) : docs)
+        .filter(ref => (slides ? /\.pptx$/i : /\.pdf$/i).test(ref.name));
+      if (matches.length === 1 && (candidates.length || /\b(?:uploaded|pdf|deck|pptx|presentation)\b/i.test(text))) {
+        return [{ name: "file_read", arguments: { fileId: matches[0].id, page: Number(page[2]) } }];
+      }
+    }
     if (!candidates.length) return undefined;
+    // "Search the manual" needs a passage from the index even if the document is too long to read.
+    if (candidates.length === 1 && offeredTools.includes("file_search") && /\bsearch\b/i.test(text)) {
+      const query = terms.filter((term) => !candidates[0].words.includes(term)).join(" ").slice(0, 200);
+      if (query.length >= 2) return [{ name: "file_search", arguments: { query, fileId: candidates[0].ref.id, limit: 6 } }];
+    }
     if (candidates.length === 1 && offeredTools.includes("file_read")) {
       const [{ ref, words }] = candidates;
-      const query = terms.filter((term) => !words.includes(term)).join(" ").slice(0, 200);
+      const query = [...terms.filter((term) => !words.includes(term) && !["pdf", "pptx", "docx", "txt", "jpg", "png"].includes(term)),
+        ...(/\bhow much\b/i.test(text) ? ["amount"] : [])].join(" ").slice(0, 200);
       return [{ name: "file_read", arguments: { fileId: ref.name, ...(query.length >= 2 ? { query } : {}) } }];
     }
     // Several files match ("our rate memos"): search across them rather than guess one (live R13).

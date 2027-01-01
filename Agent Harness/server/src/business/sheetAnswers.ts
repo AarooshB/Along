@@ -35,11 +35,11 @@ export type SheetReadContext = z.infer<typeof sheetReadContext>;
 export const isSpreadsheet = (ref: { name: string }) => SOURCE.test(ref.name);
 export const isSpreadsheetRead = (text: string) => READ.test(text.trim().replace(/^(?:(?:and|also)\s+|(?:for|among|with|in|on)\s+[^,]{1,90},\s*)/i, "")) && !WRITE.test(text);
 
-function withoutSource(text: string, name: string) {
+function withoutSource(text: string, name = "") {
   const normalized = key(text).replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/[?!.]+$/, "");
   const quoted = normalized.replaceAll('"', "");
   const source = key(name);
-  if (quoted.endsWith(source)) {
+  if (source && quoted.endsWith(source)) {
     return quoted.slice(0, -source.length).replace(/\b(?:in|from|for|using|of)\s+(?:the\s+)?$/, "").trimEnd();
   }
   return quoted.replace(UPLOAD, "").replace(/\b(?:in|from|for|using|of)\s*$/, "").trimEnd();
@@ -62,6 +62,9 @@ function simpleAggregate(question: string) {
 type Tab = WorkbookDescription["tabs"][number];
 type ReadPlan = { input: Omit<SheetQuery, "workbook" | "tab">; countOnly?: boolean };
 const MISSING = /^how many (?:data )?(?:rows?|records?|entries|transactions?|payments?|invoices?|orders?) (?:are missing|are without|have blank|have empty|have no) (?:an? |the )?(.+?)(?: (?:values?|cells?|column))?$/;
+const BLANK_CELLS = /^(?:count (?:the )?|how many )(?:blank|empty|missing) (?:cells?|values?|entries)(?: are there)? (?:in|under|for) (?:the )?(.+?)(?: column)?$/;
+const missingField = (question: string) => (MISSING.exec(question) ?? BLANK_CELLS.exec(question))?.[1];
+export const asksForBlankColumnCount = (text: string) => isSpreadsheetRead(text) && !!missingField(withoutSource(text));
 const RECORD_COUNT = /^how many (?:data )?(?:rows?|records?|entries|transactions?)(?: (?:are|were) (?:there|included)| in total)?$/;
 const GROUP_RANK = /^(?:which|what) (.+?) (?:has|had|generated|earned|brought in|recorded|sold|made) (?:the )?(most|more|least|less|highest|lowest)(?: (.+))?$/;
 
@@ -122,9 +125,9 @@ function columnNamed(headers: string[], field: string) {
 
 function planFor(question: string, tab: Tab): ReadPlan | undefined {
   question = withoutTab(question, tab);
-  const missing = MISSING.exec(question);
+  const missing = missingField(question);
   if (missing) {
-    const column = columnNamed(tab.headers, missing[1]);
+    const column = columnNamed(tab.headers, missing);
     if (column) return { input: { filters: [{ column, op: "eq", value: null }], select: [column], limit: 1 }, countOnly: true };
     return;
   }
@@ -269,7 +272,7 @@ export async function answerSpreadsheet(opts: {
   const plan = subject && previous ? planContinuation(tab, previous, subject) : planFor(question, tab);
   if (subject && !plan) return previous?.measure && !isSheetFollowupMeasure(subject) ?
     `Which column has “${clean(subject, 80)}” in ${clean(tab.name)}?` : `Which measure and filters should I use in ${clean(tab.name)}?`;
-  const missing = MISSING.exec(withoutTab(question, tab));
+  const missing = missingField(withoutTab(question, tab));
   if (missing && !plan) return `Which column in ${clean(tab.name)} should I check for blanks? ${tab.headers.slice(0, 12).map((header) => clean(header, 55)).join(", ")}.`;
   const filtered = filteredAggregate(withoutTab(question, tab));
   if (filtered && !plan && tab.valueMatches.filter(({ value }) => filtered.values.includes(value)).flatMap(({ columns }) => columns).length > 1) {

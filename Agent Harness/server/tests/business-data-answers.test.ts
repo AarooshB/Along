@@ -169,6 +169,41 @@ describe("business answers from uploaded records", () => {
     expect((await ask("And Mill?")).reply).toMatch(/Which measure and filters/);
     expect(llm.callCount).toBe(1);
   });
+
+  it("counts missing column values in the workbook last verified in a manager DM without a record ID", async () => {
+    const { put, files, ctx, actor, runtime, llm } = await setup();
+    await put("Market register.csv", ["Branch,Delivery method,Revenue",
+      ...Array.from({ length: 40 }, () => "Quay,Collection,10"), "Mill,,50"].join("\n"));
+    await put("Other register.csv", "Branch,Delivery method,Revenue\nQuay,,1\nQuay,,2");
+    const sender = "+13105550123";
+    const conversationId = "fixture-blank-count";
+    runtime.local!.directory.addContact({ phone: sender, companyId: actor.companyId, userId: actor.userId });
+    const send = (text: string, messageId: string) => runtime.imessage.handle({ text, chatType: "dm", sender, conversationId, messageId });
+    const total = await send("What's the total in Market register.csv?", "total");
+    expect(total.turn?.toolResults).toMatchObject([{ ok: true, tool: "sheet_query" }]);
+    const reply = await send("How many transactions are missing a delivery method?", "blank");
+    expect(reply.reply).toBe("1 matching row · Delivery method = blank\nSource: Market register.csv · Market register · revision 1 · rows 2–42");
+    expect(llm.callCount).toBe(0);
+    expect(await files.handle("How many transactions are missing a delivery method?", { ...ctx, sessionId: "other" })).toBeUndefined();
+    const scoped = { ...ctx, sessionId: `imessage:${conversationId}` };
+    await runtime.resetChat(actor.userId, scoped.sessionId);
+    expect(await files.handle("How many transactions are missing a delivery method?", scoped)).toBeUndefined();
+    expect((await send("What's the total in Market register.csv?", "after-reset")).turn?.toolResults[0]?.ok).toBe(true);
+    const patch = runtime.db.prepare("UPDATE processed_messages SET result_json=? WHERE session_id=?");
+    for (const legacy of ["{", JSON.stringify({ failed: false, reply: "Old reply without tool results" })]) {
+      patch.run(legacy, scoped.sessionId);
+      expect(await files.handle("How many transactions are missing a delivery method?", scoped)).toBeUndefined();
+    }
+  });
+
+  it("distinguishes a blank count of zero, a missing header, and ambiguous headers", async () => {
+    const { put, ask, llm } = await setup();
+    await put("Market register.csv", "Branch,Delivery method,Collection method,Revenue\nQuay,Post,,50");
+    expect((await ask("Count empty cells in Delivery method in Market register.csv.")).reply).toMatch(/^0 matching rows.*Delivery method = blank/);
+    expect((await ask("Count blank cells in Contact number in Market register.csv.")).reply).toMatch(/Which column.*should I check for blanks/);
+    expect((await ask("Count blank cells in method in Market register.csv.")).reply).toMatch(/Which column.*Delivery method, Collection method/);
+    expect(llm.callCount).toBe(0);
+  });
 });
 
 describe("answers from document evidence", () => {

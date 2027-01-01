@@ -17,7 +17,8 @@ import { contentTerms } from "../harness/probeTerms";
 import { toJsonSchema } from "../harness/toolRegistry";
 import { urlsIn } from "../harness/citationGuard";
 import { isSimpleAcknowledgement } from "../harness/toolSelection";
-import { answerSpreadsheet, asksForRecordCount, isSheetFollowupMeasure, isSpreadsheet, isSpreadsheetRead, sheetReadContext } from "./sheetAnswers";
+import { answerSpreadsheet, asksForBlankColumnCount, asksForRecordCount, isSheetFollowupMeasure, isSpreadsheet, isSpreadsheetRead, sheetReadContext } from "./sheetAnswers";
+import { sheetQueryResult } from "./spreadsheets";
 
 type Evidence = { location: string; excerpt: string };
 type ReviewContext = ToolContext & { fileReview?: AgentTurnResult["fileReview"]; onRead?: () => void };
@@ -51,6 +52,9 @@ const focusState = z.strictObject({ revision: z.number().int().positive(), conte
     locations: z.array(z.string().max(180)).max(12) }),
   z.strictObject({ kind: z.literal("sheet"), context: sheetReadContext }),
 ]) });
+const priorSheetTurn = z.object({ failed: z.literal(false), reply: z.string(), toolResults: z.array(
+  z.object({ ok: z.boolean(), tool: z.string(), output: z.unknown().optional() })) });
+const priorSheetReply = z.object({ role: z.literal("assistant"), content: z.string() });
 type FocusContent = z.infer<typeof focusState>["content"];
 
 function continuationSubject(text: string) {
@@ -59,6 +63,10 @@ function continuationSubject(text: string) {
 }
 
 const focusTermsToIgnore = new Set("amount average blank column compare count due file invoice missing most overview payment read record row say sheet tab total transaction workbook".split(" "));
+
+function parseJson(text: string | null): unknown {
+  try { return text === null ? undefined : JSON.parse(text); } catch { return undefined; }
+}
 
 function documentQuery(text: string, filename: string) {
   const question = text.replace(PAGE, " ").replace(REF, " ").replace(new RegExp(filename.replace(/[.*+?^\x24{}()|[\]\\]/g, "\\$&"), "gi"), " ");
@@ -208,6 +216,53 @@ export class FileRequests {
     return !sessionId.startsWith("imessage:") && uploads.length === 1 ? uploads[0] : undefined;
   }
 
+  /** Counts described by column and row need no model or record-ID field. */
+  private blankCountSource(text: string, ctx: ToolContext, recent: ReturnType<FileRequests["focused"]>):
+    { ref: ArtifactRef; tab?: string } | string | undefined {
+    const { actor, sessionId } = ctx;
+    const { registry, business } = this.opts;
+    if (actor.role !== "manager" || actor.group || sessionId.startsWith("imessage:group:") ||
+        !asksForBlankColumnCount(text) || !registry.isAvailable("file_read") || !registry.allowsWithoutApproval("file_read", actor, sessionId) ||
+        !registry.isAvailable("sheet_query") || !registry.allowsWithoutApproval("sheet_query", actor, sessionId)) return;
+    const workspace = business.workspace.list(actor);
+    const books = workspace.filter((ref) => ["upload", "spreadsheet"].includes(ref.kind) && isSpreadsheet(ref));
+    const named = mentionedFiles(books, text);
+    const clarify = "Which spreadsheet should I check for blanks? Give me its exact name.";
+    if (named.length === 1) return { ref: named[0] };
+    if (named.length > 1) return clarify;
+    if (mentionsFile.test(text)) return;
+    if (recent) {
+      // Keep an active document conversation with that document.
+      if (recent.read_context === INACTIVE) return;
+      const ref = books.find(({ id }) => id === recent.file_id);
+      return ref ? { ref } : undefined;
+    }
+    const row = this.opts.db.prepare(`SELECT p.result_json, (
+        SELECT message_json FROM conversation_messages
+        WHERE company_id=p.company_id AND user_id=p.user_id AND session_id=p.session_id ORDER BY id DESC LIMIT 1
+      ) AS previous_reply FROM processed_messages p
+      WHERE p.company_id=? AND p.user_id=? AND p.session_id=? AND p.created_at BETWEEN ? AND ?
+      ORDER BY p.rowid DESC LIMIT 1`).get(actor.companyId, actor.userId, sessionId,
+      new Date(+ctx.now - FOCUS_AGE).toISOString(), ctx.now.toISOString()) as { result_json: string; previous_reply: string | null } | undefined;
+    if (!row) return;
+    const turn = priorSheetTurn.safeParse(parseJson(row.result_json));
+    const reply = priorSheetReply.safeParse(parseJson(row.previous_reply));
+    // A replay receipt can outlive its conversation. Reuse it only while its reply is still current.
+    if (!turn.success || !reply.success || turn.data.reply !== reply.data.content) return;
+    const selections = new Map<string, { ref: ArtifactRef; tab: string }>();
+    for (const result of turn.data.toolResults) {
+      if (!result.ok || result.tool !== "sheet_query") continue;
+      const checked = sheetQueryResult.safeParse(result.output);
+      if (!checked.success) continue;
+      const { workbook, tab } = checked.data;
+      const ref = books.find(({ id, revision }) => id === workbook.id && revision === workbook.revision);
+      if (ref) selections.set(JSON.stringify([ref.id, tab]), { ref, tab });
+    }
+    const [source] = selections.values();
+    if (selections.size > 1) return "Which spreadsheet and tab should I check for blanks?";
+    return source;
+  }
+
   async handle(text: string, ctx: ReviewContext, attached?: ArtifactRef): Promise<string | undefined> {
     const { actor, sessionId } = ctx;
     const { registry, business } = this.opts;
@@ -223,7 +278,9 @@ export class FileRequests {
     const recent = this.focused(ctx, FOCUS_AGE);
     const pageFollowup = PAGE.test(text) && !mentionsFile.test(text) ? this.focused(ctx)?.file_id : undefined;
     const explicit = (REF.test(text) || pageFollowup) && (isSpreadsheetRead(text) || /^(?:page|slide)\b/i.test(text));
-    const followup = !attached && !fileReview && !explicit ? await this.focusedRead(text, ctx, recent) : undefined;
+    const blankCount = !attached && !fileReview && !explicit ? this.blankCountSource(text, ctx, recent) : undefined;
+    if (typeof blankCount === "string") return blankCount;
+    const followup = !attached && !fileReview && !explicit ? blankCount?.ref ?? await this.focusedRead(text, ctx, recent) : undefined;
     if (!attached && !fileReview && !explicit && !followup) {
       if (recent && recent.read_context !== INACTIVE && actor.role === "manager" && !actor.group && !sessionId.startsWith("imessage:group:") &&
           !isSimpleAcknowledgement(text)) this.endImplicitFocus(ctx, recent);
@@ -253,9 +310,9 @@ export class FileRequests {
     if (!review && isSpreadsheet(ref)) {
       try {
         return await answerSpreadsheet({ text, ref, ctx, spreadsheet: business.spreadsheet, registry, llm: this.opts.llm,
-          timezoneOf: this.opts.timezoneOf, previous: previous?.kind === "sheet" ? previous.context : undefined,
+          timezoneOf: this.opts.timezoneOf, previous: previous?.kind === "sheet" ? previous.context : blankCount?.tab ? { tab: blankCount.tab } : undefined,
           subject: previous?.kind === "sheet" ? subject : undefined,
-          onResult: (context) => this.remember(ctx, ref, { kind: "sheet", context }),
+          onResult: !blankCount || recent?.file_id === ref.id ? (context) => this.remember(ctx, ref, { kind: "sheet", context }) : undefined,
         });
       } catch (err) {
         ctx.signal?.throwIfAborted();

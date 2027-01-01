@@ -5,6 +5,14 @@ import type { ToolResultSummary } from "./types";
 
 export type WebLookup = "search" | "link";
 
+export function isPublicSearchTool(tool: string): boolean {
+  return tool === "research" || tool === "web_search";
+}
+
+export function searchSetupMissing(result: ToolResultSummary): boolean {
+  return !result.ok && isPublicSearchTool(result.tool) && result.errorType === "provider_unconfigured";
+}
+
 function researchOutcome(result: ToolResultSummary): ResearchOutcome | undefined {
   return result.ok && result.tool === "research" ? (result.output as ResearchResult | undefined)?.outcome : undefined;
 }
@@ -27,7 +35,10 @@ export function unavailableWebReply(lookup: WebLookup, canOpenLink: boolean): st
 /** Fixed recovery language based on the validated tool receipt, never third-party content. */
 export function missingWebEvidenceReply(lookup: WebLookup, results: ToolResultSummary[]): string {
   if (lookup === "link") {
-    return "I couldn’t read that page. Try another public link or paste the section you want me to check.";
+    return "I could not read that page. Try another public link or paste the section you want me to check.";
+  }
+  if (results.some(searchSetupMissing)) {
+    return "Public web search is not configured in this chat. Share a direct public link or paste the source text.";
   }
   const outcomes = results.map(researchOutcome);
   if (outcomes.includes("no_evidence")) {

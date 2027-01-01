@@ -13,7 +13,7 @@ import { redactApprovalCodes } from "./approvalText";
 import { renderToolOutcome, summarizeToolResult, turnStatus } from "./outcomes";
 import { redactTrace } from "./traceRedaction";
 import { TurnProgress, type RunningAgentTurn } from "./turnProgress";
-import { hasPublicEvidence, missingWebEvidenceReply, unavailableWebReply } from "./webLookup";
+import { hasPublicEvidence, isPublicSearchTool, missingWebEvidenceReply, searchSetupMissing, unavailableWebReply } from "./webLookup";
 import type {
   AgentTurnResult,
   ChatMessage,
@@ -162,6 +162,8 @@ const ASKS_FOR_INFO = /\b(?:tell me|let me know|what(?:['’]s| is| are)?|how (?
 const FINAL_ANSWER_NUDGE =
   "You have reached the tool-call limit for this request. Do not call any more tools. " +
   "Answer the user now using only the tool results above, and say clearly if something is incomplete.";
+const EMPTY_ANSWER_NUDGE =
+  "Your previous response was empty. Use the available tools if needed for this request, or give a short answer.";
 
 /**
  * The agent loop:
@@ -350,7 +352,7 @@ export class AgentHarness {
 
     record({ type: "user_message", content: redactApprovalCodes(userText) });
 
-    const directAnswer = (text: string, answer: string, privateTurn?: Pick<AgentTurnResult, "fileReview" | "approvalDecision">) => {
+    const directAnswer = (text: string, answer: string, privateTurn?: Pick<AgentTurnResult, "fileReview" | "approvalReview" | "approvalDecision">) => {
       const result = { ...finish(false, answer), ...privateTurn };
       record({ type: "final_response", content: redactApprovalCodes(answer), status: result.status, totalDurationMs: result.durationMs });
       // Keep excerpts, pasted notes and private review codes out of subsequent model prompts.
@@ -371,10 +373,11 @@ export class AgentHarness {
       const approvalCtx = { actor, now, sessionId, source: "direct" as const, turnId, signal };
       if (command && !sessionId.startsWith("imessage:") && !actor.group && !input.allowedTools &&
           appliesToApprovalQueue(this.registry, command, approvalCtx)) {
-        progress?.report("working");
+        progress?.report(command.action === "list" ? "reading" : "working");
         const resolution = await resolveToolApproval(this.registry, command, approvalCtx);
         if (resolution.toolResult) toolResults.push(summarizeToolResult("approval", resolution.toolResult));
-        const approvalDecision = resolution.state === "listed" ? undefined : {
+        if (resolution.state === "listed") return directAnswer(userText, resolution.reply, { approvalReview: true });
+        const approvalDecision = {
           state: resolution.state,
           ...("number" in command && command.number !== undefined ? { number: command.number } : {}),
           proposalIds: resolution.proposalIds ?? [],
@@ -472,7 +475,7 @@ export class AgentHarness {
       const modelUser = project(turnMessages[0]);
       const system: ChatMessage = { role: "system", content: ctx.systemPrompt };
       const continuationKey = {};
-      const buildRequest = (final = false): LLMRequest => ({
+      const buildRequest = (final = false, emptyRetry = false): LLMRequest => ({
         ...budgetContext({
           system, user: modelUser, history: shaped.recent, earlier: shaped.earlier, current: turnMessages.slice(1),
           // Once a source has been read, don't spend tokens advertising calls that the
@@ -484,7 +487,7 @@ export class AgentHarness {
             return !tainted || !tool?.mutating || this.registry.canFollowUntrusted(name, actor, userText);
           })),
           bytes: this.promptBudgetBytes,
-          final: final ? { role: "system", content: FINAL_ANSWER_NUDGE } : undefined,
+          final: final || emptyRetry ? { role: "system", content: final ? FINAL_ANSWER_NUDGE : EMPTY_ANSWER_NUDGE } : undefined,
         }),
         ...(ctx.cacheableSystemChars !== undefined ? { cacheableSystemChars: ctx.cacheableSystemChars } : {}),
         continuationKey,
@@ -538,6 +541,10 @@ export class AgentHarness {
           record({ type: "tool_call", iteration, callId: call.id, tool: name, arguments: call.arguments });
           return refuse(call, iteration, name, "tool not offered this turn",
             `${name} is not available for this request. Answer with the other tools or from what you know.`);
+        }
+        if (isPublicSearchTool(name) && toolResults.some(searchSetupMissing)) {
+          return refuse(call, iteration, name, "public search provider not configured",
+            "Public web search is not configured. Ask for a direct public link or source text.");
         }
         const signature = `${name}:${stableJson(call.arguments)}`;
         // Identical read calls are a loop: don't re-run them. Identical state changes still reach the
@@ -698,6 +705,7 @@ export class AgentHarness {
       }
 
       let bonusRounds = 0;
+      let emptyRetryRound: number | undefined;
       /** One reminder per turn, naming the business write the user asked for that has not been attempted. */
       const remindWrite = (round: number): boolean => {
         const pending = !writeNudged && toolResults.some((r) => r.ok)
@@ -711,7 +719,8 @@ export class AgentHarness {
       };
       for (let round = 1; reply === undefined && round <= this.maxIterations + bonusRounds; round++) {
         iterations++;
-        const request = buildRequest();
+        const emptyRetry = round === emptyRetryRound;
+        const request = buildRequest(false, emptyRetry);
         record({
           type: "llm_request",
           iteration: iterations,
@@ -720,7 +729,7 @@ export class AgentHarness {
           ...(Number.isFinite(this.promptBudgetBytes) ? { promptBytes: payloadBytes([request.messages, request.tools]) } : {}),
         });
         const started = performance.now();
-        const response = await this.chatWithRetry(request, iterations, record);
+        const response = await this.chatWithRetry(request, iterations, record, !emptyRetry);
         signal?.throwIfAborted();
         const toolCalls = response.toolCalls.slice(0, this.maxToolCallsPerRound).map((c, idx) => ({
           ...c,
@@ -739,6 +748,13 @@ export class AgentHarness {
 
         if (response.incomplete) throw new Error("The model stopped before finishing. Please try a shorter request.");
         if (toolCalls.length === 0) {
+          if (!response.content.trim() && !response.toolCalls.length && !toolResults.length && emptyRetryRound === undefined &&
+              this.llmRetries > 0 && round < this.maxIterations &&
+              !trace.some((event) => event.type === "llm_retry" && event.iteration === iterations)) {
+            emptyRetryRound = round + 1;
+            record({ type: "llm_retry", iteration: iterations, attempt: 1, message: "Empty model reply before any tool calls. Retrying once." });
+            continue;
+          }
           if (round < this.maxIterations && /\b(no access|can(?:not|'t) access|no tools? available)\b/i.test(response.content) && widen()) continue;
           // The 4B model often gathers sources and then stops (empty reply, or the content as chat text)
           // without the write the user asked for. Remind it once, naming the tool; code still validates,
@@ -748,7 +764,12 @@ export class AgentHarness {
             if (response.content.trim()) turnMessages.splice(-1, 0, { role: "assistant", content: response.content });
             continue;
           }
-          reply = response.content.trim() || "Sorry, I lost track of that one. Can you say it another way?";
+          reply = response.content.trim();
+          if (!reply) {
+            const receipts = toolResults.filter((result) => result.ok && this.registry.get(result.tool)?.mutating).map(renderToolOutcome);
+            reply = receipts.length ? [...new Set(receipts)].join("\n")
+              : toolResults.length ? "The reply is incomplete." : "I didn’t get a response. Please resend your request.";
+          }
           break;
         }
 
@@ -759,6 +780,11 @@ export class AgentHarness {
         const visible = (request.tools ?? []).map((tool) => tool.name);
         const before = toolResults.length;
         for (const call of toolCalls) outcomes.push(await runCall(call, iterations, visible));
+        if (webLookup === "search" && !publicEvidence() && toolResults.some(searchSetupMissing) &&
+            !toolResults.some((result) => result.status === "awaiting_approval")) {
+          reply = "";
+          break;
+        }
         // A small model can request the same append every round, sometimes
         // alternating between the file name and its ID. The ledger has already
         // reopened and verified the original. Return the receipt once.
@@ -935,6 +961,7 @@ export class AgentHarness {
     req: LLMRequest,
     iteration: number,
     record: (e: TraceEventData) => void,
+    allowRetries = true,
   ): Promise<LLMResponse> {
     const messages = req.messages.map(message => ({ ...message, content: redactApprovalCodes(message.content) }));
     req = { ...req, messages, ...(messages[0]?.content !== req.messages[0]?.content ? { cacheableSystemChars: undefined } : {}) };
@@ -947,12 +974,12 @@ export class AgentHarness {
         const retryable = (err as { retryable?: unknown })?.retryable === true;
         // A tool call Ollama can't parse keeps failing the same way (live 2026-12-13: "how many weeks until
         // june 1" ended the turn). Last resort: one plain-text answer with no tools, over the same context.
-        if (retryable && req.tools?.length && /could not parse/i.test(String((err as Error)?.message))) {
+        if (allowRetries && retryable && req.tools?.length && /could not parse/i.test(String((err as Error)?.message))) {
           record({ type: "llm_retry", iteration, attempt: attempt + 1, message: "Tool call unparseable; answering without tools." });
           const answer = await this.llm.chat({ ...req, tools: [] });
           return { ...answer, toolCalls: [] };
         }
-        if (!retryable || attempt >= this.llmRetries) throw err;
+        if (!allowRetries || !retryable || attempt >= this.llmRetries) throw err;
         const retryAfter = (err as { retryAfterMs?: number })?.retryAfterMs ?? 0;
         // Don't spin on a spend cap or tie up a staff conversation for a long backoff.
         if (!Number.isFinite(retryAfter) || retryAfter > 2000) throw err;

@@ -148,6 +148,7 @@ export type ToolErrorType =
   | "permission_denied"
   | "not_found"
   | "conflict"
+  | "provider_unconfigured"
   | "provider_unavailable"
   | "timeout"
   | "cancelled"
@@ -312,6 +313,8 @@ export interface AgentTurnResult {
     items: (ApprovalRequest & { sheetPreview?: SheetAppendPreview })[];
     note: string;
   } };
+  /** A private approval queue view, excluded from searchable conversation memory. */
+  approvalReview?: true;
   /** Receipt from the deterministic approval route, without a confirmation code. */
   approvalDecision?: {
     state: "completed" | "failed" | "cancelled" | "missing";

@@ -55,6 +55,7 @@ const resultEnvelope = z.looseObject({
   failed: z.boolean(),
   status: executionStatus.optional(),
   replayed: z.boolean().optional(),
+  approvalReview: z.literal(true).optional(),
   approvalDecision: z.object({
     state: z.enum(["completed", "failed", "cancelled", "missing"]),
     number: z.int().positive().optional(),

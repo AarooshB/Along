@@ -11,7 +11,7 @@ import type { ResearchService } from "../external/research";
 import { WebError, type ExternalCallLog } from "../external/types";
 import type { WebFetchService } from "../external/webFetch";
 import type { WebSearchService } from "../external/webSearch";
-import { defineTool, ToolInputError, type ToolDefinition } from "../harness/toolRegistry";
+import { defineTool, ToolError, ToolInputError, type ToolDefinition } from "../harness/toolRegistry";
 import type { ToolContext } from "../harness/types";
 
 export interface WebToolDeps {
@@ -58,7 +58,7 @@ function toToolError(err: unknown, what: "search" | "fetch" | "research"): Error
     case "disabled":
       return new Error(`${noun} is turned off. Answer without web results and say so.`);
     case "missing_api_key":
-      return new Error(`${noun} is not configured (no API key). Answer without web results and say so.`);
+      return new ToolError("provider_unconfigured", `${noun} is not configured (no API key). Ask for a public link or the source text.`);
     case "rate_limited":
       return new Error(`${noun} is rate-limited right now. Answer without web results and say so.`);
     case "timeout":

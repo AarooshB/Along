@@ -342,7 +342,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
       ...run,
       result: run.result.then((result) => {
         // Playground chats are remembered too (as a DM with the assistant), so facts said there carry over.
-        if (memory && !result.replayed && !result.fileReview && !result.approvalDecision) {
+        if (memory && !result.replayed && !result.fileReview && !result.approvalReview && !result.approvalDecision) {
           memory.recordExchange({
             actor,
             channel: "playground",

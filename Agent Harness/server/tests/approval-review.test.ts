@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ImessageInbound } from "../src/channels/imessageGateway";
 import { config } from "../src/config";
 import { callTools, MockLLMClient, say } from "../src/llm/mockLlmClient";
-import { FIXED_NOW, svcCtx, testRuntime, USERS, type TestRuntime } from "./helpers";
+import { COMPANIES, FIXED_NOW, svcCtx, testRuntime, USERS, type TestRuntime } from "./helpers";
 
 const manager = USERS.crunchManager;
 const sender = "+13105550401";
@@ -19,6 +19,7 @@ function setup(llm = new MockLLMClient([]), options: { telegram?: true; approval
     interpreter: null,
     memoryAutoConsolidate: false,
     config: {
+      memory: { ...config.memory, enabled: true },
       ...(options.telegram ? { staffChannel: "telegram" as const } : {}),
       imessage: { ...config.imessage, relay: "instant", ...(options.telegram ? { contacts: "tg:411=crunch-manager,tg:422=crunch-employee" } : {}) },
       business: { ...config.business, enabled: true, apiToken: "fixture", email: "mock", browser: "fixture",
@@ -43,6 +44,24 @@ function codeFrom(reply: string | null): string {
 }
 
 describe("pending approvals in a private review", () => {
+  it("keeps deterministic playground approval lists out of both kinds of conversation memory", async () => {
+    const { runtime, chat, llm } = setup(new MockLLMClient([say("Two tickets are still open.")]));
+    await chat("Propose tasks from this message: Maya will deliver the private lantern.");
+    const listing = await chat("What is still pending?");
+    expect(listing.approvalReview).toBe(true);
+    expect(listing.reply).toContain("private lantern");
+
+    const other = await chat("What is still pending?", "other-desk");
+    expect(other.approvalReview).toBeUndefined();
+    expect(other.reply).toBe("Two tickets are still open.");
+    expect(llm.callCount).toBe(1);
+
+    expect(runtime.harness.sessions.get({ companyId: COMPANIES.crunch, userId: manager, sessionId: "desk" })).toEqual([]);
+    expect(runtime.memory!.transcript.list(COMPANIES.crunch, "playground:desk")).toEqual([]);
+    expect(JSON.stringify(runtime.memory!.transcript.list(COMPANIES.crunch, "playground:other-desk")))
+      .toContain("Two tickets are still open.");
+  });
+
   it("selects the exact reviewed task and preserves numbers across re-listing and payment-free cancellation", async () => {
     const { send, tickets, pending, llm, runtime } = setup();
     const preview = await send(handoff);

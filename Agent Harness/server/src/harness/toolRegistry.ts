@@ -159,7 +159,7 @@ export type ToolAuthorization = ((tool: ToolDefinition, input: unknown, ctx: Too
 /** Base class for errors a tool throws on purpose. The registry maps `code` to a structured tool error. */
 export class ToolError extends Error {
   constructor(
-    readonly code: "invalid_input" | "permission_denied" | "not_found",
+    readonly code: "invalid_input" | "permission_denied" | "not_found" | "provider_unconfigured",
     message: string,
   ) {
     super(message);
@@ -204,6 +204,7 @@ const ERROR_CODE_MAP: Record<string, ToolErrorType> = {
   conflict: "conflict",
   permission_denied: "permission_denied",
   not_found: "not_found",
+  provider_unconfigured: "provider_unconfigured",
   unavailable: "provider_unavailable",
 };
 
@@ -710,7 +711,8 @@ export class ToolRegistry {
       const code = (err as { code?: unknown })?.code;
       const mapped = typeof code === "string" && Object.hasOwn(ERROR_CODE_MAP, code) ? ERROR_CODE_MAP[code] : undefined;
       if (mapped === "permission_denied") permission = "denied";
-      const preflight = !invoked || (!executionReturned && !!mapped && mapped !== "provider_unavailable");
+      const providerFailure = mapped === "provider_unavailable" || mapped === "provider_unconfigured";
+      const preflight = !invoked || (!executionReturned && !!mapped && !providerFailure);
       const status = tool?.mutating && !preflight ? "uncertain" : "failed";
       const errorType = signal?.aborted ? ctx.signal?.aborted ? "cancelled" : "timeout"
         : mapped === "provider_unavailable" && !tool?.metadata.business ? "execution_error" : mapped ?? "execution_error";

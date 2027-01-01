@@ -9,12 +9,12 @@ import { testConfig, testRuntime, type TestRuntime, USERS } from "./helpers";
 
 let rt: TestRuntime;
 afterEach(() => rt?.db.close());
-async function start(steps: ScriptStep[], mode: "off" | "empty" | "denied" | "fixture" | "unavailable", routing = true) {
+async function start(steps: ScriptStep[], mode: "off" | "empty" | "denied" | "fixture" | "unavailable" | "unconfigured", routing = true) {
   const llm = new MockLLMClient(steps);
   const search = new FixtureSearchProvider(mode === "empty" ? [] : CRUNCH_WEB_CORPUS);
-  const provider = mode === "unavailable" ? {
-    name: "unavailable-fixture",
-    async search() { throw new WebError("network", "PRIVATE_SEARCH_PROVIDER_ERROR"); },
+  const provider = mode === "unavailable" || mode === "unconfigured" ? {
+    name: "failing-fixture",
+    search: vi.fn(async () => { throw new WebError(mode === "unconfigured" ? "missing_api_key" : "network", "PRIVATE_SEARCH_PROVIDER_ERROR"); }),
   } : search;
   rt = testRuntime(llm, {
     config: { business: { ...config.business, enabled: true, email: "mock", browser: "off",
@@ -26,7 +26,7 @@ async function start(steps: ScriptStep[], mode: "off" | "empty" | "denied" | "fi
   const turn = (text: string) => rt.harness.handleMessage({ actor, sessionId: "public-research", messageId: "message-1", text });
   const privateLookups = [vi.spyOn(rt.business!.files, "search"), vi.spyOn(rt.business!.email!, "search")];
   const documents = vi.spyOn(rt.business!.documents, "create");
-  return { turn, llm, search, privateLookups, documents };
+  return { turn, llm, search, provider, privateLookups, documents };
 }
 
 describe("research-dependent work", () => {
@@ -82,10 +82,28 @@ describe("research-dependent work", () => {
     const { turn, llm } = await start([], "fixture");
     const result = await turn("Read and summarize https://lessonloop.example/does-not-exist");
     expect(result.toolResults[0]).toMatchObject({ tool: "web_fetch", ok: false });
-    expect(result.reply).toContain("I couldn’t read that page.");
+    expect(result.reply).toContain("I could not read that page.");
     expect(result.reply).toContain("another public link or paste");
     expect(result.reply).not.toContain("Sources:");
     expect(llm.callCount).toBe(0);
+  });
+
+  it.each([true, false])("reports an unconfigured provider once with routing %s", async (routing) => {
+    const { turn, llm, provider, documents } = await start(routing ? [] : [
+      callTools(
+        ["research", { question: "Find tutoring competitors near us" }],
+        ["web_search", { query: "Los Angeles tutoring competitor prices" }],
+      ),
+    ], "unconfigured", routing);
+    const result = await turn("Find tutoring competitors near us and compare their prices.");
+    expect(result).toMatchObject({ failed: false, toolResults: [{ tool: "research", errorType: "provider_unconfigured" }, ...(!routing ? [
+      { tool: "web_search", errorType: "call_limit" },
+    ] : [])] });
+    expect(result.reply).toMatch(/not configured.*direct public link or paste/);
+    expect(result.reply).not.toMatch(/PRIVATE|network|again in a moment|Sources:/);
+    expect(provider.search).toHaveBeenCalledOnce();
+    expect(llm.callCount).toBe(routing ? 0 : 1);
+    expect(documents).not.toHaveBeenCalled();
   });
 
   it.each([

@@ -60,6 +60,7 @@ const STATUS_FOR_ERROR: Record<string, number> = {
   execution_error: 500,
   conflict: 409,
   provider_unavailable: 503,
+  provider_unconfigured: 503,
   timeout: 504,
   cancelled: 408,
 };

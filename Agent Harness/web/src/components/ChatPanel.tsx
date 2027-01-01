@@ -1,154 +1,384 @@
-import { useEffect, useRef, useState } from "react";
-import type { Actor, AgentTurnResult } from "../api";
+import { useLayoutEffect, useRef, useState, type ChangeEvent } from "react";
+import { sourcesFromOutput, type CitedSource } from "../../../server/src/harness/citationGuard";
+import type { AgentTurnResult, ApprovalRequest, ArtifactRef } from "../api";
+import type { ChatProgress } from "../chatStream";
+import { AlongMark, WorkspaceIcon } from "./WorkspaceIcon";
+import { FILE_TYPES, fileQuestion } from "./BusinessArtifacts";
+
+export type Proposal = NonNullable<NonNullable<AgentTurnResult["fileReview"]>["proposals"]>;
 
 export interface ChatEntry {
-  role: "user" | "assistant" | "error";
+  id: string;
+  role: "user" | "assistant" | "error" | "upload";
   content: string;
-  proposals?: NonNullable<AgentTurnResult["fileReview"]>["proposals"];
-  durationMs?: number;
-  tools?: { name: string; ok: boolean; errorType?: string }[];
+  proposals?: Proposal;
+  fileSource?: string;
+  sources?: CitedSource[];
+  files?: ArtifactRef[];
+  approvalDecision?: "completed" | "failed" | "cancelled" | "missing";
 }
 
-const EXAMPLES: Record<string, string[]> = {
-  manager: [
-    "Generate next week's schedule.",
-    "What's our refund policy?",
-    "What time do we open tomorrow?",
-    "Show me all open tasks.",
-    "Create a task.",
-  ],
-  employee: ["What's our refund policy?", "Show me my open tasks.", "Mark ticket 1 as done.", "Generate next week's schedule."],
+const decisionCommand = /^(approve|cancel)\s+([a-f0-9]{32})$/i;
+type DecisionState = NonNullable<ChatEntry["approvalDecision"]> | "sent" | "waiting";
+
+export function replyEntry(result: AgentTurnResult): ChatEntry {
+  const toolApprovals = result.toolResults.flatMap(({ approval }) => approval ? [approval] : []);
+  const proposals = result.fileReview?.proposals ?? (toolApprovals.length ? {
+    heading: "Waiting for your approval",
+    items: [...new Map(toolApprovals.map((item) => [item.token, item])).values()],
+    note: "Review each action before you approve it.",
+  } : undefined);
+  let content = result.reply;
+  if (result.fileReview?.proposals) content = "";
+  else if (proposals) {
+    content = content.split("\n").filter((line) =>
+      !/Waiting for your approval\. Reply APPROVE [a-f0-9]{32}/i.test(line) &&
+      !proposals.items.some((item) => item.summary === line.trim()),
+    ).join("\n").replace(/\b(?:APPROVE|CANCEL)\s+[a-f0-9]{32}\b/gi, "the approval button").trim();
+  }
+  const fileSource = result.fileReview && /^Source: (.+)$/m.exec(content)?.[1];
+  if (fileSource) content = content.replace(/^Source: .+\n?/m, "").trim();
+  const sources = new Map<string, CitedSource>();
+  const files = new Map<string, ArtifactRef>();
+  for (const tool of result.toolResults) {
+    if (!tool.ok) continue;
+    if (tool.resultKind === "web") {
+      for (const source of sourcesFromOutput(tool.output)) {
+        if (/^https?:\/\//i.test(source.url)) sources.set(source.url, source);
+      }
+    } else if (tool.resultKind === "artifact" || tool.resultKind === "spreadsheet_update") {
+      const file = tool.resultKind === "artifact"
+        ? tool.output as ArtifactRef | undefined
+        : (tool.output as { workbook?: ArtifactRef } | undefined)?.workbook;
+      if (file?.id && file.name) files.set(file.id, file);
+    }
+  }
+  return {
+    id: result.turnId,
+    role: result.failed ? "error" : "assistant",
+    content,
+    proposals,
+    fileSource: fileSource || undefined,
+    sources: [...sources.values()].slice(0, 6),
+    files: [...files.values()],
+    approvalDecision: result.approvalDecision?.state,
+  };
+}
+
+export function approvalDecisions(messages: ChatEntry[], waitingMessageId?: string) {
+  const states = new Map<string, DecisionState>();
+  messages.forEach((message, index) => {
+    if (message.role !== "user") return;
+    const command = decisionCommand.exec(message.content);
+    if (!command) return;
+    const token = command[2].toUpperCase();
+    const receipt = messages[index + 1];
+    if (receipt?.role === "assistant") states.set(token, receipt.approvalDecision ?? "sent");
+    else if (message.id === waitingMessageId) states.set(token, "waiting");
+  });
+  return states;
+}
+
+export function approvalExpired(item: ApprovalRequest, now: number) {
+  return Date.parse(item.expiresAt) <= now;
+}
+
+type Props = {
+  messages: ChatEntry[];
+  draft: string;
+  onDraft: (draft: string) => void;
+  busy: boolean;
+  uploadBusy: boolean;
+  progress: ChatProgress | null;
+  uploadError: string;
+  retryNotice: string | null;
+  ready: boolean;
+  loading: boolean;
+  manager: boolean;
+  companyName: string | null;
+  canUpload: boolean;
+  focusRevision: number;
+  approvalFocusRevision: number;
+  onFocusHandled: () => void;
+  onApprovalFocusHandled: () => void;
+  onSend: (text: string) => void;
+  onStop: () => void;
+  onRetry: () => void;
+  onLeaveRequest: () => void;
+  onAsk: (text: string) => void;
+  onUpload: (file: File) => void;
+  onDownload: (artifact: ArtifactRef) => void;
+  decisionStates: Map<string, DecisionState>;
+  now: number;
 };
 
-export function ChatPanel(props: {
-  messages: ChatEntry[];
-  busy: boolean;
-  onSend: (text: string) => void;
-  onReset: () => void;
-  actor: Actor | null;
-  companyName: string | null;
-}) {
-  const [draft, setDraft] = useState("");
-  const decisions = new Map<string, string>();
-  props.messages.forEach((message, index) => {
-    if (message.role !== "user" || props.messages[index + 1]?.role !== "assistant") return;
-    const decision = /^(approve|cancel)\s+([a-f0-9]{32})$/i.exec(message.content);
-    if (decision) decisions.set(decision[2].toUpperCase(), decision[1].toLowerCase());
-  });
-  const endRef = useRef<HTMLDivElement>(null);
+type Prompt = { icon: "task" | "book" | "calendar" | "file"; label: string; text: string };
 
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [props.messages, props.busy]);
+function starterPrompts(manager: boolean, canUpload: boolean): Prompt[] {
+  return [
+    { icon: "task", label: "Check open tasks", text: manager ? "Show me all open tasks." : "Show me my open tasks." },
+    { icon: "book", label: "Ask about a policy", text: "What’s our refund policy?" },
+    { icon: "calendar", label: "Look up shifts", text: manager ? "Who’s working this week?" : "When is my next shift?" },
+    canUpload
+      ? { icon: "file", label: "Review notes for tasks", text: "Propose tasks from this message:\n" }
+      : { icon: "book", label: "Check business hours", text: "What are our business hours tomorrow?" },
+  ];
+}
 
-  const submit = (text: string) => {
-    const t = text.trim();
-    if (!t || props.busy) return;
-    props.onSend(t);
-    setDraft("");
-  };
+function sizeComposer(input: HTMLTextAreaElement) {
+  input.style.height = "0px";
+  input.style.height = `${input.scrollHeight}px`;
+}
 
+export function ChatPanel(props: Props) {
+  const form = useRef<HTMLFormElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const chooser = useRef<HTMLInputElement>(null);
+  const scroll = useRef<HTMLDivElement>(null);
+  const keepLatest = useRef(true);
+  const [hasNewContent, setHasNewContent] = useState(false);
+  const blocked = !props.ready || props.busy || props.uploadBusy || props.retryNotice !== null;
+
+  function scrollToLatest() {
+    if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+    keepLatest.current = true;
+    setHasNewContent(false);
+  }
+
+  useLayoutEffect(() => {
+    if (keepLatest.current || props.messages.at(-1)?.role === "user") scrollToLatest();
+    else setHasNewContent(true);
+  }, [props.messages, props.progress, props.busy, props.retryNotice]);
+
+  useLayoutEffect(() => {
+    if (!props.focusRevision || !composer.current) return;
+    const input = composer.current;
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(input.value.length, input.value.length);
+    props.onFocusHandled();
+  }, [props.focusRevision, props.onFocusHandled]);
+
+  useLayoutEffect(() => {
+    if (!props.approvalFocusRevision) return;
+    const pending = scroll.current?.querySelectorAll<HTMLElement>('[data-open-approval="true"]');
+    const latest = pending?.[pending.length - 1];
+    if (latest) {
+      latest.scrollIntoView({ block: "center" });
+      latest.focus({ preventScroll: true });
+    }
+    props.onApprovalFocusHandled();
+  }, [props.approvalFocusRevision, props.onApprovalFocusHandled]);
+
+  useLayoutEffect(() => {
+    if (composer.current) sizeComposer(composer.current);
+  }, [props.draft, props.loading]);
+
+  useLayoutEffect(() => {
+    const input = composer.current;
+    const container = form.current;
+    const conversation = scroll.current;
+    if (!input || !container || !conversation) return;
+    let width = container.clientWidth;
+    const observer = new ResizeObserver((entries) => {
+      for (const { target } of entries) {
+        if (target === container && width !== container.clientWidth) {
+          width = container.clientWidth;
+          sizeComposer(input);
+        }
+        if (target === conversation && keepLatest.current) {
+          conversation.scrollTop = conversation.scrollHeight;
+        }
+      }
+    });
+    observer.observe(container);
+    observer.observe(conversation);
+    return () => observer.disconnect();
+  }, []);
+
+  function submit() {
+    if (blocked || !props.draft.trim()) return;
+    keepLatest.current = true;
+    props.onSend(props.draft.trim());
+  }
+
+  function fileChosen(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (file) props.onUpload(file);
+  }
+
+  const canUsePrompts = props.ready && !props.retryNotice;
   return (
     <>
-      <div className="panel-head">
-        <h2>Chat</h2>
-        <button className="link" onClick={props.onReset} disabled={props.busy}>
-          new conversation
-        </button>
-      </div>
-      {props.actor && (
-        <div className="context-strip small">
-          Chatting as <b>{props.actor.displayName}</b> <span className={`badge role ${props.actor.role}`}>{props.actor.role}</span>{" "}
-          at <b>{props.companyName ?? props.actor.companyId}</b>
-          <span className="muted"> · testing identity</span>
-        </div>
-      )}
-
-      <div className="scroll chat-log">
-        {props.messages.length === 0 && (
-          <div className="empty">
-            <p>Talk to the agent. Try one of these:</p>
-            <div className="chips">
-              {(EXAMPLES[props.actor?.role ?? "manager"] ?? []).map((e) => (
-                <button key={e} className="chip" onClick={() => submit(e)} disabled={props.busy}>
-                  {e}
-                </button>
+      <div className="conversation-scroller" ref={scroll} onScroll={(event) => {
+        const el = event.currentTarget;
+        keepLatest.current = el.scrollHeight - el.clientHeight - el.scrollTop < 64;
+        if (keepLatest.current) setHasNewContent(false);
+      }}>
+        {!props.messages.length ? (
+          <div className="conversation-welcome">
+            <AlongMark className="welcome-mark" />
+            <h1>What needs doing?</h1>
+            <p>{props.companyName
+              ? (props.manager
+                ? `Ask about ${props.companyName}, check what’s open, or plan the week.`
+                : `Ask about ${props.companyName}, check your tasks, or look up your next shift.`)
+              : "Ask about your business, find a task, or plan the week."}
+            </p>
+            <ul className="starter-prompts" aria-label="Start a conversation">
+              {starterPrompts(props.manager, props.canUpload).map((prompt) => (
+                <li key={prompt.label}>
+                  <button type="button" disabled={!canUsePrompts} onClick={() => props.onAsk(prompt.text)}>
+                    <span className="prompt-icon"><WorkspaceIcon name={prompt.icon} size={18} /></span>
+                    <span>{prompt.label}</span>
+                    <WorkspaceIcon name="corner" size={14} />
+                  </button>
+                </li>
               ))}
-            </div>
+            </ul>
+          </div>
+        ) : (
+          <div className="conversation-log" aria-label="Conversation messages" role="log" aria-live="polite" aria-relevant="additions">
+            {props.messages.map((entry) => (
+              <Message key={entry.id} entry={entry} decisions={props.decisionStates} now={props.now} blocked={blocked}
+                onSend={props.onSend} onAsk={props.onAsk} onDownload={props.onDownload} />
+            ))}
           </div>
         )}
-        {props.messages.map((m, i) => (
-          <div key={i} className={`msg ${m.role}`}>
-            <div className="msg-role">
-              {m.role === "user" ? "You" : m.role === "error" ? "Error" : "Agent"}
-              {m.durationMs !== undefined && <span className="muted"> · {(m.durationMs / 1000).toFixed(1)}s</span>}
-            </div>
-            {m.proposals ? (
-              <>
-                <div className="msg-body">{m.proposals.heading}</div>
-                {m.proposals.items.map(({ token, summary }) => (
-                  <div key={token} className="task-proposal">
-                    <div>{summary}</div>
-                    {decisions.has(token) ? (
-                      <span className="small muted">Decision submitted</span>
-                    ) : (
-                      <div className="chips">
-                        <button disabled={props.busy} onClick={() => props.onSend("APPROVE " + token)}>Approve</button>
-                        <button disabled={props.busy} className="chip" onClick={() => props.onSend("CANCEL " + token)}>Cancel</button>
-                      </div>
-                    )}
-                  </div>
-                ))}
-                <div className="small muted">{m.proposals.note}</div>
-              </>
+        {(props.busy || props.uploadBusy || props.retryNotice) && (
+          <div className="conversation-progress">
+            {props.retryNotice ? (
+              <div className="interrupted">
+                <div role="alert">{props.retryNotice}</div>
+                <div className="interrupted-actions">
+                  <button type="button" className="quiet-button" onClick={props.onRetry} disabled={!props.ready}>
+                    <WorkspaceIcon name="refresh" size={16} /> Reconnect to request
+                  </button>
+                  <button type="button" className="fade-button" onClick={props.onLeaveRequest}>Leave request</button>
+                </div>
+              </div>
             ) : (
-              <div className="msg-body">{m.role === "user" ? m.content.replace(/^(approve|cancel)\s+[a-f0-9]{32}$/i, "$1") : m.content}</div>
-            )}
-            {m.tools && m.tools.length > 0 && (
-              <div className="msg-tools">
-                {m.tools.map((t, j) => (
-                  <span
-                    key={j}
-                    className={`tool-pill ${t.ok ? "" : t.errorType === "permission_denied" ? "denied" : "failed"}`}
-                    title={t.errorType}
-                  >
-                    {t.ok ? "✓" : t.errorType === "permission_denied" ? "⛔" : "✕"} {t.name}
-                  </span>
-                ))}
+              <div className="progress-row">
+                <span className="progress-indicator" aria-hidden="true" />
+                <span role="status">
+                  {props.uploadBusy ? "Uploading file…" : props.progress?.label ?? "Sending…"}
+                </span>
+                {props.busy && <button type="button" className="fade-button" onClick={props.onStop}>Stop waiting</button>}
               </div>
             )}
           </div>
-        ))}
-        {props.busy && (
-          <div className="msg assistant pending">
-            <div className="msg-role">Agent</div>
-            <div className="msg-body">
-              <span className="dots">Thinking</span>
-              <span className="muted small"> local models can take a few seconds</span>
-            </div>
-          </div>
         )}
-        <div ref={endRef} />
       </div>
-
-      <form
-        className="composer"
-        onSubmit={(e) => {
-          e.preventDefault();
-          submit(draft);
-        }}
-      >
-        <input
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          placeholder="e.g. Generate next week's schedule"
-          disabled={props.busy}
-          autoFocus
-        />
-        <button type="submit" disabled={props.busy || !draft.trim()}>
-          Send
-        </button>
-      </form>
+      <div className="composer-dock">
+        {hasNewContent && <button type="button" className="quiet-button jump-latest" onClick={scrollToLatest}>
+          Latest reply <WorkspaceIcon name="down" size={16} />
+        </button>}
+        {props.uploadError && <div className="composer-error error-box" role="alert">{props.uploadError}</div>}
+        <form ref={form} className="workspace-composer" onSubmit={(event) => { event.preventDefault(); submit(); }}>
+          {props.canUpload && <>
+            <input ref={chooser} type="file" hidden accept={FILE_TYPES} aria-label="Choose a business file" onChange={fileChosen} />
+            <button type="button" className="icon-button attach-button" title="Upload a file" aria-label="Upload a file"
+              onClick={() => chooser.current?.click()} disabled={blocked}>
+              <WorkspaceIcon name="paperclip" size={21} />
+            </button>
+          </>}
+          <textarea ref={composer} aria-label="Message Along" rows={1} value={props.draft}
+            placeholder={props.loading ? "Connecting to your workspace…" : "Message Along"}
+            onChange={(event) => props.onDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing ||
+                  window.matchMedia("(pointer: coarse)").matches) return;
+              event.preventDefault();
+              submit();
+            }} />
+          <button type="submit" title="Send message" aria-label="Send message"
+            className="send-button icon-button" disabled={blocked || !props.draft.trim()}>
+            <WorkspaceIcon name="send" size={21} />
+          </button>
+        </form>
+        <p className="composer-help">Enter to send <span aria-hidden="true">·</span> Shift + Enter for a new line</p>
+      </div>
     </>
+  );
+}
+
+function Message({ entry, decisions, now, blocked, onSend, onAsk, onDownload }: {
+  entry: ChatEntry;
+  decisions: Map<string, DecisionState>;
+  now: number;
+  blocked: boolean;
+  onSend: (text: string) => void;
+  onAsk: (text: string) => void;
+  onDownload: (artifact: ArtifactRef) => void;
+}) {
+  const isUser = entry.role === "user";
+  const isUpload = entry.role === "upload";
+  const openApproval = entry.proposals?.items.some((item) => !approvalExpired(item, now) && !decisions.has(item.token.toUpperCase()));
+  const userText = entry.content.replace(decisionCommand, (_, command: string) => (
+    command.charAt(0).toUpperCase() + command.slice(1).toLowerCase()
+  ));
+  return (
+    <article className={`conversation-message conversation-${entry.role}`}
+      data-open-approval={openApproval || undefined} tabIndex={openApproval ? -1 : undefined}>
+      {!isUser && <div className="speaker">
+        {isUpload ? <span className="speaker-file"><WorkspaceIcon name="file" size={17} /></span> : <AlongMark />}
+        <span>{isUpload ? "File uploaded" : "Along"}</span>
+      </div>}
+      {entry.content && <div className="reply-text">{isUser ? <><span className="visually-hidden">You: </span>{userText}</> : entry.content}</div>}
+      {entry.proposals && <section className="approval-group" aria-label="Actions for your approval">
+        <h2>{entry.proposals.heading}</h2>
+        <ul>{entry.proposals.items.map((item) => (
+          <ApprovalRow key={item.token} item={item} state={decisions.get(item.token.toUpperCase())}
+            expired={approvalExpired(item, now)} disabled={blocked} onSend={onSend} />
+        ))}</ul>
+        {entry.proposals.note && <p>{entry.proposals.note}</p>}
+      </section>}
+      {entry.fileSource && <div className="message-source">
+        <WorkspaceIcon name="file" size={16} />
+        <div><strong>Source</strong><span>{entry.fileSource}</span></div>
+      </div>}
+      {!!entry.sources?.length && <details className="message-sources">
+        <summary>Sources ({entry.sources.length})</summary>
+        <ul>{entry.sources.map((source) => <li key={source.url}>
+          <a href={source.url} target="_blank" rel="noreferrer">{source.title} <WorkspaceIcon name="corner" size={13} /></a>
+        </li>)}</ul>
+      </details>}
+      {!!entry.files?.length && <ul className="reply-files">
+        {entry.files.map((file) => <li key={file.id}>
+          <button type="button" className="quiet-button" onClick={() => onDownload(file)}>
+            <WorkspaceIcon name="download" size={16} /> {file.name}
+          </button>
+          {isUpload && <button type="button" className="quiet-button" disabled={blocked} onClick={() => onAsk(fileQuestion(file))}>
+            Ask about this file
+          </button>}
+        </li>)}
+      </ul>}
+    </article>
+  );
+}
+
+function ApprovalRow({ item, state, expired, disabled, onSend }: {
+  item: ApprovalRequest; state?: DecisionState; expired: boolean; disabled: boolean; onSend: (command: string) => void;
+}) {
+  const label = state ? {
+    completed: "Approved and completed",
+    failed: "Action failed",
+    cancelled: "Canceled",
+    missing: "No longer pending",
+    sent: "Decision sent",
+    waiting: "Waiting for receipt",
+  }[state] : expired ? "Approval expired" : "";
+  return (
+    <li className="approval-row">
+      <span>{item.summary}</span>
+      {label ? <span className={`approval-status ${state ?? "expired"}`}>
+        {state === "completed" && <WorkspaceIcon name="check" size={15} />} {label}
+      </span> : (
+        <div className="approval-actions" role="group" aria-label={item.summary}>
+          <button type="button" onClick={() => onSend(`APPROVE ${item.token}`)} disabled={disabled}>Approve</button>
+          <button type="button" className="quiet-button" onClick={() => onSend(`CANCEL ${item.token}`)} disabled={disabled}>Cancel</button>
+        </div>
+      )}
+    </li>
   );
 }

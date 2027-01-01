@@ -1,80 +1,8 @@
 import { useState } from "react";
-import type { Actor, CompanyProfile, ProfileResponse, ScheduleResult, Ticket } from "../api";
+import type { CompanyProfile, ProfileResponse, ScheduleResult } from "../api";
 import { scheduleStatusLabel } from "../api";
-import { BusinessArtifacts } from "./BusinessArtifacts";
 
-export function ResultsPanel(props: {
-  sessionId: string;
-  actor: Actor | null;
-  schedule: ScheduleResult | null;
-  tickets: Ticket[];
-  profile: ProfileResponse | null;
-  flash: string | null;
-  artifactRevision?: string;
-  onRefresh: () => void;
-  openPlanner: () => void;
-  onSaveProfile: (p: CompanyProfile) => Promise<void>;
-}) {
-  return (
-    <>
-      <div className="panel-head">
-        <h2>Company data</h2>
-        <button className="link" onClick={props.onRefresh}>
-          refresh
-        </button>
-      </div>
-      <div className="scroll results">
-        {props.actor?.role === "manager" && props.artifactRevision !== undefined && (
-          <Section title="Business files" id="artifacts" flash={null}>
-            <BusinessArtifacts key={props.actor.userId + props.sessionId} userId={props.actor.userId}
-              sessionId={props.sessionId} revision={props.artifactRevision} />
-          </Section>
-        )}
-        <Section title="Company profile" id="profile" flash={props.flash}>
-          {props.profile ? (
-            <ProfileView r={props.profile} canEdit={props.actor?.role === "manager"} onSave={props.onSaveProfile} />
-          ) : (
-            <Empty>No profile stored for this company.</Empty>
-          )}
-        </Section>
-
-        <Section title={`Task tickets (${props.tickets.length})`} id="tickets" flash={props.flash}>
-          {props.tickets.length ? <TicketTable tickets={props.tickets} /> : <Empty>No tickets saved for this company.</Empty>}
-        </Section>
-
-        <Section title="Latest schedule" id="schedule" flash={props.flash}
-          action={<button className="link" onClick={props.openPlanner}>Open planner</button>}>
-          {props.schedule ? <ScheduleView s={props.schedule} /> : <Empty>No schedule draft for this company yet.</Empty>}
-        </Section>
-      </div>
-    </>
-  );
-}
-
-function Section(props: {
-  title: string;
-  id: string;
-  flash: string | null;
-  action?: React.ReactNode;
-  children: React.ReactNode;
-}) {
-  return (
-    <section
-      className={`result-section ${props.flash?.startsWith(`${props.id}:`) ? "flash" : ""}`}
-      key={props.flash?.startsWith(`${props.id}:`) ? props.flash : props.id}
-    >
-      <div className="section-head">
-        <h3>{props.title}</h3>
-        {props.action}
-      </div>
-      {props.children}
-    </section>
-  );
-}
-
-const Empty = ({ children }: { children: React.ReactNode }) => <div className="empty small">{children}</div>;
-
-function ScheduleView({ s }: { s: ScheduleResult }) {
+export function ScheduleView({ s }: { s: ScheduleResult }) {
   return (
     <div>
       <div className="row wrap">
@@ -82,13 +10,13 @@ function ScheduleView({ s }: { s: ScheduleResult }) {
         {s.draftId != null && <span className="badge neutral">{s.draftStatus === "incomplete" ? "Incomplete draft" : "Draft"} #{s.draftId}</span>}
         {s.weekStart && <span className="muted small">week of {s.weekStart}</span>}
         <span className="muted small">
-          {s.totalHours}/{s.requiredHours} h staffed · {s.stats.nodesExplored} search nodes · {s.stats.durationMs} ms
+          {s.totalHours} of {s.requiredHours} hours staffed
         </span>
       </div>
-      <p className="small">{s.message}</p>
+      <p>{s.message}</p>
 
       {s.assignments.length > 0 && (
-        <table className="table">
+        <div className="work-table-scroll" tabIndex={0} role="region" aria-label="Shift assignments"><table className="table">
           <thead>
             <tr>
               <th>Day</th>
@@ -127,7 +55,7 @@ function ScheduleView({ s }: { s: ScheduleResult }) {
               );
             })}
           </tbody>
-        </table>
+        </table></div>
       )}
 
       {s.hoursByEmployee.length > 0 && (
@@ -175,73 +103,41 @@ function ScheduleView({ s }: { s: ScheduleResult }) {
   );
 }
 
-function TicketTable({ tickets }: { tickets: Ticket[] }) {
-  return (
-    <table className="table">
-      <thead>
-        <tr>
-          <th>#</th>
-          <th>Title</th>
-          <th>Assignee</th>
-          <th>Due</th>
-          <th>Status</th>
-        </tr>
-      </thead>
-      <tbody>
-        {tickets.map((t) => (
-          <tr key={t.id}>
-            <td className="mono">{t.id}</td>
-            <td>
-              {t.title}
-              {t.description && t.description !== t.title && <div className="muted small">{t.description}</div>}
-            </td>
-            <td>{t.assignee}</td>
-            <td className="mono nowrap">
-              {t.dueDate ?? <span className="muted">none</span>}
-              {t.dueTime && ` ${t.dueTime}`}
-            </td>
-            <td>
-              <span className={`status ${t.status}`}>{t.status.replace("_", " ")}</span>
-            </td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
-  );
-}
-
 const NP = () => <span className="not-provided">not provided</span>;
 
-function ProfileView({ r, canEdit, onSave }: { r: ProfileResponse; canEdit: boolean; onSave: (p: CompanyProfile) => Promise<void> }) {
+export function ProfileView({ r, canEdit, onSave }: { r: ProfileResponse; canEdit: boolean; onSave: (p: CompanyProfile) => Promise<void> }) {
   const p = r.profile;
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   if (editing) {
     return (
       <div className="runner">
         <p className="small muted">
-          Edit the stored profile (JSON). The server validates it; companyId can't be changed. Anything you leave out is
-          treated as not provided.
+          Edit the company profile as JSON. Keep the company ID and include any fields you want to save.
         </p>
-        <textarea className="mono" rows={22} value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} />
-        {error && <div className="error-box">{error}</div>}
+        <textarea aria-label="Company profile JSON" className="mono" rows={22} value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} />
+        {error && <div role="alert" className="error-box">{error}</div>}
         <div className="row">
-          <button
+          <button disabled={saving}
             onClick={async () => {
+              setSaving(true);
               try {
                 await onSave(JSON.parse(text));
                 setEditing(false);
                 setError(null);
               } catch (e) {
-                setError(String(e));
+                setError(e instanceof Error ? e.message : String(e));
+              } finally {
+                setSaving(false);
               }
             }}
           >
-            Save profile
+            {saving ? "Saving…" : "Save profile"}
           </button>
-          <button className="link" onClick={() => setEditing(false)}>
-            cancel
+          <button className="link" disabled={saving} onClick={() => { setEditing(false); setError(null); }}>
+            Cancel
           </button>
         </div>
       </div>
@@ -262,7 +158,7 @@ function ProfileView({ r, canEdit, onSave }: { r: ProfileResponse; canEdit: bool
               setEditing(true);
             }}
           >
-            edit
+            Edit profile
           </button>
         )}
       </div>
@@ -271,7 +167,7 @@ function ProfileView({ r, canEdit, onSave }: { r: ProfileResponse; canEdit: bool
       </div>
       {r.missingFields.length > 0 && (
         <div className="missing small">
-          Not provided: {r.missingFields.join(", ")}. The agent is told these are missing and must not invent them.
+          Not provided: {r.missingFields.join(", ")}.
         </div>
       )}
       <dl className="kv small">

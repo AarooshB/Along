@@ -101,6 +101,8 @@ export class LLMError extends Error {
 
 export interface ToolContext {
   sessionId: string;
+  /** Trusted channel for approval proposals and decisions in a staff DM. */
+  approvalChannel?: "imessage" | "whatsapp" | "telegram";
   /** Explicit turn scope also bounds services consulted by a composite tool. */
   allowedTools?: readonly string[];
   /** Injected clock so tools (and tests) agree on "today". */
@@ -299,6 +301,8 @@ export interface ToolResultSummary {
 export interface AgentTurnResult {
   /** Only the local file reviewer can attach controls. Never parse approvals from model prose. */
   fileReview?: { proposals?: { heading: string; items: import("./permissions").ApprovalRequest[]; note: string } };
+  /** Receipt from the deterministic approval route, without a confirmation code. */
+  approvalDecision?: { state: "completed" | "failed" | "cancelled" | "missing"; number?: number };
   requestDigest?: string;
   sessionId: string;
   turnId: string;

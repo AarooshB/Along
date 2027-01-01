@@ -69,21 +69,6 @@ h4 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: 
 .access-gate h1 { font-size: 1.35rem; margin: 0 0 1.25rem; }
 .access-gate form { display: grid; gap: 1rem; }
 .access-gate button { justify-self: start; }
-.topbar {
-  display: flex; justify-content: space-between; align-items: center; gap: 12px;
-  padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel);
-}
-.brand { font-weight: 650; letter-spacing: -0.01em; }
-.brand-mark { color: var(--accent); }
-.topbar-meta { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.columns {
-  flex: 1; min-height: 0; display: grid; gap: 12px; padding: 12px;
-  grid-template-columns: minmax(300px, 1fr) minmax(340px, 1.15fr) minmax(360px, 1.2fr);
-}
-@media (max-width: 1100px) {
-  .columns { grid-template-columns: 1fr; height: auto; }
-  .panel { height: 70vh; }
-}
 .panel {
   background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
   display: flex; flex-direction: column; min-height: 0; overflow: hidden;
@@ -130,29 +115,9 @@ button.link { background: none; color: var(--accent); padding: 0 4px; font-weigh
 .badge.bad { background: var(--bad-soft); color: var(--bad); }
 .badge.neutral { background: var(--soft); border: 1px solid var(--line); }
 
-/* Chat */
-.chat-log { display: flex; flex-direction: column; gap: 10px; }
-.msg { max-width: 92%; padding: 8px 11px; border-radius: 10px; }
-.msg.user { align-self: flex-end; background: var(--accent); color: var(--accent-ink); }
-.msg.assistant { align-self: flex-start; background: var(--soft); border: 1px solid var(--line); }
-.msg.error { align-self: flex-start; background: var(--bad-soft); color: var(--bad); }
-.msg-role { font-size: 11px; font-weight: 600; opacity: 0.7; margin-bottom: 2px; }
-.msg-body { white-space: pre-wrap; word-wrap: break-word; }
-.task-proposal { border-top: 1px solid var(--line); margin-top: 10px; padding: 9px 0; overflow-wrap: anywhere; }
-.task-proposal .chips { margin-bottom: 0; }
-.msg-tools { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
-.tool-pill {
-  font-family: var(--mono); font-size: 11px; background: var(--tool-soft); color: var(--tool);
-  padding: 1px 7px; border-radius: 999px;
-}
-.tool-pill.failed { background: var(--bad-soft); color: var(--bad); }
-.dots::after { content: "…"; animation: blink 1.2s infinite; }
+
 @keyframes blink { 50% { opacity: 0.2; } }
-.composer { display: flex; gap: 8px; padding: 10px; border-top: 1px solid var(--line); }
-.composer input {
-  flex: 1; padding: 9px 11px; border-radius: 7px; border: 1px solid var(--line); background: var(--soft);
-}
-.composer input:focus, textarea:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+textarea:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 
 /* Trace */
 .trace { display: flex; flex-direction: column; gap: 8px; }
@@ -236,12 +201,8 @@ textarea { resize: vertical; font: 12.5px/1.45 var(--mono); }
 .policies { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
 
 /* Identity / company selection */
-.selectors { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; flex: 1; justify-content: center; }
-.select-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); font-weight: 600; }
-.select-label select { padding: 4px 8px; font-weight: 500; color: var(--ink); }
 .badge.role.manager { background: var(--accent-soft); color: var(--accent); }
 .badge.role.employee { background: var(--tool-soft); color: var(--tool); }
-.context-strip { padding: 6px 14px; border-bottom: 1px solid var(--line); background: var(--soft); }
 .grow { flex: 1; min-width: 0; }
 .who { margin-left: auto; }
 
@@ -274,13 +235,6 @@ textarea { resize: vertical; font: 12.5px/1.45 var(--mono); }
 .missing { background: var(--warn-soft); border-radius: 6px; padding: 6px 8px; margin-top: 8px; }
 
 /* Schedule Planner follows the dashboard's color system. The calendar holds the emphasis. */
-.workspace-tabs {
-  display: flex;
-  padding: 0 16px;
-  background: var(--panel);
-  border-bottom: 1px solid var(--line);
-}
-.workspace-tabs .tab { margin-bottom: -1px; padding-inline: 8px; }
 .planner {
   width: min(100%, 1500px);
   margin-inline: auto;
@@ -364,7 +318,6 @@ textarea { resize: vertical; font: 12.5px/1.45 var(--mono); }
 .planner-trace .trace { padding-inline: 0; }
 @media (max-width: 760px) {
   .planner-diagnostics { grid-template-columns: 1fr; gap: 16px; }
-  .topbar { flex-wrap: wrap; }
 }
 
 /* Schedule from text messages (planner sub-tab) */

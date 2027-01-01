@@ -1,10 +1,12 @@
 // Types are imported straight from the server so the UI can't drift from the API.
 import type { AgentTurnResult, ToolExecutionResult } from "../../server/src/harness/types";
 import type { ToolApprovalResolution } from "../../server/src/harness/approvalCommands";
+import { readChatStream, ChatConnectionError, type ChatProgress } from "./chatStream";
 import type { ArtifactRef } from "../../server/src/business/workspace";
 import type { Actor, CompanyProfile, CompanySummary, ScheduleDraft, SchedulePlan, ScheduleRequest, ScheduleResult, Ticket } from "../../server/src/contracts";
 
 export type { AgentTurnResult, ToolExecutionResult, CompanyProfile, CompanySummary, ScheduleDraft, Ticket, Actor };
+export type { ApprovalRequest } from "../../server/src/harness/permissions";
 export type { ArtifactRef };
 export type { TraceEvent } from "../../server/src/harness/types";
 export type { ScheduleResult } from "../../server/src/contracts";
@@ -75,6 +77,12 @@ export class PlaygroundAccessError extends Error {
   }
 }
 
+export class PlaygroundRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 // Keep the operator token in this tab's memory. Reloading the tab clears it.
 let playgroundAccessToken = "";
 export function setPlaygroundAccessToken(token: string): void {
@@ -93,14 +101,13 @@ function playgroundFetch(path: string, init?: RequestInit & { userId?: string })
   });
 }
 
-async function request<T>(path: string, init?: RequestInit & { userId?: string }): Promise<{ status: number; body: T }> {
-  const res = await playgroundFetch(path, init);
+async function readJson<T>(res: Response): Promise<{ status: number; body: T }> {
   const text = await res.text();
   let body: unknown;
   try {
     body = text ? JSON.parse(text) : null;
   } catch {
-    throw new Error(`Server returned non-JSON (${res.status}): ${text.slice(0, 200)}`);
+    throw new PlaygroundRequestError(res.status, `Unexpected response from the workspace (HTTP ${res.status}).`);
   }
   if (body && typeof body === "object" && "code" in body &&
       (body.code === "business_api_unauthorized" || body.code === "business_api_unconfigured")) {
@@ -109,10 +116,49 @@ async function request<T>(path: string, init?: RequestInit & { userId?: string }
   return { status: res.status, body: body as T };
 }
 
+async function request<T>(path: string, init?: RequestInit & { userId?: string }): Promise<{ status: number; body: T }> {
+  return readJson<T>(await playgroundFetch(path, init));
+}
+
 const ok = <T>(r: { status: number; body: T }) => {
-  if (r.status >= 400) throw new Error((r.body as { error?: string })?.error ?? `HTTP ${r.status}`);
+  if (r.status >= 400) throw new PlaygroundRequestError(r.status, (r.body as { error?: string })?.error ?? `HTTP ${r.status}`);
   return r.body;
 };
+
+export interface ChatRequest {
+  userId: string;
+  sessionId: string;
+  message: string;
+  messageId: string;
+}
+
+async function chatStream(input: ChatRequest, onProgress: (progress: ChatProgress) => void, signal?: AbortSignal) {
+  const init = { method: "POST", body: JSON.stringify(input), signal };
+  let response: Response;
+  try {
+    response = await playgroundFetch("/api/chat/stream", { ...init, headers: { accept: "application/x-ndjson" } });
+  } catch {
+    throw new ChatConnectionError();
+  }
+  const mediaType = response.headers.get("content-type")?.toLowerCase();
+  if ((response.status === 404 && !mediaType?.includes("json")) || response.status === 405) {
+    // Older servers have one JSON endpoint. A rejected route did not start a turn.
+    onProgress({ type: "progress", stage: "accepted", label: "Waiting for a reply" });
+    try {
+      const fallback = await request<AgentTurnResult & { error?: string }>("/api/chat", init);
+      return fallback.status === 502 && typeof fallback.body?.reply === "string" ? fallback.body : ok(fallback);
+    } catch (error) {
+      if (error instanceof PlaygroundAccessError || (error instanceof PlaygroundRequestError && error.status >= 400)) throw error;
+      throw new ChatConnectionError();
+    }
+  }
+  if (!response.ok) {
+    const { body, status } = await readJson<{ error?: string }>(response);
+    throw new PlaygroundRequestError(status, body?.error ?? `HTTP ${status}`);
+  }
+  if (!mediaType?.includes("application/x-ndjson") || !response.body) throw new ChatConnectionError();
+  return readChatStream(response.body, onProgress);
+}
 
 export const api = {
   health: () => request<Health>("/api/health").then(ok),
@@ -161,6 +207,7 @@ export const api = {
       if (r.status !== 200 && r.status !== 502) throw new Error(r.body?.error ?? `HTTP ${r.status}`);
       return r.body;
     }),
+  chatStream,
   /** Playground iMessage simulator: the same handler the Photon Interaction Engine calls. */
   imessage: (body: ImessageInbound) =>
     request<ImessageOutcome>("/api/playground/imessage", { method: "POST", body: JSON.stringify(body) }).then(ok),

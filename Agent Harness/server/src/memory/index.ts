@@ -1,6 +1,7 @@
 /** Long-term memory: one object the composition root wires into channels, context and tools. */
 import type { Actor, CompanyProfileService, EmployeeDirectory } from "../contracts";
 import type { DB } from "../local/db";
+import { redactApprovalCodes } from "../harness/approvalText";
 import { MemoryConsolidator } from "./consolidate";
 import { managerPreferenceRecordId, PHOTON_MANAGER_CHANNEL } from "./extract";
 import { MemoryRecall, type RecallLimits, DEFAULT_RECALL_LIMITS } from "./recall";
@@ -68,7 +69,7 @@ export class LongTermMemory {
       senderRole: actor.role === "manager" ? "manager" : "employee",
       ...(actor.employeeId ? { employeeId: actor.employeeId } : {}),
       senderName: actor.displayName.replace(/\s*\(.*\)\s*$/, ""),
-      text: input.text,
+      text: redactApprovalCodes(input.text),
       sentAt: input.sentAt,
     });
     if (input.reply) {
@@ -77,7 +78,7 @@ export class LongTermMemory {
         messageId: `reply:${input.messageId}`,
         senderKind: "assistant",
         senderName: ASSISTANT_NAME,
-        text: input.reply,
+        text: redactApprovalCodes(input.reply),
         sentAt: new Date(Math.max(this.clock().getTime(), Date.parse(input.sentAt))).toISOString(),
       });
     }

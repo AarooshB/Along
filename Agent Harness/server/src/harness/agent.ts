@@ -8,7 +8,8 @@ import { isSimpleAcknowledgement, rankTools, requestedWrite } from "./toolSelect
 import { budgetContext, isConversationText, payloadBytes, shapeHistory, systemContentLimit } from "./contextBudget";
 import { operationDigest } from "./executionLedger";
 import type { ApprovalRequest } from "./permissions";
-import { parseToolApprovalCommand, resolveToolApproval } from "./approvalCommands";
+import { appliesToApprovalQueue, parseToolApprovalCommand, resolveToolApproval } from "./approvalCommands";
+import { redactApprovalCodes } from "./approvalText";
 import { renderToolOutcome, summarizeToolResult, turnStatus } from "./outcomes";
 import { redactTrace } from "./traceRedaction";
 import { TurnProgress, type RunningAgentTurn } from "./turnProgress";
@@ -22,6 +23,7 @@ import type {
   LLMResponse,
   SessionKey,
   ToolResultSummary,
+  ToolContext,
   TraceEvent,
   ToolCall,
   TraceEventData,
@@ -125,6 +127,7 @@ export interface AgentHarnessOptions {
 
 export interface HandleMessageInput {
   sessionId: string;
+  approvalChannel?: ToolContext["approvalChannel"];
   /** Trusted identity, resolved by the caller from authentication — never from the model. */
   actor: HarnessActor;
   text: string;
@@ -345,14 +348,15 @@ export class AgentHarness {
       usage: turnUsage(trace),
     });
 
-    record({ type: "user_message", content: userText });
+    record({ type: "user_message", content: redactApprovalCodes(userText) });
 
-    const directAnswer = (text: string, answer: string, fileReview?: AgentTurnResult["fileReview"]) => {
-      const result = finish(false, answer);
-      if (fileReview) result.fileReview = fileReview;
-      record({ type: "final_response", content: answer, status: result.status, totalDurationMs: result.durationMs });
+    const directAnswer = (text: string, answer: string, privateTurn?: Pick<AgentTurnResult, "fileReview" | "approvalDecision">) => {
+      const result = { ...finish(false, answer), ...privateTurn };
+      record({ type: "final_response", content: redactApprovalCodes(answer), status: result.status, totalDurationMs: result.durationMs });
       // Keep excerpts, pasted notes and private review codes out of subsequent model prompts.
-      const messages: ChatMessage[] = fileReview ? [] : [{ role: "user", content: text }, { role: "assistant", content: answer }];
+      const messages: ChatMessage[] = privateTurn ? [] : [
+        { role: "user", content: redactApprovalCodes(text) }, { role: "assistant", content: redactApprovalCodes(answer) },
+      ];
       if (input.saveTurn) input.saveTurn(result, messages);
       else {
         if (messages.length) this.sessions.append(key, messages);
@@ -364,11 +368,17 @@ export class AgentHarness {
     try {
       signal?.throwIfAborted();
       const command = parseToolApprovalCommand(userText);
-      if (command && !sessionId.startsWith("imessage:") && !actor.group && !input.allowedTools) {
+      const approvalCtx = { actor, now, sessionId, source: "direct" as const, turnId, signal };
+      if (command && !sessionId.startsWith("imessage:") && !actor.group && !input.allowedTools &&
+          appliesToApprovalQueue(this.registry, command, approvalCtx)) {
         progress?.report("working");
-        const resolution = await resolveToolApproval(this.registry, command, { actor, now, sessionId, source: "direct", turnId, signal });
+        const resolution = await resolveToolApproval(this.registry, command, approvalCtx);
         if (resolution.toolResult) toolResults.push(summarizeToolResult("approval", resolution.toolResult));
-        return directAnswer(`${command.action} a pending action`, resolution.reply);
+        const approvalDecision = resolution.state === "listed" ? undefined : {
+          state: resolution.state,
+          ...("number" in command && command.number !== undefined ? { number: command.number } : {}),
+        };
+        return directAnswer(userText, resolution.reply, { approvalDecision });
       }
       if (this.fileRequests && !input.allowedTools && !actor.group && !sessionId.startsWith("imessage:")) {
         const fileReview = {};
@@ -376,7 +386,7 @@ export class AgentHarness {
           actor, now, sessionId, source: "direct", turnId, signal, fileReview,
           onRead: progress ? () => progress.report("reading") : undefined,
         });
-        if (answer !== undefined) return directAnswer(userText, answer, fileReview);
+        if (answer !== undefined) return directAnswer(userText, answer, { fileReview });
       }
       const permissions = this.registry.partition(actor, sessionId);
       // A group never inherits the sender's full set of private tools by default.
@@ -584,6 +594,7 @@ export class AgentHarness {
         progress?.report(def?.mutating ? "working" : "reading");
         const result = await this.registry.execute(call.name, call.arguments, {
           sessionId,
+          approvalChannel: input.approvalChannel,
           ...(scope ? { allowedTools: allowed } : {}),
           now,
           ...(typeof ctx.info?.today === "string" ? { companyDate: ctx.info.today } : {}),
@@ -857,7 +868,7 @@ export class AgentHarness {
       }
 
       turnMessages.push({ role: "assistant", content: reply });
-      record({ type: "final_response", content: reply, status: turnStatus(toolResults), totalDurationMs: Math.round(performance.now() - turnStarted) });
+      record({ type: "final_response", content: redactApprovalCodes(reply), status: turnStatus(toolResults), totalDurationMs: Math.round(performance.now() - turnStarted) });
       const result = finish(false, reply);
       if (input.saveTurn) {
         input.saveTurn(result, this.forHistory(turnMessages));
@@ -891,6 +902,8 @@ export class AgentHarness {
    */
   private forHistory(messages: ChatMessage[]): ChatMessage[] {
     return messages.map((m) => {
+      const content = redactApprovalCodes(m.content);
+      if (m.content !== content) m = { ...m, content };
       if (m.role !== "tool") return m;
       const definition = this.registry.get(m.toolName);
       if (definition?.metadata.source && !definition.untrustedOutput) {
@@ -914,6 +927,7 @@ export class AgentHarness {
   resetSession(key: SessionKey): void {
     this.sessions.reset(key);
     this.fileRequests?.reset(key);
+    this.registry.resetApprovalReview(key);
   }
 
   private async chatWithRetry(
@@ -921,6 +935,8 @@ export class AgentHarness {
     iteration: number,
     record: (e: TraceEventData) => void,
   ): Promise<LLMResponse> {
+    const messages = req.messages.map(message => ({ ...message, content: redactApprovalCodes(message.content) }));
+    req = { ...req, messages, ...(messages[0]?.content !== req.messages[0]?.content ? { cacheableSystemChars: undefined } : {}) };
     for (let attempt = 0; ; attempt++) {
       try {
         req.signal?.throwIfAborted();

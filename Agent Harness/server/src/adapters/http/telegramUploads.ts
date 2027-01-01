@@ -60,7 +60,7 @@ export function telegramUploads(rt: Runtime) {
         if (meta.truncated) notes.push("Only part of the file was readable." +
           (meta.unreadPages?.length ? " Check pages " + meta.unreadPages.join(", ") + "." : ""));
         if (caption.trim()) {
-          const answer = await reader.handle(caption.trim(), { actor, sessionId, now: rt.clock(), source: "direct", signal }, ref);
+          const answer = await reader.handle(caption.trim(), { actor, sessionId, approvalChannel: "telegram", now: rt.clock(), source: "direct", signal }, ref);
           if (answer) notes.push(answer);
         } else notes.push('Ask about “this file” or say “propose tasks from this file”.');
         if (invoice) notes.push(invoice);

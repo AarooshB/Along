@@ -256,7 +256,7 @@ export class FileRequests {
       const title = task.owner && owners.length !== 1 ? task.owner + ": " + task.title : task.title;
       const input = createTicketSchema.safeParse({ title, assignee: owner.id });
       if (!input.success) return [];
-      const summary = `${owner.name} — ${title} (${task.location})`;
+      const summary = `${owner.name} — ${title} (${source ? source + " · " : ""}${task.location})`;
       return [{ summary, input: input.data }];
     });
     if (!proposals.length) return "I couldn't match those tasks to a current employee. No tasks were created.";
@@ -270,7 +270,7 @@ export class FileRequests {
       if (ctx.fileReview) ctx.fileReview.proposals = { heading, items, note };
       return [
         heading, ...items.map(item => item.summary + "\nAPPROVE " + item.token),
-        "Reply APPROVE or CANCEL with one code. " + note,
+        'Reply APPROVE or CANCEL with one code, or say “show my pending approvals” for a numbered review. ' + note,
       ].join("\n\n");
     } catch (err) {
       if (err instanceof Error && err.message.includes("too many pending")) return "Review or cancel your pending proposals before requesting more. No tasks were created.";

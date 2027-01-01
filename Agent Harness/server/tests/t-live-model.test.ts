@@ -342,7 +342,7 @@ it("T questions about what we do stay off the web", () => {
 describe("T approving something by text", () => {
   const pending = (count: number) => {
     vi.spyOn(rt.registry, "pendingApprovals").mockReturnValue(count);
-    return vi.spyOn(rt.registry, "resolveOnly").mockResolvedValue({ pending: count });
+    return vi.spyOn(rt.registry, "resolveApproval").mockResolvedValue({ pending: count, claimed: count === 1 });
   };
   const askOff = [act({ intent: "ask_person", person: "the manager", text: "can I have friday off" })];
 

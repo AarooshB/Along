@@ -38,7 +38,8 @@ import { ChannelReceipts, receiptKey } from "./receipts";
 import { asksForPrivateRelay, asksForSchedule, groupCoverage, GroupRouting, type GroupStore, groupShiftQuestion, knownProfileAnswer, profileQuestion, taskInstruction } from "./groups";
 import { renderToolOutcome, summarizeToolResult } from "../harness/outcomes";
 import { isSimpleAcknowledgement } from "../harness/toolSelection";
-import { parseToolApprovalCommand, resolveToolApproval } from "../harness/approvalCommands";
+import { appliesToApprovalQueue, isBareApproval, parseToolApprovalCommand, resolveToolApproval } from "../harness/approvalCommands";
+import { reminderEdit } from "../reminders/parse";
 import type { ToolRegistry } from "../harness/toolRegistry";
 import type { DB } from "../local/db";
 import { Actions, taskLabel, type ActionContext } from "../understanding/actions";
@@ -82,6 +83,7 @@ export type ImessageRoute =
   | "booking"
   | "briefing"
   | "file_review"
+  | "approval"
   | "staff_text_ack"
   | "understood"
   | "agent"
@@ -260,7 +262,7 @@ export class ImessageGateway {
     // Customer names and confirmation codes belong only in the booking book and the
     // short-lived replay receipt. Never add them to searchable chat or model history.
     // On an exception before routing finishes we don't know whether this text was private booking input.
-    if (this.opts.memory && routed && outcome.route !== "booking" && outcome.route !== "briefing" && outcome.route !== "file_review") {
+    if (this.opts.memory && routed && !["booking", "briefing", "file_review", "approval"].includes(outcome.route)) {
       try {
         this.opts.memory.recordExchange({
           actor,
@@ -386,7 +388,7 @@ export class ImessageGateway {
     // Handle pasted notes before a line in them can be interpreted as a booking or reminder.
     if (addressed && this.opts.harness.fileRequests) {
       const answer = await this.opts.harness.fileRequests.handle(text, {
-        actor, now: this.opts.clock(), sessionId: sessionFor(msg), source: "direct",
+        actor, now: this.opts.clock(), sessionId: sessionFor(msg), approvalChannel: msg.channel, source: "direct",
       });
       if (answer !== undefined) return { reply: answer, route: "file_review", sender };
     }
@@ -463,9 +465,13 @@ export class ImessageGateway {
 
     let topic: Topic | undefined;
     const command = parseToolApprovalCommand(text);
-    if (command && managerDm) {
-      const decided = await this.approve(command, msg, actor);
-      if (decided) return { ...decided, route: "understood", sender };
+    const reminder = previous ? reminderEdit(text, previous) : undefined;
+    const cancelsReminder = reminder && ("reply" in reminder || reminder.cancel);
+    if (command && managerDm && !cancelsReminder) {
+      const decided = await this.approve(command, msg, actor, previous);
+      if (decided) return { ...decided, route: "approval", sender };
+    } else if (command && msg.chatType === "dm" && !managerDm && !isBareApproval(command) && !(command.action === "list" && command.implicit)) {
+      return { reply: "Only a manager can review proposals in their own private conversation.", route: "approval", sender };
     }
     if (this.opts.reminders && addressed) {
       const set = await this.opts.reminders.handle({
@@ -573,15 +579,23 @@ export class ImessageGateway {
    * "APPROVE" from a manager in their own chat. The store only releases actions proposed to this person in
    * this conversation. A bare "approve" that could also mean a coworker's question is asked about, not guessed.
    */
-  private async approve(command: NonNullable<ReturnType<typeof parseToolApprovalCommand>>, msg: Message, actor: Actor) {
-    const ctx = { actor, now: this.opts.clock(), sessionId: sessionFor(msg), source: "direct" as const };
-    const questions = this.opts.messenger.waitingFor(actor);
-    if (!command.token && questions.length) {
-      if (!this.opts.registry.pendingApprovals(ctx)) return undefined;
-      return { reply: `Which one: the action I'm holding for you, or ${questions.slice(0, 4).map((r) => `${r.fromName}'s question`).join(" or ")}? ` +
-        `For the action, reply ${command.action === "approve" ? "APPROVE" : "CANCEL"} with its code. For a question, say who, like "yes to ${questions[0].fromName}".` };
+  private async approve(command: NonNullable<ReturnType<typeof parseToolApprovalCommand>>, msg: Message, actor: Actor, previous?: number) {
+    const registry = this.opts.registry;
+    const ctx = { actor: { ...actor, directMessage: true as const }, now: this.opts.clock(), sessionId: sessionFor(msg), approvalChannel: msg.channel, source: "direct" as const };
+    if (!appliesToApprovalQueue(registry, command, ctx)) return undefined;
+    if (isBareApproval(command)) {
+      const questions = this.opts.messenger.waitingFor(actor);
+      const pending = registry.pendingApprovals(ctx);
+      if (previous && pending && /^cancel[.! ]*$/i.test(msg.text)) {
+        return { reply: `Which one should I cancel? Use “cancel reminder ${previous}” for the reminder, or “show my pending approvals” for the proposal.` };
+      }
+      if (questions.length) {
+        if (!pending) return undefined;
+        return { reply: `Which one: the action I'm holding for you, or ${questions.slice(0, 4).map((r) => `${r.fromName}'s question`).join(" or ")}? ` +
+          `For the action, reply ${command.action === "approve" ? "APPROVE" : "CANCEL"} with its code. For a question, say who, like "yes to ${questions[0].fromName}".` };
+      }
     }
-    const { reply, toolResult } = await resolveToolApproval(this.opts.registry, command, ctx);
+    const { reply, toolResult } = await resolveToolApproval(registry, command, ctx);
     if (!toolResult) return { reply };
     const result = { toolResults: [summarizeToolResult("approval", toolResult)] };
     return { reply, attachments: turnAttachments(result), outbound: turnRelays(result) };
@@ -771,6 +785,7 @@ export class ImessageGateway {
     return this.opts.harness.handleMessage({
       ...(topic ? { coreTools: toolsForTopic(topic) } : {}),
       sessionId: sessionFor(msg),
+      ...(msg.chatType === "dm" ? { approvalChannel: msg.channel } : {}),
       actor: msg.chatType === "group" ? { ...actor, group: groupFor(msg) } : { ...actor, directMessage: true },
       ...(allowedTools ? { allowedTools } : {}),
       text,

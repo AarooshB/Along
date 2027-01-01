@@ -230,7 +230,7 @@ export function createApp(rt: Runtime) {
     const outcome = await resolveToolApproval(rt.registry, command, {
       sessionId: "direct", source: "direct", actor, now: rt.clock(), turnId: randomUUID(), signal: disconnectSignal(res),
     });
-    const status = outcome.toolResult ? toolHttpStatus(outcome.toolResult) : (outcome.state === "missing" ? 404 : 200);
+    const status = outcome.toolResult ? toolHttpStatus(outcome.toolResult) : (command.action === "invalid" ? 400 : outcome.state === "missing" ? 404 : 200);
     res.status(status).json(outcome);
   });
 

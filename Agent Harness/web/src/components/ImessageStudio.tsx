@@ -35,6 +35,7 @@ const ROUTE_LABEL: Record<ImessageOutcome["route"], string> = {
   booking: "Internal booking book",
   briefing: "Private work briefing",
   file_review: "Private file or task review",
+  approval: "Private approval review",
   staff_text_ack: "Saved for scheduling",
   agent: "Agent turn",
   group_observed: "Group text · not addressed",

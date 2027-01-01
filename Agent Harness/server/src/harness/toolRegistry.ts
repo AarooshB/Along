@@ -3,13 +3,14 @@ import { randomUUID } from "node:crypto";
 import type { ServiceHttpExchange } from "../contracts";
 import { z } from "zod";
 import { MemoryExecutionLedger, operationDigest, type ExecutionLedger } from "./executionLedger";
-import { PermissionPolicy, type ApprovalRequest, type ApprovalStore, type ToolPolicy } from "./permissions";
+import { PermissionPolicy, type ApprovalRequest, type ApprovalSelection, type ApprovalStore, type ReviewedApproval, type ToolPolicy } from "./permissions";
 import type {
   ExecutionStatus,
   HarnessActor,
   LLMToolSpec,
   ToolContext,
   ToolErrorType,
+  SessionKey,
   ToolExecutionResult,
   ToolVerification,
   ValidationIssue,
@@ -406,37 +407,51 @@ export class ToolRegistry {
     return this.dispatch(name, rawArgs, ctx, authorize, false, turnApprovals);
   }
 
-  /** Only an authenticated interaction adapter may interpret an explicit approval command. */
-  async confirm(token: string, ctx: ToolContext): Promise<ToolExecutionResult | undefined> {
-    if (ctx.signal?.aborted) return undefined;
-    const proposal = this.approvals?.take(token, ctx);
-    if (!proposal) return undefined;
-    return this.dispatch(proposal.tool, proposal.input, {
-      ...ctx,
-      source: proposal.source,
-      conversation: proposal.conversation,
-      idempotencyKey: `approval:${operationDigest(token.toUpperCase())}`,
-    }, undefined, true);
-  }
-
-  cancel(token: string, ctx: ToolContext): boolean {
-    return this.approvals?.cancel(token, ctx) ?? false;
-  }
-
-  /** Bare "approve" / "cancel": acts only when exactly one action is pending for this caller and conversation. */
-  /** Actions waiting for this caller's approval in this conversation. */
-  pendingApprovals(ctx: ToolContext): number {
-    return this.approvals?.count?.(ctx) ?? 0;
-  }
-
-  async resolveOnly(action: "approve" | "cancel", ctx: ToolContext): Promise<{ pending: number; result?: ToolExecutionResult }> {
-    if (ctx.signal?.aborted || !this.approvals?.takeOnly) return { pending: 0 };
-    const { pending, call, key } = this.approvals.takeOnly(ctx, action);
-    if (!call || !key || action === "cancel") return { pending };
+  /** Only an authenticated interaction adapter should resolve an approval. */
+  async resolveApproval(action: "approve" | "cancel", ctx: ToolContext, selection?: ApprovalSelection): Promise<{
+    pending: number;
+    claimed: boolean;
+    summary?: string;
+    result?: ToolExecutionResult;
+  }> {
+    if (ctx.signal?.aborted || !this.approvals) return { pending: 0, claimed: false };
+    const { pending, claim } = this.approvals.claim(ctx, selection);
+    if (!claim) return { pending, claimed: false };
+    const { call, key } = claim;
+    const summary = this.isAllowed(call.tool, ctx.actor, ctx.sessionId) ? claim.summary : undefined;
+    if (action === "cancel") return { pending, claimed: true, summary };
     const result = await this.dispatch(call.tool, call.input, {
-      ...ctx, source: call.source, conversation: call.conversation, idempotencyKey: `approval:${key}`,
+      ...ctx,
+      source: call.source,
+      conversation: call.conversation,
+      idempotencyKey: `approval:${selection && "token" in selection ? operationDigest(selection.token.toUpperCase()) : key}`,
     }, undefined, true);
-    return { pending, result };
+    return { pending, claimed: true, summary, result };
+  }
+
+  async confirm(token: string, ctx: ToolContext): Promise<ToolExecutionResult | undefined> {
+    return (await this.resolveApproval("approve", ctx, { token })).result;
+  }
+
+  pendingApprovals(ctx: ToolContext): number {
+    return this.approvals?.count(ctx) ?? 0;
+  }
+
+  hasRecentApprovalReview(ctx: ToolContext): boolean {
+    return this.approvals?.hasRecentReview(ctx) ?? false;
+  }
+
+  reviewApprovals(ctx: ToolContext): ReviewedApproval[] {
+    return this.approvals?.review(ctx, name => this.isAllowed(name, ctx.actor, ctx.sessionId)) ?? [];
+  }
+
+  cancelReviewedApprovals(ctx: ToolContext): ReviewedApproval[] {
+    if (ctx.signal?.aborted) return [];
+    return this.approvals?.cancelReviewed(ctx, name => this.isAllowed(name, ctx.actor, ctx.sessionId)) ?? [];
+  }
+
+  resetApprovalReview(key: SessionKey): void {
+    this.approvals?.resetReview(key);
   }
 
   /**

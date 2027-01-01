@@ -19,7 +19,7 @@ import { canReadArtifacts } from "../adapters/http/businessArtifacts";
 import type { Runtime } from "../bootstrap";
 import type { ArtifactRef } from "../business/workspace";
 import type { Actor, CompanyProfile, ScheduleResult, Ticket } from "../contracts";
-import { parseToolApprovalCommand, resolveToolApproval } from "../harness/approvalCommands";
+import { appliesToApprovalQueue, parseToolApprovalCommand, resolveToolApproval } from "../harness/approvalCommands";
 import type { ToolExecutionResult } from "../harness/types";
 import { renderToolOutcome } from "../harness/outcomes";
 import { extractManagerPreference, PHOTON_MANAGER_CHANNEL } from "../memory";
@@ -53,6 +53,7 @@ export interface Turn {
 
 export interface RouteResult {
   reply: string;
+  privateApproval?: boolean;
   status?: TurnStatus;
   toolResult?: ToolExecutionResult;
   /** Files the listener sends after the reply. */
@@ -73,9 +74,10 @@ const directContext = (turn: Turn) => ({
 
 const businessApproval: Route = async (turn) => {
   const command = parseToolApprovalCommand(turn.text);
-  if (!command || !turn.rt.config.business?.enabled) return undefined;
-  const outcome = await resolveToolApproval(turn.rt.registry, command, directContext(turn));
-  return { reply: tidyReceipts(outcome.reply), status: outcome.state === "failed" ? "failed" : "completed", toolResult: outcome.toolResult };
+  const ctx = directContext(turn);
+  if (!command || !appliesToApprovalQueue(turn.rt.registry, command, ctx)) return undefined;
+  const outcome = await resolveToolApproval(turn.rt.registry, command, ctx);
+  return { reply: tidyReceipts(outcome.reply), status: outcome.state === "failed" ? "failed" : "completed", toolResult: outcome.toolResult, privateApproval: true };
 };
 
 const confirmation: Route = async (turn) => {
@@ -410,7 +412,7 @@ async function conversationRecall(turn: Turn): Promise<RouteResult | undefined> 
   return { reply: `Your ${which === "first" ? "first" : "last"} text${label ? ` ${label}` : ""} was “${clipped}”` };
 }
 
-const EXACT_ROUTES: Route[] = [businessApproval, confirmation, sendDraft, shareFile, preference];
+const EXACT_ROUTES: Route[] = [confirmation, businessApproval, sendDraft, shareFile, preference];
 const LEGACY_ROUTES: Route[] = [conversationRecall, capabilities, contactUpdate, taskRead, skillRead, scheduleRead, taskWrite, teamSchedule, appointment, acknowledgement];
 const EXPLICIT_TASK = /^(?:(?:please|hey|also)[,\s]+)*(?:(?:can|could|would|will) you\s+)?(?:remind me\b|(?:add|create|make|set|put)\s+(?:(?:a|an|another|new)\s+)*(?:task|ticket|reminder|to-?do)\b|(?:task|ticket|reminder|to-?do)\s*[:\-–])/i;
 

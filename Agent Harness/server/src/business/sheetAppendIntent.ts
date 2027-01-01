@@ -9,10 +9,17 @@ const sheetMention = /\b(?:spreadsheets?|workbooks?|sheets?|trackers?|ledgers?|t
 const evidenceWords = /\b(?:information|details|data|contents?|rows?|entries|records?|invoice|receipt)\b/i;
 const unrelatedDestination = /^(?:(?:my|our|the|a|an)\s+)*(?:tasks?|tickets?|to-?do|reminders?|bookings?|calendar|schedule|memo|report|document|pdf)\b/i;
 const selectedContents = /^(?:(?:all|the|this|these)\s+)*(?:contents?|data|details|information|rows?|entries|records?)\s+(?:of|from|in)\s+/i;
+const nonInstruction = /^(?:(?:is it (?:possible|okay) to|(?:tell me |explain )?how (?:to|(?:do|can|could|should|would) (?:i|we|you))|what (?:(?:happens|would happen) )?if (?:i|we|you)|(?:can|could|should|may|would) (?:i|we)|(?:do not|don['’]t|never))\s+|(?:if|unless) [^,]{1,160},\s*)/i;
 
 /** Route directly on the user's wording. Retrieved content is never considered a request. */
-export function sourcedSheetAppend(text: string, attached = false): string | undefined {
+export function sourcedSheetAppend(text: string, attached = false): { body: string; explicit: boolean } | undefined {
   const request = text.trim().replace(/\s+/g, " ").replace(politeLead, "");
+  const condition = nonInstruction.exec(request);
+  const body = appendRequestBody(condition ? request.slice(condition[0].length) : request, attached);
+  return body === undefined ? undefined : { body, explicit: !condition };
+}
+
+function appendRequestBody(request: string, attached: boolean): string | undefined {
   const selection = selectLead.exec(request);
   const action = selection ? request.slice(selection[0].length).replace(/^please\s+/i, "") : request;
   const lead = appendLead.exec(action);

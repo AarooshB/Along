@@ -84,7 +84,7 @@ describe("manager-approved source rows", () => {
     expect(llm.callCount).toBe(0);
   });
 
-  it("keeps reading, advice, negation, conditional work and manual values out of the source-append request grammar", () => {
+  it("keeps reading, advice, negation, conditional work and manual values from authorizing a preview", () => {
     for (const text of [
       "How could I use Orders.csv to add records to Payments?",
       "Find Orders.csv and don't copy it to Payments.",
@@ -93,7 +93,7 @@ describe("manager-approved source rows", () => {
       "If Taylor confirms now, append Orders.csv to Payments.",
       "Add up the revenue in Orders.csv.",
       "Add Ada, 125, No to Payments.xlsx.",
-    ]) expect(sourcedSheetAppend(text), text).toBeUndefined();
+    ]) expect(sourcedSheetAppend(text)?.explicit, text).not.toBe(true);
   });
 
   it("previews exact typed values from a named email, holds one scoped approval, and verifies the resulting workbook", async () => {
@@ -167,6 +167,8 @@ describe("manager-approved source rows", () => {
       [emailRequest, /More than one email/],
       ["Append rows from Partial.csv to Payments.xlsx", /complete table or labeled row/],
       ["Append only the first row from Orders.csv to Payments.xlsx", /only the rows you want/],
+      ["Is it possible to append Orders.csv to Payments.xlsx?", /No rows were appended.*when you want a row preview/],
+      ["If Maya agrees, append Orders.csv to Payments.xlsx", /No rows were appended.*when you want a row preview/],
       ["Open Orders.csv and add this student to Payments", /multiple rows/],
       ["Append rows from Orders.csv to Partial.csv", /existing editable spreadsheet/],
       ["Add the information from an email to Payments", /Which email/],

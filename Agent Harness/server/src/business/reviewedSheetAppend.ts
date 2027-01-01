@@ -64,7 +64,7 @@ function splitRequest(body: string, workbooks: ArtifactRef[]) {
       "Which existing editable spreadsheet should I append to? Include its exact workbook name or ID.");
   }
   const { book, before } = matches[0];
-  const from = /\b(?:from|using|based on|(?:contents?|details|rows?|entries|records?)\s+of)\s+(.+)$/i.exec(before);
+  const from = /\b(?:from|using|based on|(?:contents?|details|information|data|rows?|entries|records?)\s+(?:of|in))\s+(.+)$/i.exec(before);
   const directSource = /^(?:(?:this|that|the|my|our|latest|recent|attached|uploaded)\s+)*(?:e-?mail|file|document|attachment)\b/i.test(before);
   const selected = from && !directSource ? before.slice(0, from.index).trim() : "";
   if (/\b(?:only|first|last|latest|newest|second|third|where|unless|except|excluding|filtered|matching|(?:\d+|two|three|a few|a couple of)\s+rows?|rows?\s+#?\d+)\b/i.test(selected) ||
@@ -160,7 +160,7 @@ export class ReviewedSheetAppend {
       approvalOnly: true,
       allowedRoles: ["manager"], inputSchema: reviewedInput, outputSchema: sheetWriteResult, resultKind: "spreadsheet_update",
       metadata: { category: "business", access: "business_write", effect: "local_write", approval: "always", business: true },
-      intent: text => Boolean(sourcedSheetAppend(text)),
+      intent: text => sourcedSheetAppend(text)?.explicit === true,
       execute: async (input, ctx) => {
         this.requirePermissions(ctx, input.source);
         await this.checkSource(input.source, ctx);
@@ -183,11 +183,13 @@ export class ReviewedSheetAppend {
   }
 
   async handle(text: string, original: ToolContext, options: RequestOptions): Promise<string | undefined> {
-    const body = sourcedSheetAppend(text, !!options.attached);
-    if (body === undefined) return;
+    const request = sourcedSheetAppend(text, !!options.attached);
+    if (!request) return;
     if (original.actor.role !== "manager" || original.actor.group || original.sessionId.startsWith("imessage:group:")) {
       return "Only a manager can review a source-to-spreadsheet append in a private conversation.";
     }
+    if (!request.explicit) return "No rows were appended. Ask me to append a named source to an editable workbook when you want a row preview.";
+    const { body } = request;
     const limit = AbortSignal.timeout(12_000);
     const ctx = { ...original, signal: original.signal ? AbortSignal.any([original.signal, limit]) : limit };
     if (!this.spreadsheet) return "This workspace does not have an editable local spreadsheet provider.";

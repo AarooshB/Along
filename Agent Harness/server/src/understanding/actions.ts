@@ -93,8 +93,13 @@ const CAME_FROM = /(?:^|\n)(?:Reminder from ([\p{L}'-]+):|([\p{L}'-]+) (?:says|a
 const TELLING = /\b(?:tell|let|text|message|remind|inform|ask)\b/i;
 const WHEN_CAN = /\b(?:when|what (?:days?|hours|times?))\s+(?:(?:can|could)\b.{0,30}\bwork|(?:is|are|am)\b.{0,30}\b(?:free|available))\b|\bavailability\b/i;
 const WHO_OFF = /\b(?:who(?:['’]?s|\s+is|\s+has|\s+all)?|any(?:one|body)|is|does|has|when(?:['’]?s| is)?)\b.{0,40}\b(?:off|on (?:vacation|leave|pto))\b/i;
-const CANCEL_CLARIFICATION = /^(?:(?:actually|wait|sorry)[\s,]+)*(?:no(?:[, ]+thanks)?|nevermind|never mind|nvm|cancel(?: (?:it|that|this|the request))?|scratch (?:it|that|this)|(?:don['’]?t|do not) (?:send|change|rename)(?: (?:it|that|this))?)[\s.!]*$/i;
+const CANCEL_CLARIFICATION = /^(?:(?:actually|wait|sorry|please)[\s,]+)*(?:no(?:[, ]+thanks)?|nevermind|never mind|nvm|cancel(?: (?:it|that|this|the request))?|scratch (?:it|that|this)|(?:don['’]?t|do not) (?:send|change|rename)(?: (?:it|that|this))?)(?:,? please)?[\s.!]*$/i;
 const SEND_CONFIRMED = /^(?:yes|yep|yeah|sure|send it|go ahead|yes,? (?:please|send it))[\s.!]*$/i;
+
+export function isRelayClarificationDecision(pending: Clarification | undefined, raw: string): boolean {
+  return !!pending && (pending.kind === "relay_recipient" || pending.kind === "relay_body" || pending.kind === "relay_confirm") &&
+    (CANCEL_CLARIFICATION.test(raw.trim()) || SEND_CONFIRMED.test(raw.trim()));
+}
 const RELAY_STATUS = /^(?:did (?:it|that|the message) (?:go through|get sent|send)|did you send (?:it|that|the message)|(?:was|has) (?:it|that|the message) (?:been )?(?:sent|delivered))[\s.?!]*$/i;
 const RELAY_RECIPIENT_STATUS = /^(?:did|has)\s+([\p{L}][\p{L}\p{M}'’-]*(?:[ \t]+[\p{L}][\p{L}\p{M}'’-]*){0,3})\s+(?:get|got|receive[ds]?|read|see|seen)\s+(?:it|that|(?:(?:my|the|that) )message)[\s.?!]*$/iu;
 const RELAY_FOCUS_MS = 15 * 60_000;
@@ -185,6 +190,7 @@ export class Actions {
 
     if (pending.kind === "relay_recipient") {
       if (RELAY_STATUS.test(text)) return clarify("Nothing has been sent. Who should I tell?", pending);
+      if (SEND_CONFIRMED.test(text)) return clarify("Who should I tell?", pending);
       const target = text.replace(/^(?:(?:send (?:it|that) to|tell|to)\s+)/i, "")
         .replace(/^@|[.!]+$|,?\s+(?:please|pls)$/gi, "").trim();
       // Resolve a whole name as written, never a name merely mentioned in a sentence.
@@ -215,7 +221,9 @@ export class Actions {
       const confirmed = SEND_CONFIRMED.test(text);
       if (pending.kind === "relay_confirm" && !confirmed && !explicit) return;
       if (!explicit && !confirmed && (NEW_REQUEST.test(text) || statesAvailability(text) || PROBLEM.test(text) || isSimpleAcknowledgement(text) || /[?\n]/.test(text))) return;
-      if (pending.kind === "relay_body" && confirmed && !explicit) return;
+      if (pending.kind === "relay_body" && confirmed && !explicit) {
+        return clarify("I’m still waiting for the message you want me to pass on.", pending);
+      }
       if (!this.mayMessage(ctx)) return MESSAGING_RESTRICTED;
       const to = (await this.deps.messenger.team(ctx.actor)).find((p) => p.employeeId === pending.recipientId);
       if (!to || to.employeeId === ctx.actor.employeeId) return reply("I couldn’t verify that teammate. Who should I tell?");

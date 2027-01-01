@@ -15,7 +15,7 @@ const act = (intent: Act["intent"], fields: Partial<Act> = {}): Act =>
 let rt: TestRuntime;
 afterEach(() => { vi.restoreAllMocks(); rt?.db.close(); });
 
-function fixture(delivery: "pending" | "instant" = "pending") {
+function fixture(delivery: "pending" | "instant" = "pending", business = false) {
   let seq = 0;
   let now = FIXED_NOW;
   let reading: Understanding | null = null;
@@ -23,7 +23,10 @@ function fixture(delivery: "pending" | "instant" = "pending") {
   const llm = new MockLLMClient([say("On Saturday and Sunday we open at 9am."), say("How can I help?")]);
   rt = testRuntime(llm, {
     clock: () => now, interpreter: { interpret }, memoryAutoConsolidate: false,
-    config: { imessage: { ...config.imessage, relay: delivery } },
+    config: {
+      imessage: { ...config.imessage, relay: delivery },
+      ...(business ? { business: { ...config.business, enabled: true, apiToken: "fixture", email: "mock", browser: "off" } } : {}),
+    },
   });
   async function send(text: string, acts?: Act[], extra: Partial<ImessageInbound> = {}) {
     reading = acts ? { acts, topic: "tasks" } : null;
@@ -155,6 +158,95 @@ describe("Follow-up slots in staff DMs", () => {
     expect(await tickets()).toMatchObject([{ dueDate: "2026-11-20", dueTime: "15:00" }]);
     await send("Move #1 to Friday, actually Monday", [act("change_task", { change: "due", due: "Friday" })]);
     expect(await tickets()).toMatchObject([{ dueDate: "2026-11-23", dueTime: "15:00" }]);
+  });
+});
+
+describe("Relay decisions when other work is pending", () => {
+  const privateNote = "The delivery came.";
+  const taskProposal = "Propose tasks from this message: Maya will order paper.";
+
+  it.each(["cancel", "cancel that", "don't send it", "Please cancel"])("drops the current relay on %s and leaves the separate approval waiting", async (decision) => {
+    const { send, relays, tickets, llm } = fixture("pending", true);
+    expect((await send(taskProposal)).reply).toContain("Proposed tasks");
+    await send("Tell Maya", [act("pass_message", { person: "Maya" })]);
+    expect((await send(privateNote)).reply).toContain("Reply yes");
+    expect(await send(decision)).toMatchObject({ route: "understood", reply: "Okay, I dropped that request." });
+    expect((await send("Show my pending approvals")).reply).toContain("order paper");
+    expect(relays()).toEqual([]);
+    expect(await tickets()).toEqual([]);
+    expect(llm.callCount).toBe(0);
+  });
+
+  it.each(["yes", "yes, send it"])("sends only the reviewed relay on %s", async (decision) => {
+    const { send, relays, tickets, llm } = fixture("pending", true);
+    await send(taskProposal);
+    await send("Tell Maya", [act("pass_message", { person: "Maya" })]);
+    await send(privateNote);
+    expect((await send(decision)).reply).toMatch(/I'll tell Maya/);
+    expect(relays()).toEqual([{ recipient: "ct-t1", text: privateNote }]);
+    expect((await send("Show my pending approvals")).reply).toContain("order paper");
+    expect(await tickets()).toEqual([]);
+    expect(llm.callCount).toBe(0);
+  });
+
+  it("asks for the missing recipient or message instead of treating yes as approval or forwarding it", async () => {
+    const { send, relays, tickets, llm } = fixture("pending", true);
+    await send(taskProposal);
+    expect((await send("Tell someone the delivery came", [act("pass_message", { text: "the delivery came" })])).reply)
+      .toBe("Who should I tell?");
+    expect((await send("yes, send it")).reply).toBe("Who should I tell?");
+    expect(relays()).toEqual([]);
+    expect((await send("cancel")).reply).toBe("Okay, I dropped that request.");
+    await send("Tell Maya", [act("pass_message", { person: "Maya" })]);
+    expect((await send("yes")).reply).toContain("waiting for the message");
+    expect(relays()).toEqual([]);
+    expect((await send("Show my pending approvals")).reply).toContain("order paper");
+    expect(await tickets()).toEqual([]);
+    expect(llm.callCount).toBe(0);
+  });
+
+  it("lets a staff member cancel their own relay without model interpretation", async () => {
+    const { send, relays, interpret, llm } = fixture();
+    const dm = { sender: maya, conversationId: "maya-private" };
+    await send("Tell Jordan", [act("pass_message", { person: "Jordan" })], dm);
+    expect((await send(privateNote, undefined, dm)).reply).toContain("Reply yes");
+    expect((await send("cancel that", undefined, dm)).reply).toBe("Okay, I dropped that request.");
+    expect(relays()).toEqual([]);
+    expect(interpret).toHaveBeenCalledOnce();
+    expect(llm.callCount).toBe(0);
+  });
+
+  it.each(["code", "number"] as const)("still makes an explicit approval by %s during a relay preview", async (selection) => {
+    const { send, relays, tickets, llm } = fixture("pending", true);
+    const proposal = await send(taskProposal);
+    const code = /\bAPPROVE ([a-f\d]{32})\b/i.exec(proposal.reply ?? "")?.[1];
+    expect(code).toBeDefined();
+    await send("Show my pending approvals");
+    await send("Tell Maya", [act("pass_message", { person: "Maya" })]);
+    await send(privateNote);
+    const decision = selection === "code" ? `APPROVE ${code}` : "approve item 1";
+    expect((await send(decision)).route).toBe("approval");
+    expect(await tickets()).toMatchObject([{ title: "order paper." }]);
+    expect(relays()).toEqual([]);
+    expect(llm.callCount).toBe(0);
+  });
+
+  it("does not intercept a bare approval cancellation after a verified task assignment", async () => {
+    const { send, add, relays, tickets } = fixture("pending", true);
+    await send(taskProposal);
+    await add("Count cups");
+    expect((await send("cancel")).reply).toContain("I canceled that pending action");
+    expect(await tickets()).toMatchObject([{ title: "Count cups" }]);
+    expect(relays()).toEqual([]);
+  });
+
+  it("leaves an expired preview untouched when a late yes arrives", async () => {
+    const { send, advance, relays } = fixture();
+    await send("Tell Maya", [act("pass_message", { person: "Maya" })]);
+    await send(privateNote);
+    advance(16);
+    expect((await send("yes")).reply).not.toMatch(/I'll tell Maya/);
+    expect(relays()).toEqual([]);
   });
 });
 

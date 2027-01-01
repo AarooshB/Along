@@ -102,7 +102,7 @@ const RELAY_STATE_TEXT = {
   held: "It’s held for their next DM with me. I haven’t included it in a reply yet.",
   included: "I included it in a reply to them. I can’t tell whether they received or read that reply.",
   scheduled: "It’s queued to send. The channel hasn’t confirmed a send.",
-  sending: "A send is in progress. The channel hasn’t confirmed it yet.",
+  sending: "The channel picked up the send request. I’m waiting for its result.",
   sent: "The messaging provider accepted it. I can’t tell whether they received or read it.",
   failed: "The send failed.",
   uncertain: "The send result was uncertain. I can’t verify whether they received it.",
@@ -199,7 +199,13 @@ export class Actions {
       return clarify(`What should I tell ${who.person.name}?`, { kind: "relay_body", recipientId: who.person.employeeId });
     }
     if (pending.kind === "relay_body" || pending.kind === "relay_confirm") {
-      if (RELAY_STATUS.test(text)) {
+      const statusTarget = RELAY_RECIPIENT_STATUS.exec(text)?.[1];
+      if (RELAY_STATUS.test(text) || statusTarget) {
+        try {
+          if (statusTarget && !await this.matchesRelayRecipient(ctx.actor, pending.recipientId, statusTarget)) return;
+        } catch {
+          return clarify("I couldn’t verify who you meant. There’s still a message waiting for your reply.", pending);
+        }
         return clarify(pending.kind === "relay_confirm"
           ? "Nothing has been sent. Reply yes to send the message, or cancel to drop it."
           : "Nothing has been sent. I’m still waiting for the message you want me to pass on.", pending);
@@ -245,6 +251,13 @@ export class Actions {
     } };
   }
 
+  private async matchesRelayRecipient(actor: Actor, recipientId: string, target: string): Promise<boolean> {
+    if (/^(?:he|she|they)$/i.test(target)) return true;
+    const matches = (await this.deps.messenger.team(actor)).filter((person) =>
+      [person.fullName, firstName(person.fullName)].some((label) => label.toLowerCase() === target.toLowerCase()));
+    return matches.length === 1 && matches[0].employeeId === recipientId;
+  }
+
   private async relayStatus(focus: RelayFocus, ctx: ActionContext): Promise<HandledAction | undefined> {
     const target = RELAY_RECIPIENT_STATUS.exec(ctx.text.trim())?.[1];
     if (!target && !RELAY_STATUS.test(ctx.text.trim())) return;
@@ -252,11 +265,7 @@ export class Actions {
       return reply("I don’t have a current status for that message.");
     }
     try {
-      if (target && !/^(?:he|she|they)$/i.test(target)) {
-        const matches = (await this.deps.messenger.team(ctx.actor)).filter((person) =>
-          [person.fullName, firstName(person.fullName)].some((label) => label.toLowerCase() === target.toLowerCase()));
-        if (matches.length !== 1 || matches[0].employeeId !== focus.recipientId) return;
-      }
+      if (target && !await this.matchesRelayRecipient(ctx.actor, focus.recipientId, target)) return;
       const { kind, id } = focus.receipt;
       const state = kind === "held"
         ? this.deps.messenger.heldRelayStatus(ctx.actor.companyId, focus.recipientId, id)

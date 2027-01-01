@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ImessageInbound } from "../src/channels/imessageGateway";
+import { InMemoryPendingRelayStore, SqlitePendingRelayStore } from "../src/channels/pendingRelays";
 import { config } from "../src/config";
 import { MockLLMClient, say } from "../src/llm/mockLlmClient";
 import type { Act, Understanding } from "../src/understanding/types";
@@ -67,6 +68,7 @@ describe("Follow-up slots in staff DMs", () => {
     await send("Tell Maya", [act("pass_message", { person: "Maya" })]);
     await send("The front desk keys are on the hook.");
     expect((await send("Did that go through?")).reply).toBe("Nothing has been sent. Reply yes to send the message, or cancel to drop it.");
+    expect((await send("Has Maya seen it?")).reply).toMatch(/Nothing has been sent/);
     expect(relays()).toEqual([]);
     await send("yes");
     expect(relays()).toEqual([{ recipient: "ct-t1", text: "The front desk keys are on the hook." }]);
@@ -170,6 +172,26 @@ describe("Private status of the last direct relay", () => {
     expect(llm.callCount).toBe(0);
   });
 
+  it("reports an unavailable lookup without retrying the relay and can answer again", async () => {
+    const { send, relays, interpret } = fixture();
+    await send("Tell Maya we're closing at eight", [act("pass_message", { person: "Maya", text: "we're closing at eight" })]);
+    vi.spyOn(SqlitePendingRelayStore.prototype, "status").mockImplementationOnce(() => { throw new Error("fixture read failure"); });
+    expect((await send("Did that go through?")).reply).toMatch(/couldn’t verify/);
+    expect((await send("Did that go through?")).reply).toMatch(/held for their next DM/);
+    expect(relays()).toEqual([{ recipient: "ct-t1", text: "we're closing at eight" }]);
+    expect(interpret).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards acknowledged in-memory messages and does not claim a status afterward", () => {
+    fixture();
+    const store = new InMemoryPendingRelayStore();
+    const id = store.record(company, { kind: "said", toEmployeeId: "ct-t1", fromName: "Alex", text: "closing at eight" });
+    expect(store.status(company, "ct-t1", id)).toBe("held");
+    store.acknowledge(company, "ct-t1", [id]);
+    expect(store.pending(company, "ct-t1")).toEqual([]);
+    expect(store.status(company, "ct-t1", id)).toBeUndefined();
+  });
+
   it("never links a different sender, person, app, thread or an expired message", async () => {
     const { send, advance } = fixture();
     const sent = () => send("Tell Maya the code is in the vault", [act("pass_message", { person: "Maya", text: "the code is in the vault" })]);
@@ -197,7 +219,7 @@ describe("Private status of the last direct relay", () => {
     expect(relays()).toEqual([]);
     const [item] = await rt.imessage.outbox("whatsapp");
     expect(item).toBeDefined();
-    expect((await send("Did that go through?", undefined, extra)).reply).toMatch(/send is in progress/);
+    expect((await send("Did that go through?", undefined, extra)).reply).toMatch(/picked up the send request/);
     await rt.imessage.outboxResult(item.id, settled);
     const outboxState = () => rt.db.prepare("SELECT id, kind, status, attempts FROM outbox ORDER BY id").all();
     const before = outboxState();

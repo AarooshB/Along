@@ -28,7 +28,7 @@ const domains: Record<string, RegExp> = {
   profile: /\b(company|business|polic(?:y|ies)|rules?|procedures?|hours?|open(?:ing)?|clos(?:e|ing)|refund\w*|cancell?ation|address|location|services?|prices?|billing|tuition|about us)\b/i,
   memory: /\b(remember|recall|earlier|previous|last time|mentioned|did .* say|preference|we discussed)\b/i,
   documents: /\b(report|memo|document|docs?|handbook|guide|summary|brief|proposal|invoices?|sop|pdf|docx|word document|markdown|write.up|one.pager|handouts?|flyers?|checklists?|brochures?|agenda|minutes)\b/i,
-  files: /\b(files?|attachments?|uploaded|handbook|manual|docx|pdf|documents?|agreements?|contracts?|lease|on file)\b/i,
+  files: /\b(files?|attachments?|uploaded|handbook|manual|docx|pdf|pptx|slides?|screenshots?|photos?|png|jpe?g|documents?|agreements?|contracts?|lease|on file)\b/i,
   // Money, payment and record words: owners rarely say "spreadsheet" when they ask about their numbers.
   spreadsheets: /\b(spreadsheets?|workbooks?|sheets?|tables?|xlsx|csv|revenue|earn\w*|income|sales|takings|brought in|bring in|made|ledger|register|trackers?|records?|logs?|rows?|cells?|payments?|paid|unpaid|owe[sd]?|owing|outstanding|balances?|bill(?:ed|ing)?|tally|totals?|averages?|charts?|graphs?|student list|how much|how many)\b/i,
   email: /\b(e-?mails?|inbox|mailbox|mail|messages?|correspondence|outreach|draft (?:a )?reply|reply|write back|respond|a (?:quick )?(?:note|line))\b/i,
@@ -37,7 +37,7 @@ const domains: Record<string, RegExp> = {
 
 /** The user naming a source outright ("the files I uploaded", "my inbox") overrides missing probe evidence. */
 const EXPLICIT_SOURCE: Record<string, RegExp> = {
-  files: /\b(?:files?|uploaded|uploads?|attachments?|handbook|manual|pdf|docx|on file)\b/i,
+  files: /\b(?:files?|uploaded|uploads?|attachments?|handbook|manual|pdf|docx|pptx|screenshots?|photos?|png|jpe?g|on file)\b/i,
   email: /\b(?:e-?mails?|inbox|mailbox)\b/i,
   spreadsheets: /\b(?:spreadsheets?|sheets?|workbooks?|csv|xlsx|trackers?|ledgers?)\b/i,
 };

@@ -2,7 +2,7 @@ import type { AppConfig } from "../config";
 import type { ToolRegistry } from "../harness/toolRegistry";
 import type { DB } from "../local/db";
 import { LocalDocumentProvider, registerDocumentTools } from "./documents";
-import { LocalFileProvider, registerFileTools } from "./files";
+import { LocalFileProvider, mentionedFiles, mentionsFile, registerFileTools } from "./files";
 import { LocalSpreadsheetProvider, registerSpreadsheetTools, type SpreadsheetProvider } from "./spreadsheets";
 import { MockEmailProvider, recentEmailRoute, registerEmailTools, type EmailProvider } from "./email";
 import { createBrowserIntegration } from "./browserTools";
@@ -142,11 +142,23 @@ export function namedFileRoute(workspace: ArtifactWorkspace) {
   return ({ actor, text, offeredTools }: { actor: Parameters<ArtifactWorkspace["list"]>[0]; text: string; offeredTools: string[] }) => {
     if ((!offeredTools.includes("file_read") && !offeredTools.includes("file_search")) || /https?:\/\//i.test(text)) return undefined;
     const terms = contentTerms(text, 16);
-    const candidates = workspace.list(actor, "upload").filter((ref) => !/\.(?:csv|xlsx|json)$/i.test(ref.name)).flatMap((ref) => {
+    const docs = workspace.list(actor, "upload").filter(ref => !/\.(?:csv|xlsx)$/i.test(ref.name));
+    const exact = mentionedFiles(docs, text);
+    if (!exact.length && mentionsFile.test(text)) return undefined;
+    const page = /\b(page|slide)\s*#?\s*([1-9]\d{0,5})\b/i.exec(text);
+    const candidates = (exact.length ? exact : docs).flatMap((ref) => {
       const words = contentTerms(ref.name.replace(/\.[a-z0-9]{1,5}$/i, ""), 8);
       const hits = words.filter((word) => terms.includes(word));
-      return words.length && hits.length >= Math.min(2, words.length) ? [{ ref, words }] : [];
+      return exact.length || (words.length && hits.length >= Math.min(2, words.length)) ? [{ ref, words }] : [];
     });
+    if (page && offeredTools.includes("file_read")) {
+      const slides = page[1].toLowerCase() === "slide";
+      const matches = (candidates.length ? candidates.map(c => c.ref) : docs)
+        .filter(ref => (slides ? /\.pptx$/i : /\.pdf$/i).test(ref.name));
+      if (matches.length === 1 && (candidates.length || /\b(?:uploaded|pdf|deck|pptx|presentation)\b/i.test(text))) {
+        return [{ name: "file_read", arguments: { fileId: matches[0].id, page: Number(page[2]) } }];
+      }
+    }
     if (!candidates.length) return undefined;
     // "Search the manual" needs a passage from the index even if the document is too long to read.
     if (candidates.length === 1 && offeredTools.includes("file_search") && /\bsearch\b/i.test(text)) {
@@ -155,7 +167,8 @@ export function namedFileRoute(workspace: ArtifactWorkspace) {
     }
     if (candidates.length === 1 && offeredTools.includes("file_read")) {
       const [{ ref, words }] = candidates;
-      const query = terms.filter((term) => !words.includes(term)).join(" ").slice(0, 200);
+      const query = [...terms.filter((term) => !words.includes(term) && !["pdf", "pptx", "docx", "txt", "jpg", "png"].includes(term)),
+        ...(/\bhow much\b/i.test(text) ? ["amount"] : [])].join(" ").slice(0, 200);
       return [{ name: "file_read", arguments: { fileId: ref.name, ...(query.length >= 2 ? { query } : {}) } }];
     }
     // Several files match ("our rate memos"): search across them rather than guess one (live R13).

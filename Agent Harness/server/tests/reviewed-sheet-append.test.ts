@@ -4,6 +4,7 @@ import { MockEmailProvider, type EmailMessage } from "../src/business/email";
 import { parseSpreadsheet } from "../src/business/spreadsheetRead";
 import { config } from "../src/config";
 import { MockLLMClient } from "../src/llm/mockLlmClient";
+import { sourcedSheetAppend } from "../src/business/sheetAppendIntent";
 import { FIXED_NOW, testRuntime, toolCtx, USERS, type TestRuntime } from "./helpers";
 
 const manager = USERS.crunchManager;
@@ -60,6 +61,41 @@ function code(reply: string) {
 const initial = { revision: 1, rows: [["Prior", 89, "Yes"]] };
 
 describe("manager-approved source rows", () => {
+  it("previews rows for retrieval followed by append, a named import, and a source introduced with use or contents of", async () => {
+    const { chat, read, pending, mailbox, ctx, upload, llm } = await setup();
+    mailbox.seed(ctx.actor.companyId, [email]);
+    await upload("Orders.csv", orderBytes);
+    const entries = [
+      ["Could you look up the email with subject January payment and put the record in Payments?", "Cora   Lewis"],
+      ["Get the email from billing@example.test, then add her to Payments", "Cora   Lewis"],
+      ["Import Orders.csv into Payments", "Parker"],
+      ["Use Orders.csv to insert the data into Payments", "Parker"],
+      ["Take the records from Orders.csv and copy them to Payments", "Parker"],
+      ["Append the contents of Orders.csv to Payments", "Parker"],
+    ] as const;
+    for (const [request, name] of entries) {
+      const preview = await chat(request);
+      expect(preview.reply, request).toContain(name);
+      expect(pending()).toHaveLength(1);
+      expect(await read()).toEqual(initial);
+      await chat(`CANCEL ${code(preview.reply)}`);
+      expect(pending()).toHaveLength(0);
+    }
+    expect(llm.callCount).toBe(0);
+  });
+
+  it("keeps reading, advice, negation, conditional work and manual values out of the source-append request grammar", () => {
+    for (const text of [
+      "How could I use Orders.csv to add records to Payments?",
+      "Find Orders.csv and don't copy it to Payments.",
+      "Find Orders.csv and show the rows in Purchases.",
+      "Open the email from billing@example.test and add a reminder to my calendar.",
+      "If Taylor confirms now, append Orders.csv to Payments.",
+      "Add up the revenue in Orders.csv.",
+      "Add Ada, 125, No to Payments.xlsx.",
+    ]) expect(sourcedSheetAppend(text), text).toBeUndefined();
+  });
+
   it("previews exact typed values from a named email, holds one scoped approval, and verifies the resulting workbook", async () => {
     const { chat, read, pending, mailbox, ctx, llm } = await setup();
     mailbox.seed(ctx.actor.companyId, [email]);
@@ -131,6 +167,7 @@ describe("manager-approved source rows", () => {
       [emailRequest, /More than one email/],
       ["Append rows from Partial.csv to Payments.xlsx", /complete table or labeled row/],
       ["Append only the first row from Orders.csv to Payments.xlsx", /only the rows you want/],
+      ["Open Orders.csv and add this student to Payments", /multiple rows/],
       ["Append rows from Orders.csv to Partial.csv", /existing editable spreadsheet/],
       ["Add the information from an email to Payments", /Which email/],
     ] as const) {

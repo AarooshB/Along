@@ -64,14 +64,17 @@ function splitRequest(body: string, workbooks: ArtifactRef[]) {
       "Which existing editable spreadsheet should I append to? Include its exact workbook name or ID.");
   }
   const { book, before } = matches[0];
-  const from = /\b(?:from|using|based on)\s+(.+)$/i.exec(before);
+  const from = /\b(?:from|using|based on|(?:contents?|details|rows?|entries|records?)\s+of)\s+(.+)$/i.exec(before);
   const directSource = /^(?:(?:this|that|the|my|our|latest|recent|attached|uploaded)\s+)*(?:e-?mail|file|document|attachment)\b/i.test(before);
-  if (/\b(?:only|first|last|second|third|where|unless|except|excluding|filtered|matching|\d+\s+rows?)\b/i.test(from && !directSource ? before.slice(0, from.index) : "") ||
+  const selected = from && !directSource ? before.slice(0, from.index).trim() : "";
+  if (/\b(?:only|first|last|latest|newest|second|third|where|unless|except|excluding|filtered|matching|(?:\d+|two|three|a few|a couple of)\s+rows?|rows?\s+#?\d+)\b/i.test(selected) ||
+      /\b(?:do not|don['’]t|never|avoid)\s+(?:add|append|insert|copy|import|transfer)\b/i.test(selected) ||
       /\b(?:unless|only if|then (?:send|email|delete|update|create|change)|and (?:send|email|delete|update|create|change))\b/i.test(body)) {
     throw new ToolInputError("Provide an extract containing only the rows you want, then ask me to append it to the workbook.");
   }
   const reference = readName((from && !directSource ? from[1] : before).replace(/^(?:the )?(?:data|details|rows|records|entries) in\s+/i, ""));
-  return { book, reference };
+  const singleRow = /^(?:her|him|(?:the|this|that|one|a)\s+(?:student|customer|entry|record|row))$/i.test(selected);
+  return { book, reference, singleRow };
 }
 
 function pickFile(reference: string, options: ArtifactRef[], attached?: ArtifactRef, focused?: string): ArtifactRef {
@@ -190,13 +193,16 @@ export class ReviewedSheetAppend {
     if (!this.spreadsheet) return "This workspace does not have an editable local spreadsheet provider.";
     try {
       this.requirePermissions(ctx);
-      const { book, reference } = splitRequest(body, this.workspace.list(ctx.actor, "spreadsheet"));
+      const { book, reference, singleRow } = splitRequest(body, this.workspace.list(ctx.actor, "spreadsheet"));
       options.onRead?.();
       const target = await this.spreadsheet.appendTarget(book.id, ctx);
       const source = namesEmail(reference) ? await this.readMail(reference, target.headers, ctx) :
         await this.readUpload(reference, target.headers, ctx, options);
       if (!source.rows.length) {
         throw new ToolInputError("I couldn't find a complete table or labeled row matching these columns: " + target.headers.join(", ") + ".");
+      }
+      if (singleRow && source.rows.length !== 1) {
+        throw new ToolInputError("The source contains multiple rows. Provide an extract containing only the row you want to append.");
       }
       const rows = reviewedStoredRows(source.rows, target.format);
       const input = reviewedInput.safeParse({ workbook: target.ref.id, revision: target.ref.revision, rows, source: source.proof });

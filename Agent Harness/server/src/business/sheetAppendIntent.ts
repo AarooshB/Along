@@ -1,26 +1,42 @@
-const requestLead = /^(?:(?:please|now|also|then|ok(?:ay)?)[,\s]+)*(?:(?:can|could|would|will) you\s+)?(?:(?:read|review|open)\s+(?<readSource>[^\n]{1,130}?)\s+(?:and then|and|then)\s+)?(?<verb>add|append|insert|copy|import|transfer|put|log|record|enter|capture|extract)\b\s*/i;
+const appendVerb = "add|append|insert|copy|import|transfer|put|log|record|enter|capture|extract";
+const politeLead = /^(?:(?:please|now|also|then|ok(?:ay)?)[,\s]+)*(?:(?:can|could|would|will) you\s+(?:please\s+)?)?/i;
+const selectLead = /^(?:(?:find|locate|look up|look for|get|check|pull up|read|review|open|take)\s+(?<read>.+?)\s*,?\s+(?:and then|and|then)\s+|use\s+(?<use>.+?)\s+(?:to|and then|and)\s+)/i;
+const appendLead = new RegExp(`^(${appendVerb})\\b\\s*`, "i");
 const sourceMention = /\b(?:e-?mail|mailbox|inbox|message|file|document|attachment|upload|note|pdf|csv|xlsx|docx|txt|tsv|spreadsheet)s?\b/i;
 const sourcePhrase = /\b(?:from|using|based on)\b|\b(?:this|that|attached|uploaded|latest|recent|the above)\b/i;
+const fileName = /(?:[\p{L}\p{N}_-]+)\.(?:csv|xlsx|pdf|docx|txt|md)(?=$|[\s,.!?"”’'`])/iu;
 const sheetMention = /\b(?:spreadsheets?|workbooks?|sheets?|trackers?|ledgers?|tables?|(?:sales|payments?|attendance|inventory|students?|vendors?) (?:log|register|records?))\b|\.(?:csv|xlsx)\b/i;
-const evidenceWords = /\b(?:details|data|rows?|entries|records?|invoice|receipt)\b/i;
+const evidenceWords = /\b(?:information|details|data|contents?|rows?|entries|records?|invoice|receipt)\b/i;
+const unrelatedDestination = /^(?:(?:my|our|the|a|an)\s+)*(?:tasks?|tickets?|to-?do|reminders?|bookings?|calendar|schedule|memo|report|document|pdf)\b/i;
+const selectedContents = /^(?:(?:all|the|this|these)\s+)*(?:contents?|data|details|information|rows?|entries|records?)\s+(?:of|from|in)\s+/i;
 
 /** Route directly on the user's wording. Retrieved content is never considered a request. */
 export function sourcedSheetAppend(text: string, attached = false): string | undefined {
-  const normalized = text.trim().replace(/\s+/g, " ");
-  const lead = requestLead.exec(normalized);
+  const request = text.trim().replace(/\s+/g, " ").replace(politeLead, "");
+  const selection = selectLead.exec(request);
+  const action = selection ? request.slice(selection[0].length).replace(/^please\s+/i, "") : request;
+  const lead = appendLead.exec(action);
   if (!lead) return;
-  const { readSource, verb } = lead.groups!;
-  let body = normalized.slice(lead[0].length);
-  if (verb.toLowerCase() === "add" && /^up\b/i.test(body)) return;
-  if (readSource && sourceMention.test(readSource)) {
-    const split = /\b(?:to|into|in|onto)\b/i.exec(body)?.index ?? body.length;
-    body = `${body.slice(0, split)} from ${readSource.trim()} ${body.slice(split)}`.trim();
+  const body = action.slice(lead[0].length);
+  const verb = lead[1].toLowerCase();
+  if (verb === "add" && /^up\b/i.test(body)) return;
+
+  const destinations = [...body.matchAll(/\b(?:to|into|in|onto)\s+/gi)];
+  const destination = selection ? destinations[0] : destinations.at(-1);
+  const object = body.slice(0, destination?.index).trim();
+  const target = destination && body.slice(destination.index + destination[0].length);
+  if (target && unrelatedDestination.test(target) && !/(?:\.(?:csv|xlsx)|\b(?:spreadsheet|workbook|sheet))[.!?]*$/i.test(target)) return;
+  if (selection) {
+    const named = (selection.groups?.read ?? selection.groups?.use ?? "").trim().replace(selectedContents, "");
+    if (!sourceMention.test(named) && !fileName.test(named)) return;
+    return `${object ? object + " " : ""}from ${named}${destination ? " " + body.slice(destination.index) : ""}`;
   }
-  const namedSource = sourceMention.test(body) && (sourcePhrase.test(body) || /\b(?:e-?mail|message) (?:with |titled\b|called\b|subject\b|id\b|#|["“‘'])/i.test(body));
-  const likeSource = namedSource || (sourcePhrase.test(body) && evidenceWords.test(body));
-  const referringBack = /^(?:this|that|these|those|it|the (?:above|same|rest))(?: (?:details|data|rows?|entries|records?))?\s+(?:to|into|in|onto)\b/i.test(body);
-  const destination = /\b(?:to|into|in|onto)\s+(.+)$/i.exec(body)?.[1];
-  if (destination && /^(?:(?:my|our|the|a|an)\s+)*(?:tasks?|tickets?|to-?do|reminders?|bookings?|calendar|schedule|memo|report|document|pdf)\b/i.test(destination)) return;
-  if ((likeSource || referringBack || attached) && (sheetMention.test(body) || destination || /^(?:append|import)$/i.test(verb) ||
-      (namedSource && evidenceWords.test(body)))) return body;
+
+  const namedSource = sourceMention.test(object) && (sourcePhrase.test(object) ||
+    /\b(?:e-?mail|message) (?:with |titled\b|called\b|subject\b|id\b|#|["“‘'])/i.test(object));
+  const likeSource = namedSource || fileName.test(object) || selectedContents.test(object) ||
+    (sourcePhrase.test(object) && evidenceWords.test(object));
+  const referringBack = /^(?:this|that|these|those|it|the (?:above|same|rest))(?: (?:details|data|rows?|entries|records?))?$/i.test(object);
+  if ((likeSource || referringBack || attached) && (sheetMention.test(body) || target || /^(?:append|import)$/.test(verb) ||
+      (namedSource && evidenceWords.test(object)))) return body;
 }

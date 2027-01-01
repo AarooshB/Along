@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { ImessageInbound } from "../src/channels/imessageGateway";
 import { config } from "../src/config";
+import { parseToolApprovalCommand } from "../src/harness/approvalCommands";
 import { callTools, MockLLMClient, say } from "../src/llm/mockLlmClient";
 import { COMPANIES, FIXED_NOW, svcCtx, testRuntime, USERS, type TestRuntime } from "./helpers";
 
@@ -44,6 +45,42 @@ function codeFrom(reply: string | null): string {
 }
 
 describe("pending approvals in a private review", () => {
+  it("shows the exact same list for read-only questions, inspection requests and pending-status queries", async () => {
+    const { send, tickets, pending, llm } = setup();
+    expect((await send("Are there any pending approvals?")).reply).toMatch(/nothing waiting/i);
+    await send(handoff);
+    const review = await send("Could I check my open approvals?");
+    expect(review.reply).toMatch(/1\. Maya Patel[\s\S]*2\. Jordan/);
+    for (const question of [
+      "Do I have any approvals still waiting?",
+      "What's waiting for me to approve?",
+      "Which proposals still need my approval?",
+      "Has anything been sent for approval?",
+      "What actions are still pending?",
+    ]) {
+      expect((await send(question)).reply, question).toBe(review.reply);
+    }
+    expect(pending()).toHaveLength(2);
+    expect(await tickets()).toHaveLength(0);
+    expect(llm.callCount).toBe(0);
+  });
+
+  it("leaves approval advice and other domains outside the list grammar without broadening decisions", () => {
+    for (const text of [
+      "Is there anything on my calendar to confirm?",
+      "Which items have already been approved?",
+      "Are there any unresolved reminders?",
+      "Show Taylor’s approvals",
+      "Which things need my approval?",
+      "What is our approval policy?",
+      "Could you approve item 2 if the manager agrees?",
+    ]) {
+      expect(["list", "approve", "cancel", "cancel_remaining"], text).not.toContain(parseToolApprovalCommand(text)?.action);
+    }
+    expect(parseToolApprovalCommand("Do you have any pending actions?")).toEqual({ action: "list", implicit: true });
+    expect(parseToolApprovalCommand("Approve item 2")).toEqual({ action: "approve", number: 2 });
+  });
+
   it("keeps deterministic playground approval lists out of both kinds of conversation memory", async () => {
     const { runtime, chat, llm } = setup(new MockLLMClient([say("Two tickets are still open.")]));
     await chat("Propose tasks from this message: Maya will deliver the private lantern.");

@@ -12,13 +12,31 @@ type ToolApprovalCommand =
 const ordinals = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"];
 const approveOrCancel = (verb: string) => /^approve$/i.test(verb) ? "approve" : "cancel";
 
+function approvalList(question: string): Extract<ToolApprovalCommand, { action: "list" }> | undefined {
+  const subject = question.toLowerCase().replace(/[’']/g, "'").replace(/\s+/g, " ")
+    .replace(/^(?:(?:can|could|would|may) (?:i|you) (?:please )?)?(?:(?:show|list|review|see|view|check|display) (?:me )?|tell me (?:if (?:i|we|you) have )?)/, "")
+    .replace(/^(?:do (?:i|we|you) have|is there|are there) /, "");
+  if (/^(?:(?:what are|which) )?(?:(?:any|my|the|all|current) )*(?:(?:pending |open |outstanding )?approvals|approval queue|pending proposals)(?: (?:still )?(?:pending|open|waiting))?(?: for me)?$/.test(subject) ||
+      /^proposals (?:pending|waiting)$/.test(subject)) {
+    return { action: "list" };
+  }
+  const status = /^(?:what(?:'s| is| are)?|which (?:items?|actions?|proposals?)(?: are)?|(?:any |the )?(?:items?|actions?|proposals?)(?: (?:that )?are)?|(?:is )?anything) (.+)$/.exec(subject)?.[1];
+  const needsApproval = /^(?:still )?(?:(?:waiting (?:for|on)|sent for|awaiting|pending|needs?) (?:my )?approval|(?:waiting )?for me to approve)$/;
+  if ((status && needsApproval.test(status)) ||
+      /^(?:has anything been sent for (?:my )?approval|what am i being asked to approve|what (?:pending |open )?approvals do (?:i|we) have|do i (?:need|have) to approve anything|(?:anything|any (?:items|proposals|actions)) i (?:need|have) to approve)$/.test(subject)) {
+    return { action: "list" };
+  }
+  // These questions can also be about work in general. Require an active or recent approval queue.
+  if (/^(?:what(?:'s| is) (?:still )?pending|(?:which|what) (?:items?|actions?|proposals?) are (?:still )?pending|(?:any|my|the|all) (?:pending )?(?:actions|proposals)|pending actions)$/.test(subject)) {
+    return { action: "list", implicit: true };
+  }
+  return undefined;
+}
+
 export function parseToolApprovalCommand(text: string): ToolApprovalCommand | undefined {
   const t = text.trim().replace(/^please[ ,]+/i, "").replace(/[.!]+$/, "").replace(/,? please$/i, "");
-  const question = t.replace(/\?$/, "");
-  if (/^(?:(?:show|list|review|see|view) (?:me )?|(?:can|could) (?:you show me|i see) |what are |which )?(?:(?:my|the|all) )?(?:approvals|approval queue|pending (?:approvals|proposals|actions)|(?:approvals|proposals) (?:waiting|pending)|(?:actions|proposals) waiting for (?:my )?approval)$/i.test(question) ||
-      /^(?:what(?:['’]s| is)|which (?:items?|actions?|proposals?) (?:are|is)) (?:still )?waiting (?:for|on) (?:my )?approval$/i.test(question) ||
-      /^what (?:still )?needs (?:my )?approval$/i.test(question)) return { action: "list" };
-  if (/^(?:show me )?what(?:['’]s| is) (?:still )?pending$/i.test(question)) return { action: "list", implicit: true };
+  const list = approvalList(t.replace(/\?$/, ""));
+  if (list) return list;
   if (/^(?:cancel|reject|deny) (?:all (?:the )?|the )?remaining (?:proposals|approvals|actions)$/i.test(t)) return { action: "cancel_remaining" };
 
   const code = /^(approve|cancel|deny|reject)\s+([a-f\d]{32})$/i.exec(t);

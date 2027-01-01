@@ -267,6 +267,28 @@ test("upgrading a listener preserves stopped DMs, already verified accounts and 
   }
 });
 
+test("a persisted explicit pause survives restarts and resuming drops the old delivery window", t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const contacts = new Map([["411", "employee"]]);
+  const options = { contacts, groupIds: new Set<string>(), wakeWord: "along" };
+  let inbox = new TelegramStore(db);
+  inbox.bindContacts(contacts, 100_000);
+  const accept = (id: number, date: number, text: string) => inbox.accept("123", id,
+    readTelegramMessage(privateText(id, date, text).message, account, options));
+  accept(1, 110, "/start");
+  accept(2, 120, "/stop");
+  inbox = new TelegramStore(db);
+  inbox.bindContacts(contacts, 130_000);
+  const missed = new Date(125_000).toISOString();
+  assert.equal(inbox.outboxConsent("411", "employee", missed), "paused");
+  assert.equal(inbox.outboxConsent("411", "other", missed), "failed");
+  accept(3, 140, "/start");
+  accept(4, 150, "/start");
+  assert.equal(inbox.outboxConsent("411", "employee", missed), "paused");
+  assert.deepEqual(inbox.outboxConsent("411", "employee", new Date(145_000).toISOString()), { version: "411:4" });
+});
+
 test("operator ID lookup accepts real staff /id messages and excludes bot, guest and forwarded contexts", () => {
   const bot = { ...account, aliases: ["SecondBot"] };
   const direct = privateText(1, 100, "/id").message;

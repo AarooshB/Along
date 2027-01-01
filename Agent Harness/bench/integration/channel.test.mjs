@@ -82,6 +82,79 @@ async function fixture(t, channel, contacts, onboarding = false) {
   };
 }
 
+test("Telegram skips paused occurrences, keeps the series, and resumes at the next scheduled time", { timeout: 15_000 }, async (t) => {
+  const f = await fixture(t, "telegram", "tg:411=crunch-manager");
+  const inbox = f.store.telegramInbox(), queue = [], sent = [];
+  const contacts = new Map([["411", "crunch-manager"]]);
+  let pollOutbox = true, seq = 0;
+  const outbox = {
+    claimOutbox: (signal, channel) => pollOutbox ? f.relay.claimOutbox(signal, channel) : Promise.resolve([]),
+    reportOutbox: f.relay.reportOutbox.bind(f.relay),
+  };
+  const provider = new TelegramMessagingProvider({
+    connect: async () => ({ id: "123", username: "alongshop_bot", seesGroups: true, connectedAt: Date.parse(f.timestamp()) }),
+    updates: async (_offset, signal) => {
+      while (!queue.length) await wait(5, undefined, { signal });
+      return queue.splice(0);
+    },
+    send: async (_target, text, _signal, permitted) => {
+      assert.notEqual(permitted?.(), false);
+      sent.push(text);
+      return { id: String(700 + sent.length), date: f.timestamp() };
+    },
+  }, inbox, { contacts, groupIds: new Set(), wakeWord: "along", outbox, outboxEveryMs: 10 }, () => {});
+  provider.onMessage((item) => f.engine.receive(item));
+  const run = provider.start(f.controller.signal);
+  f.cleanup.push(() => run);
+  const text = async (body) => {
+    const id = ++seq;
+    queue.push({ update_id: id, message: {
+      from: { id: 411, is_bot: false }, chat: { type: "private", id: 411 }, message_id: id,
+      date: Date.parse(f.timestamp()) / 1000, text: body,
+    } });
+    await f.until(() => inbox.offset() > id && inbox.unfinished().length === 0, "turn did not finish");
+    await f.engine.drain();
+  };
+  const reminders = () => sent.filter(item => /^Reminder: check the front desk/.test(item));
+  const schedule = () => f.rt.db.prepare("SELECT status, send_at, series_id FROM outbox ORDER BY id").all();
+  await text("/start");
+  await text("remind me every day at 11am to check the front desk");
+  assert.match(sent.at(-1), /Reminder 1/);
+  await text("remind me in 2 hours to check the thermostat");
+  await text("/stop");
+  f.dropReport();
+  f.advance(60);
+  await f.until(() => f.reports.some(report => report.status === "paused"), "paused occurrence was claimed");
+  f.advance(4);
+  await f.until(() => schedule().filter(row => row.status === "cancelled").length === 1, "replayed pause receipt did not settle");
+  assert.deepEqual(schedule().map(row => row.status), ["cancelled", "scheduled", "scheduled"]);
+  assert.equal(f.reports.filter(report => report.status === "paused").length, 2);
+  assert.equal(reminders().length, 0);
+  assert(!sent.includes("Reminder: check the thermostat"));
+  assert.deepEqual(schedule().slice(-1), [{ status: "scheduled", send_at: "2026-11-19T19:00:00.000Z", series_id: 1 }]);
+
+  // Resume before claiming the occurrence that came due during the pause.
+  pollOutbox = false;
+  f.advance(24 * 60);
+  await text("/start");
+  pollOutbox = true;
+  await f.until(() => schedule().filter(row => row.status === "cancelled").length === 2, "resume replayed an elapsed occurrence");
+  assert.equal(schedule()[1].status, "failed");
+  assert(!sent.some(item => item.includes("check the thermostat") && item.startsWith("Reminder:")));
+  assert.equal(reminders().length, 0);
+  assert.deepEqual(schedule().slice(-1), [{ status: "scheduled", send_at: "2026-11-20T19:00:00.000Z", series_id: 1 }]);
+
+  f.advance(24 * 60 - 4);
+  await f.until(() => f.statuses().includes("sent"), "next occurrence did not deliver after resume");
+  assert.deepEqual(reminders(), ["Reminder: check the front desk"]);
+  await text("/stop");
+  contacts.delete("411");
+  f.advance(24 * 60);
+  await f.until(() => schedule().at(-1)?.status === "failed", "removed recipient did not fail the claim");
+  assert.deepEqual(reminders(), ["Reminder: check the front desk"]);
+  assert(!schedule().some(row => row.status === "scheduled"));
+});
+
 test("Telegram group, topic, asynchronous reminder, lost receipt and private approval round-trip", { timeout: 30_000 }, async (t) => {
   const f = await fixture(t, "telegram", "tg:411=crunch-manager,tg:422=crunch-employee");
   const queue = [], sends = [], log = [], started = Promise.withResolvers();

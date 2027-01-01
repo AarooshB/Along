@@ -435,7 +435,7 @@ export function createApp(rt: Runtime) {
   app.post("/api/channels/imessage/outbox/:id/result", async (req, res) => {
     if (!channelOnly(req, res)) return;
     const report = z.strictObject({
-      status: z.enum(["accepted", "failed", "uncertain", "retry"]),
+      status: z.enum(["accepted", "failed", "uncertain", "retry", "paused"]),
       attempt: z.number().int().positive().optional(),
       deliveryId: z.string().uuid().optional(),
       channel: channelSchema.optional(),
@@ -451,6 +451,7 @@ export function createApp(rt: Runtime) {
     const source = channelSchema.optional().safeParse(header ?? channel ?? dedicated);
     if (!source.success) return void res.status(400).json({ error: "Unknown messaging channel." });
     if (dedicated && source.data !== dedicated) return void res.sendStatus(403);
+    if (status === "paused" && source.data !== "telegram") return void res.sendStatus(400);
     await rt.imessage.outboxResult(id, status, { ...receipt, channel: source.data, fromListener: true });
     res.json({ ok: true });
   });

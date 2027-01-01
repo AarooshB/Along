@@ -50,7 +50,7 @@ export class TelegramStore {
       ) STRICT;
       CREATE TABLE IF NOT EXISTS telegram_dm (
         user_id TEXT PRIMARY KEY, account TEXT NOT NULL, active INTEGER NOT NULL, changed_at INTEGER NOT NULL DEFAULT 0,
-        opt_in_message TEXT NOT NULL DEFAULT ''
+        opt_in_message TEXT NOT NULL DEFAULT '', explicitly_paused INTEGER NOT NULL DEFAULT 0, resumed_at INTEGER
       ) STRICT;
       CREATE TABLE IF NOT EXISTS telegram_bindings (
         fingerprint TEXT PRIMARY KEY, valid_from INTEGER NOT NULL
@@ -70,6 +70,12 @@ export class TelegramStore {
     }
     if (!database.prepare("SELECT 1 FROM pragma_table_info('telegram_dm') WHERE name = 'opt_in_message'").get()) {
       database.exec("ALTER TABLE telegram_dm ADD COLUMN opt_in_message TEXT NOT NULL DEFAULT ''");
+    }
+    if (!database.prepare("SELECT 1 FROM pragma_table_info('telegram_dm') WHERE name = 'resumed_at'").get()) {
+      database.exec("ALTER TABLE telegram_dm ADD COLUMN resumed_at INTEGER");
+    }
+    if (!database.prepare("SELECT 1 FROM pragma_table_info('telegram_dm') WHERE name = 'explicitly_paused'").get()) {
+      database.exec("ALTER TABLE telegram_dm ADD COLUMN explicitly_paused INTEGER NOT NULL DEFAULT 0");
     }
     if (!database.prepare("SELECT 1 FROM pragma_table_info('telegram_memberships') WHERE name = 'approved'").get()) {
       database.exec("ALTER TABLE telegram_memberships ADD COLUMN approved INTEGER NOT NULL DEFAULT 1");
@@ -182,6 +188,15 @@ export class TelegramStore {
       .get(userId, account)?.opt_in_message as string | undefined;
   }
 
+  /** A new opt-in must not replay proactive deliveries that came due before it. */
+  outboxConsent(userId: string, account: string, scheduledAt?: string): { version: string } | "paused" | "failed" {
+    const row = this.db.prepare("SELECT active, opt_in_message, explicitly_paused, resumed_at FROM telegram_dm WHERE user_id = ? AND account = ?")
+      .get(userId, account);
+    if (row?.explicitly_paused === 1 || (scheduledAt !== undefined && row?.active === 1 &&
+        typeof row.resumed_at === "number" && Date.parse(scheduledAt) <= row.resumed_at)) return "paused";
+    return row?.active === 1 ? { version: String(row.opt_in_message) } : "failed";
+  }
+
   /** A snapshot for the trusted harness, limited to the operator's current roster. */
   readyUsers(contacts: ReadonlyMap<string, string>): string[] {
     const ready: string[] = [];
@@ -194,7 +209,7 @@ export class TelegramStore {
 
   /** A block revokes DM permission. Unblocking alone does not grant it again. */
   revoke(userId: string, date?: number): void {
-    this.db.prepare(`UPDATE telegram_dm SET active = 0, changed_at = COALESCE(?, changed_at)
+    this.db.prepare(`UPDATE telegram_dm SET active = 0, explicitly_paused = 0, resumed_at = NULL, changed_at = COALESCE(?, changed_at)
       WHERE user_id = ? AND changed_at <= COALESCE(?, changed_at)`).run(date ?? null, userId, date ?? null);
   }
 
@@ -251,12 +266,16 @@ export class TelegramStore {
             .run(conversationId, messageId, JSON.stringify(item), Date.now()).changes;
           if (added && chatType === "group") this.receipts.rememberGroup(conversationId, bot);
           if (added && chatType === "dm") {
-            // Texting first permits DMs. After an explicit /stop only /start opts back in.
+            // Texting first permits DMs. Preserve a /stop separately from a provider block or unlink.
             this.db.prepare(
-              "INSERT INTO telegram_dm (user_id, account, active, changed_at, opt_in_message) VALUES (?, ?, ?, ?, ?) " +
-              "ON CONFLICT (user_id) DO UPDATE SET account=excluded.account, active=excluded.active, " +
-              "opt_in_message=excluded.opt_in_message, changed_at=excluded.changed_at WHERE ? AND excluded.changed_at >= telegram_dm.changed_at"
-            ).run(item.userId, item.account, text === "/stop" ? 0 : 1, Date.parse(item.message.timestamp), messageId,
+              `INSERT INTO telegram_dm (user_id, account, active, changed_at, opt_in_message, explicitly_paused) VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT (user_id) DO UPDATE SET account=excluded.account, active=excluded.active,
+               opt_in_message=excluded.opt_in_message, changed_at=excluded.changed_at, explicitly_paused=excluded.explicitly_paused,
+               resumed_at=CASE WHEN telegram_dm.account <> excluded.account THEN NULL
+                              WHEN telegram_dm.active = 0 AND excluded.active = 1 THEN excluded.changed_at
+                              ELSE telegram_dm.resumed_at END
+               WHERE ? AND excluded.changed_at >= telegram_dm.changed_at`
+            ).run(item.userId, item.account, Number(text !== "/stop"), Date.parse(item.message.timestamp), messageId, Number(text === "/stop"),
               Number(text === "/start" || text === "/stop"));
           }
         }

@@ -39,10 +39,12 @@ export interface OutboxMessage {
   readonly toPhone?: string;
   readonly toTelegramUserId?: string;
   readonly toConversation?: string;
+  readonly scheduledAt?: string;
+  readonly recurring?: true;
 }
 
 export type OutboxChannel = "imessage" | "whatsapp" | "telegram";
-export type OutboxResult = "accepted" | "failed" | "uncertain" | "retry";
+export type OutboxResult = "accepted" | "failed" | "uncertain" | "retry" | "paused";
 
 export interface HarnessOutbox {
   claimOutbox(signal: AbortSignal, channel: OutboxChannel): Promise<OutboxMessage[]>;
@@ -185,13 +187,16 @@ export class HttpHarnessRelay implements HarnessRelay, HarnessOutbox {
   async claimOutbox(signal: AbortSignal, channel: OutboxChannel = "whatsapp"): Promise<OutboxMessage[]> {
     const { messages } = await this.outboxCall("claim", { channel }, signal) as { messages?: unknown };
     return (Array.isArray(messages) ? messages : []).flatMap((item) => {
-      const { id, text, toPhone, toTelegramUserId, toConversation, attempt, deliveryId, channel: targetChannel } = (item ?? {}) as Record<string, unknown>;
+      const { id, text, toPhone, toTelegramUserId, toConversation, attempt, deliveryId, scheduledAt, recurring, channel: targetChannel } = (item ?? {}) as Record<string, unknown>;
       if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1 || typeof text !== "string" || !text.trim()) return [];
       // Older servers only had a WhatsApp outbox. Never send those unscoped claims over iMessage.
       if ((targetChannel ?? "whatsapp") !== channel) return [];
       if (attempt !== undefined && (typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1)) return [];
       if (deliveryId !== undefined && (typeof deliveryId !== "string" || !UUID.test(deliveryId))) return [];
       if ((deliveryId && !attempt) || (!deliveryId && channel !== "whatsapp")) return [];
+      if ((scheduledAt !== undefined || recurring !== undefined) &&
+          (channel !== "telegram" || typeof scheduledAt !== "string" || !Number.isFinite(Date.parse(scheduledAt)) ||
+            (recurring !== undefined && recurring !== true))) return [];
       // Preserve an invalid or ambiguous destination as undeliverable. Never fall back to a
       // different recipient when the server supplied two addresses on one message.
       const one = [toPhone, toTelegramUserId, toConversation].filter((v) => v !== undefined).length === 1;
@@ -200,6 +205,7 @@ export class HttpHarnessRelay implements HarnessRelay, HarnessOutbox {
         ...(one && channel !== "telegram" && typeof toPhone === "string" && E164.test(toPhone) ? { toPhone } : {}),
         ...(one && channel === "telegram" && typeof toTelegramUserId === "string" && /^[1-9]\d{0,15}$/.test(toTelegramUserId) ? { toTelegramUserId } : {}),
         ...(one && typeof toConversation === "string" ? { toConversation } : {}),
+        ...(typeof scheduledAt === "string" ? { scheduledAt } : {}), ...(recurring === true ? { recurring } : {}),
       }];
     });
   }

@@ -49,6 +49,7 @@ describe("Staff-only Telegram connector behind the listener", () => {
     ]);
     expect(messages.some((m: object) => "toPhone" in m)).toBe(false);
     for (const { id, attempt, deliveryId } of messages) {
+      expect((await post("outbox/" + id + "/result", { status: "paused", attempt, deliveryId })).status).toBe(400);
       expect((await post("outbox/" + id + "/result", { status: "accepted", attempt, deliveryId })).status).toBe(200);
     }
     expect(await claims()).toHaveLength(0);

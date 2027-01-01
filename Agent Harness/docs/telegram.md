@@ -29,7 +29,7 @@ Use the `multi-channel` branch's launcher. In the examples below the terminal is
    ```
 
    Startup checks the roster and bot before stopping the old stack. The bot must have no webhook and no other poller. The launcher uses a loopback staff API with an automatically provisioned channel key. See [dependencies and paths](../../LAUNCH.md). For a local model, start Ollama with `qwen3.5:4b` installed and set `LLM_PROVIDER=ollama`, `MEMORY_ENRICH=off` and `WEB=off` in the branch's harness file. A hosted model may receive staff text. Review that choice with staff before use.
-6. Wait for **Telegram connected**, then have everyone send `/start` **privately**. A direct text can open an initial conversation too. `/stop` pauses proactive DMs across the person's private topics. Direct questions still work. After opting out, send `/start` to resume. If Along says someone is unavailable, open the DM first and then repeat the request.
+6. Wait for **Telegram connected**, then have everyone send `/start` **privately**. A direct text can open an initial conversation too. `/stop` pauses proactive DMs across the person's private topics. Direct questions still work. Send `/start` to resume recurring reminders at their next scheduled time. If Along says someone is unavailable, open the DM first and then repeat the request.
 
 ## Group visibility
 
@@ -78,13 +78,13 @@ Send a [supported document or photo](business-integrations.md#reading-a-file) up
 
 ## Keeping it running
 
-- Keep the Mac awake and the listener online for prompt delivery. `./Along-whatsapp/launch.sh logs listener` shows connection status. `./Along-whatsapp/launch.sh stop` stops the current stack. Use the same launch command and roster to resume. A repeated reminder catches up once after downtime, then returns to its local clock time. Telegram [retains incoming updates for up to 24 hours](https://core.telegram.org/bots/api#getting-updates).
+- Keep the Mac awake and the listener online for prompt delivery. Use `./launch.sh logs listener` for standalone Telegram and `./launch.sh logs telegram-listener` for paired mode. `./launch.sh stop` stops the current stack. Use the same launch command and roster to resume. For recipients who stay subscribed, a repeated reminder catches up once after downtime, then returns to its local clock time. Telegram [retains incoming updates for up to 24 hours](https://core.telegram.org/bots/api#getting-updates).
 - Preserve both `Agent Harness/server/data/telegram-<botID>.db` and `Interaction Interface/.data/telegram-<botID>.sqlite`, including SQLite journals during backups. They hold business data, opt-outs and replay protection. Restrict access and protect backups. Revoke lost tokens in BotFather. Remove departing staff from the mapping **and** from the Telegram group. Restart after an edit to the private file. Recheck IDs if Telegram upgrades a group to a supergroup.
 - A queued message or an API acceptance can't prove a person read it. Along retries explicit rate limits, reuses delivery receipts and avoids blindly repeating a send after an ambiguous timeout. Verify uncertain handoffs directly with the recipient. [Delivery and evaluation notes](agent-reliability.md) explain the trade-offs.
 - For an offline end-to-end check, install both projects' dependencies and run `npm run test:channels` inside `Agent Harness`. It uses a real local staff HTTP server, temporary databases and simulated provider traffic. It needs no provider token.
 
 
-The owner’s pilot uses `TELEGRAM_GROUP_MEMORY=company`. Tell staff before adding the bot that teammates can recall group discussions in a private chat. Removing the bot or removing a room from its allowlist invalidates old delivery targets once the listener sees the change. After rejoining, speak to the bot in each topic and recreate group reminders. Treat `/stop` as a pause. Cancel obsolete reminders before resuming because a queued item may still arrive after `/start`.
+The owner’s pilot uses `TELEGRAM_GROUP_MEMORY=company`. Tell staff before adding the bot that teammates can recall group discussions in a private chat. Removing the bot or removing a room from its allowlist invalidates old delivery targets once the listener sees the change. After rejoining, speak to the bot in each topic and recreate group reminders. Along skips deliveries that came due during a `/stop` pause. Use `my reminders` to see the recurring reminders still scheduled after `/start`.
 
 ### Telegram names for Crunch Tutor
 

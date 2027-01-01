@@ -276,29 +276,38 @@ test("live polling routes only unique staff messages, keeps topics separate and 
   for (const m of messages) assert.deepEqual(store.recentContext(m.provider, m.conversationId), []);
 });
 
-test("a private /stop during a rate limit prevents a proactive Telegram retry", { timeout: 5000 }, async (t) => {
+for (const { scenario, recurring, removed, result } of [
+  { scenario: "stop cancels a one-time message", recurring: false, removed: false, result: "failed" },
+  { scenario: "stop skips a recurring occurrence", recurring: true, removed: false, result: "paused" },
+  { scenario: "unlinking fails a recurring occurrence", recurring: true, removed: true, result: "failed" },
+]) test(`${scenario} during a Telegram rate limit`, { timeout: 5000 }, async (t) => {
   const store = new ConversationStore(":memory:");
   t.after(() => store.close());
   const inbox = store.telegramInbox(), control = new AbortController();
+  const contacts = new Map(config.contacts);
   inbox.accept(bot.id, 1, read(dm));
   const reports: string[] = [];
   const outbox: HarnessOutbox = {
-    claimOutbox: async () => [{ id: 1, text: "bring keys", toTelegramUserId: "411" }],
+    claimOutbox: async () => [{
+      id: 1, text: "bring keys", toTelegramUserId: "411", scheduledAt: new Date(dm.date * 1000).toISOString(),
+      ...(recurring ? { recurring: true } : {}),
+    }],
     reportOutbox: async (_id, status) => { reports.push(status); control.abort(); },
   };
   let posts = 0;
   const transport = new TelegramApi(token, async () => {
     posts++;
-    inbox.accept(bot.id, 2, read({ ...dm, message_id: 6, text: "/stop" }));
+    if (removed) contacts.delete("411");
+    else inbox.accept(bot.id, 2, read({ ...dm, message_id: 6, text: "/stop" }));
     return Response.json({ ok: false, error_code: 429, parameters: { retry_after: 1 } }, { status: 429 });
   });
   const provider = new TelegramMessagingProvider(api({ send: transport.send.bind(transport) }), inbox, {
-    ...config, outbox, outboxEveryMs: 1,
+    ...config, contacts, outbox, outboxEveryMs: 1,
   }, () => {});
   provider.onMessage((item) => item.done?.());
   await provider.start(control.signal);
   assert.equal(posts, 1);
-  assert.deepEqual(reports, ["failed"]);
+  assert.deepEqual(reports, [result]);
 });
 
 test("open demo accepts unknown DMs and arbitrary groups without staff access", async () => {

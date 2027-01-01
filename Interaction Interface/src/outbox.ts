@@ -53,7 +53,7 @@ export class OutboxReceipts {
     if (!claim.changes) {
       const row = this.database.prepare("SELECT result, started_at FROM outbox_receipts WHERE channel = ? AND delivery_id = ?").get(this.channel, key);
       if (row?.result === null && Date.parse(String(row.started_at)) > Date.now() - ACTIVE_SEND_MS) return;
-      return row?.result === "accepted" || row?.result === "failed" ? row.result : "uncertain";
+      return row?.result === "accepted" || row?.result === "failed" || row?.result === "paused" ? row.result : "uncertain";
     }
     let result: OutboxResult;
     try {

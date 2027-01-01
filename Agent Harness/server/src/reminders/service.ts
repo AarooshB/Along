@@ -35,6 +35,9 @@ export interface DueMessage extends ClaimReceipt {
   toPhone?: string;
   toTelegramUserId?: string;
   toConversation?: string;
+  /** Original due time of a Telegram DM, regardless of claim or retry time. */
+  scheduledAt?: string;
+  recurring?: true;
 }
 
 const TEAM = /^(?:us|everyone|everybody|(?:the\s+)?(?:whole\s+)?(?:team|group|staff))$/i;
@@ -382,7 +385,10 @@ export class Reminders {
       try {
         const text = item.repeat?.check ? handle && await this.privateResult(item, handle) : await this.wording(item);
         if (!text) { this.settle(item.id, "failed", receipt); return; }
-        return { id: item.id, channel, ...receipt, text, ...address };
+        return {
+          id: item.id, channel, ...receipt, text, ...address,
+          ...(toTelegramUserId ? { scheduledAt: item.sendAt, ...(item.repeat ? { recurring: true as const } : {}) } : {}),
+        };
       } catch {
         this.settle(item.id, "retry", receipt);
       }

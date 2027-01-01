@@ -20,8 +20,8 @@ export interface ClaimReceipt {
 type FocusKey = { actor: { companyId: string; userId: string }; channel: Channel; conversationId: string };
 
 export type OutboxStatus = "scheduled" | "sending" | "sent" | "failed" | "uncertain" | "cancelled";
-/** retry = certainly not sent (offline, rate limited). uncertain = may have been sent, so never repeated. */
-export type SendReport = "accepted" | "failed" | "uncertain" | "retry";
+/** A paused Telegram DM occurrence is skipped. An uncertain send may already have reached the recipient. */
+export type SendReport = "accepted" | "failed" | "uncertain" | "retry" | "paused";
 
 export interface OutboxTarget {
   /** One person, by roster id. Their number is looked up when it is sent, never stored here. */
@@ -135,8 +135,12 @@ export class OutboxStore {
         const legacy = row.channel === "whatsapp" && !row.delivery_id;
         if ((!legacy && !receipt.deliveryId) || (!receipt.attempt && !(legacy && row.attempts === 1))) return stale();
       }
+      const paused = result === "paused";
+      if (paused && (row.channel !== "telegram" || row.kind !== "reminder" || !row.recurrence || !row.to_employee_id || row.to_conversation_id)) {
+        throw new ServiceError("invalid_input", "A pause applies only to recurring Telegram DMs.");
+      }
       const retry = result === "retry" && row.attempts < MAX_ATTEMPTS;
-      const status = result === "accepted" ? "sent" : result === "uncertain" ? "uncertain" : "failed";
+      const status = result === "accepted" ? "sent" : result === "uncertain" ? "uncertain" : paused ? "cancelled" : "failed";
       if (row.status !== "sending") return row.status === (retry ? "scheduled" : status) ? undefined : stale();
       const now = this.clock();
       if (retry) {
@@ -146,7 +150,7 @@ export class OutboxStore {
       }
       this.db.prepare("UPDATE outbox SET status = ?, settled_at = ? WHERE id = ?").run(status, now.toISOString(), id);
       const item: OutboxItem = { ...toItem(row), status };
-      if (status === "sent" || status === "uncertain") this.advance(item, now, row.claimed_at);
+      if (status === "sent" || status === "uncertain" || paused) this.advance(item, now, row.claimed_at);
       return item;
     }).immediate();
   }

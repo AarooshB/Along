@@ -482,33 +482,42 @@ export class TelegramMessagingProvider implements MessagingProvider {
 
   private async sendOutbox(m: OutboxMessage, bot: TelegramAccount, signal: AbortSignal, available: () => boolean): Promise<OutboxResult> {
     let target: TelegramTarget;
-    let permitted: (() => boolean) | undefined;
+    let unavailable: () => "failed" | "paused" | undefined;
     if (m.toTelegramUserId) {
       const id = m.toTelegramUserId;
       const account = this.options.contacts.get(id);
       if (!account) return "failed";
-      const subscription = this.store.subscription(id, account);
-      if (subscription === undefined) return "failed";
-      permitted = () => account === this.options.contacts.get(id) && this.store.subscription(id, account) === subscription;
+      const skipped = m.recurring ? "paused" : "failed";
+      const consent = this.store.outboxConsent(id, account, m.scheduledAt);
+      if (typeof consent === "string") return consent === "paused" ? skipped : "failed";
+      unavailable = () => {
+        if (account !== this.options.contacts.get(id)) return "failed";
+        const current = this.store.outboxConsent(id, account, m.scheduledAt);
+        if (typeof current === "string") return current === "paused" ? skipped : "failed";
+        if (consent.version !== current.version) return skipped;
+      };
       target = { chatId: id };
     } else {
       const room = m.toConversation ?? "";
       const dest = /^telegram:(\d+):(-[1-9]\d*)(?::membership:\d+)?(?::topic:([1-9]\d*))?$/.exec(room);
       if (!dest || dest[1] !== bot.id || !this.options.groupIds.has(dest[2]) || this.store.receipts.groupLine(room) !== bot.id) return "failed";
-      permitted = () => this.options.groupIds.has(dest[2]) && this.store.receipts.groupLine(room) === bot.id;
+      unavailable = () => this.options.groupIds.has(dest[2]) && this.store.receipts.groupLine(room) === bot.id ? undefined : "failed";
       target = { chatId: dest[2], ...(dest[3] ? { topicId: Number(dest[3]) } : {}) };
     }
-    let paused = false;
+    let withheld: "retry" | "failed" | "paused" | undefined;
     try {
       await this.api.send(target, m.text, signal, () => {
         // A connection loss while waiting for a rate limit may hide a new /stop.
-        if (!available()) { paused = true; return false; }
-        return !permitted || permitted();
+        withheld = available() ? unavailable() : "retry";
+        return !withheld;
       });
       return "accepted";
     } catch (error) {
-      if (paused || error instanceof SendNotStartedError) return "retry";
-      if (m.toTelegramUserId && error instanceof TelegramError && error.code === 403 && permitted?.()) {
+      if (withheld) return withheld;
+      if (error instanceof SendNotStartedError) return "retry";
+      if (m.toTelegramUserId && error instanceof TelegramError && error.code === 403) {
+        const denied = unavailable();
+        if (denied) return denied;
         this.store.revoke(m.toTelegramUserId);
       }
       return failure(error);

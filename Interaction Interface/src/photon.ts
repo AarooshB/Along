@@ -270,7 +270,7 @@ export class PhotonMessagingProvider implements MessagingProvider {
     const liveDMs = new Map<string, PhotonSpace>();
     const liveGroups = new Map<string, PhotonSpace>();
     const deliver = async ({ toPhone, toConversation, text }: Pick<OutboxMessage, "toPhone" | "toConversation" | "text">,
-      signal: AbortSignal): Promise<OutboxResult> => {
+      signal: AbortSignal): Promise<Exclude<OutboxResult, "paused">> => {
       let space: PhotonSpace | undefined;
       try {
         if (toPhone && this.allowedPhoneNumbers.has(toPhone)) {

@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { neutralizeInstructions } from "../external/injection";
 import type { RoutedCall } from "../harness/agent";
 import { errorForPeople } from "../harness/replyGuard";
@@ -10,7 +11,7 @@ import { sheetQueryResult, type QueryResult, type SheetQuery, type SpreadsheetPr
 import type { ArtifactRef } from "./workspace";
 
 const SOURCE = /\.(?:csv|xlsx)$/i;
-const UPLOAD = /\b(?:this|that|the (?:uploaded|latest|attached)|my uploaded) (?:file|spreadsheet|sheet|workbook|csv|xlsx)\b/i;
+const UPLOAD = /\b(?:this|that|the(?: uploaded| latest| attached)?|my uploaded) (?:file|spreadsheet|sheet|workbook|csv|xlsx)\b/i;
 const READ = /^(?:(?:please|can you|could you|would you)\s+)*(?:what|where|which|who|when|how|is|are|does|did|read|show|find|check|list|give|tell|summari[sz]e|analy[sz]e|explain|calculate|compute|compare|count|average|sum|add up|total|identify|rank|group|break down|review)\b/i;
 const WRITE = /\b(?:and|then)\s+(?:write|draft|send|email|export|make|create|save|append|update|delete|remove|schedule|assign|remind)\b/i;
 const OP_NAMES = { sum: "Total", average: "Average", count: "Nonblank count", min: "Minimum", max: "Maximum" };
@@ -20,6 +21,16 @@ const clean = (value: string, length = 100) => neutralizeInstructions(value).tex
 const number = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 14 });
 const valueText = (value: SpreadsheetCell) => value === null ? "blank" : typeof value === "number"
   ? (Math.abs(value) < 0.001 && value !== 0 ? String(value) : number.format(value)) : clean(String(value), 80);
+
+export const sheetReadContext = z.strictObject({
+  tab: z.string().max(100),
+  measure: z.discriminatedUnion("op", [
+    z.strictObject({ op: z.literal("rows") }),
+    z.strictObject({ op: z.enum(["sum", "average", "count", "min", "max"]), column: z.string().max(80) }),
+  ]).optional(),
+  filter: z.strictObject({ column: z.string().max(80), value: z.string().max(1000) }).optional(),
+});
+export type SheetReadContext = z.infer<typeof sheetReadContext>;
 
 export const isSpreadsheet = (ref: { name: string }) => SOURCE.test(ref.name);
 export const isSpreadsheetRead = (text: string) => READ.test(text.trim().replace(/^(?:(?:and|also)\s+|(?:for|among|with|in|on)\s+[^,]{1,90},\s*)/i, "")) && !WRITE.test(text);
@@ -44,14 +55,41 @@ function simpleAggregate(question: string) {
   const command = match[1];
   const op = command === "add up" || command === "total" ? "sum" : command === "mean" ? "average" :
     command === "minimum" ? "min" : command === "maximum" ? "max" : command as keyof typeof OP_NAMES;
-  return { op, field: match[2]?.replace(/ column$/, "") };
+  const field = op === "average" ? match[2]?.replace(/ per (?:row|record|transaction|entry)$/, "") : match[2];
+  return { op, field: field?.replace(/ column$/, "") };
 }
 
 type Tab = WorkbookDescription["tabs"][number];
 type ReadPlan = { input: Omit<SheetQuery, "workbook" | "tab">; countOnly?: boolean };
 const MISSING = /^how many (?:data )?(?:rows?|records?|entries|transactions?|payments?|invoices?|orders?) (?:are missing|are without|have blank|have empty|have no) (?:an? |the )?(.+?)(?: (?:values?|cells?|column))?$/;
-const RECORD_COUNT = /^how many (?:data )?(?:rows?|records?|entries|transactions?) (?:are there|are included)$|^how many (?:data )?(?:rows?|records?|entries|transactions?)$/;
+const RECORD_COUNT = /^how many (?:data )?(?:rows?|records?|entries|transactions?)(?: (?:are|were) (?:there|included)| in total)?$/;
 const GROUP_RANK = /^(?:which|what) (.+?) (?:has|had|generated|earned|brought in|recorded|sold|made) (?:the )?(most|more|least|less|highest|lowest)(?: (.+))?$/;
+
+export const asksForRecordCount = (text: string) => RECORD_COUNT.test(key(text).replace(/[?!.]+$/, ""));
+const wholeSheet = /^(?:all(?: rows| records| transactions)?|overall|everyone)$/;
+const requestedMeasure = (subject: string) => simpleAggregate(key(subject).replace(/^the /, ""));
+export const isSheetFollowupMeasure = (subject: string) => wholeSheet.test(key(subject)) || !!requestedMeasure(subject);
+
+function planContinuation(tab: Tab, previous: SheetReadContext, subject: string): ReadPlan | undefined {
+  const value = key(subject);
+  const { measure } = previous;
+  if (!measure) return;
+  const requested = requestedMeasure(subject);
+  if (requested) {
+    const column = requested.field ? columnNamed(tab.headers, requested.field) : measure.op !== "rows" ? measure.column :
+      tab.numericColumns.length === 1 ? tab.numericColumns[0] : undefined;
+    if (!column) return;
+    return { input: { metrics: [{ op: requested.op, column }], limit: 1,
+      ...(previous.filter ? { filters: [{ ...previous.filter, op: "eq" }] } : {}) } };
+  }
+  const scope: ReadPlan = measure.op === "rows" ? { input: { limit: 1 }, countOnly: true } :
+    { input: { metrics: [{ op: measure.op, column: measure.column }], limit: 1 } };
+  if (wholeSheet.test(value)) return scope;
+  const selected = tab.valueMatches.flatMap((match) => key(match.value) === value ? match.columns : [])
+    .filter((column) => !previous.filter || column === previous.filter.column);
+  if (selected.length !== 1) return;
+  return { ...scope, input: { ...scope.input, filters: [{ op: "eq", column: selected[0], value }] } };
+}
 
 function filteredAggregate(question: string) {
   const match = /^(.+?) (?:for|from|in|on) (?:only |just |the )*(.+)$/.exec(question);
@@ -203,17 +241,23 @@ const WORKBOOK_OVERVIEW = /^(?:(?:please )?(?:list|show(?: me)?|what are|which a
 export async function answerSpreadsheet(opts: {
   text: string; ref: ArtifactRef; ctx: ToolContext; spreadsheet: SpreadsheetProvider;
   registry: ToolRegistry; llm: LLMClient; timezoneOf: (companyId: string) => Promise<string>;
+  previous?: SheetReadContext; subject?: string; onResult?: (context: SheetReadContext) => void;
 }): Promise<string> {
-  const { text, ref, ctx, spreadsheet, registry, llm, timezoneOf } = opts;
+  const { text, ref, ctx, spreadsheet, registry, llm, timezoneOf, previous, subject, onResult } = opts;
   if (!spreadsheet.inspect || !registry.isAvailable("sheet_query") || !registry.allowsWithoutApproval("sheet_query", ctx.actor, ctx.sessionId)) {
     return "I can't read spreadsheet data here.";
   }
-  if (!isSpreadsheetRead(text)) return "Ask a question about this spreadsheet's rows or columns in your next message.";
+  if (!subject && !isSpreadsheetRead(text)) return "Ask a question about this spreadsheet's rows or columns in your next message.";
   const question = withoutSource(text, ref.name);
-  const description = await spreadsheet.inspect(ref.id, ctx, filteredAggregate(question)?.values);
-  const tab = selectTab(question, description.tabs);
+  const values = subject && !isSheetFollowupMeasure(subject) ? [key(subject)] : filteredAggregate(question)?.values;
+  const description = await spreadsheet.inspect(ref.id, ctx, values);
+  const namedTabs = description.tabs.filter((tab) => mentionedFiles([tab], question).length);
+  const selected = selectTab(question, description.tabs);
+  const priorTab = description.tabs.find((tab) => tab.name === previous?.tab);
+  const requestedTab = /\b(?:in|on|from) .+\b(?:tab|worksheet|sheet)$|\b(?:tab|worksheet)\s+\S+$/i.test(question);
+  const tab = subject ? priorTab : requestedTab && namedTabs.length !== 1 ? undefined : selected ?? (!namedTabs.length ? priorTab : undefined);
   if (WORKBOOK_OVERVIEW.test(question)) {
-    const tabs = tab ? [tab] : description.tabs;
+    const tabs = selected ? [selected] : description.tabs;
     return [...tabs.map(({ name, headers, records }) => `${clean(name)} · ${records} ${records === 1 ? "row" : "rows"}` +
       (headers.length ? ` · ${headers.slice(0, 6).map((header) => clean(header, 32)).join(", ")}${headers.length > 6 ? ` (+${headers.length - 6} columns)` : ""}` : "")),
       `Source: ${clean(ref.name, 180)} · revision ${description.workbook.revision}`].join("\n");
@@ -222,7 +266,9 @@ export async function answerSpreadsheet(opts: {
   if (!tab.headers.length) return `I couldn't find a header row in ${clean(tab.name)} of ${clean(ref.name, 180)}.`;
 
   const companyDate = dateInTimezone(ctx.now, await timezoneOf(ctx.actor.companyId));
-  const plan = planFor(question, tab);
+  const plan = subject && previous ? planContinuation(tab, previous, subject) : planFor(question, tab);
+  if (subject && !plan) return previous?.measure && !isSheetFollowupMeasure(subject) ?
+    `Which column has “${clean(subject, 80)}” in ${clean(tab.name)}?` : `Which measure and filters should I use in ${clean(tab.name)}?`;
   const missing = MISSING.exec(withoutTab(question, tab));
   if (missing && !plan) return `Which column in ${clean(tab.name)} should I check for blanks? ${tab.headers.slice(0, 12).map((header) => clean(header, 55)).join(", ")}.`;
   const filtered = filteredAggregate(withoutTab(question, tab));
@@ -257,5 +303,18 @@ export async function answerSpreadsheet(opts: {
   });
   if (!result.ok) return errorForPeople(result.message) || "I couldn't complete the spreadsheet query.";
   const output = sheetQueryResult.safeParse(result.output);
-  return output.success ? renderSheetAnswer(output.data, plan?.countOnly) : "I couldn't verify the spreadsheet result.";
+  if (!output.success || output.data.workbook.id !== ref.id || output.data.workbook.revision !== ref.revision) {
+    return "I couldn't verify the spreadsheet result.";
+  }
+  const { aggregates, scope } = output.data;
+  const filters = scope?.filters ?? [];
+  const filter = filters.length === 1 && filters[0].op === "eq" && typeof filters[0].value === "string" ?
+    { column: filters[0].column, value: filters[0].value } : undefined;
+  const continuable = !scope?.selection && !scope?.search && !scope?.groupBy && (!filters.length || filter);
+  const [metric] = aggregates;
+  const measure = !continuable ? undefined : plan?.countOnly ? { op: "rows" as const } :
+    aggregates.length === 1 && metric.value !== null ? { op: metric.op, column: metric.column } : undefined;
+  const saved = sheetReadContext.safeParse({ tab: output.data.tab, measure, filter });
+  if (saved.success) onResult?.(saved.data);
+  return renderSheetAnswer(output.data, plan?.countOnly);
 }

@@ -8,6 +8,8 @@ const AMOUNT = new RegExp("^(" + CURRENCY + " ?" + NUMBER + "|" + NUMBER + " ?" 
 const PREFIX = new RegExp("\\b(?:invoice|" + CURRENCY + ") $", "i");
 const UNCERTAIN = /\b(?:paid|settled|payment (?:received|completed?|processed)|credited|refunded|waived|void(?:ed)?|cancell?ed|draft|estimate|sample|template|credit note|no (?:payment|balance) due)\b/i;
 const REVIEW = "Please check the original invoice. I haven’t set a reminder or made a payment.";
+type Evidence = { location: string; excerpt: string };
+type InvoiceFacts = { amount: string; amountAt: string; date: string; dateAt: string; today: string };
 
 // Require the printed year and reject dates with two plausible month/day orders.
 function explicitDate(value: string, today: string) {
@@ -21,8 +23,7 @@ function explicitDate(value: string, today: string) {
   return result?.explanation === "exact date" ? result.date : undefined;
 }
 
-/** File evidence can suggest one review. Only the sender can submit a reminder in their own DM. */
-export function invoiceSuggestion(parts: { location: string; excerpt: string }[], now: Date, timeZone: string): string | undefined {
+function invoiceFacts(parts: Evidence[], now: Date, timeZone: string): InvoiceFacts | string | undefined {
   const text = parts.map(p => p.excerpt).join("\n");
   if (!/\binvoice\b/i.test(text) || !/(?:^[ \t]*invoice\b|\binvoice\b[ \t]*(?:$|#|:|total\b|no\b|number\b|id\b)|\b(?:amount due|due date)\b)/im.test(text)) return;
   const ids = new Set([...text.matchAll(/\binvoice[ \t]*(?:#|(?:no\b\.?|number|id)[ \t]*[:#]?|(?=\d))[ \t]*([\w-]+)/gi)].map(m => m[1]));
@@ -57,6 +58,21 @@ export function invoiceSuggestion(parts: { location: string; excerpt: string }[]
   }
   if (amounts.size !== 1 || dates.size !== 1) return "I couldn’t verify one invoice amount and due date. " + REVIEW;
   const [[amount, amountAt]] = amounts, [[date, dateAt]] = dates;
+  return { amount, amountAt, date, dateAt, today };
+}
+
+export function invoiceFieldAnswer(parts: Evidence[], now: Date, timeZone: string, field: "due" | "amount") {
+  const facts = invoiceFacts(parts, now, timeZone);
+  if (!facts || typeof facts === "string") return;
+  return field === "due" ? { text: `Due ${facts.date}.`, location: facts.dateAt } :
+    { text: `Invoice amount ${facts.amount}.`, location: facts.amountAt };
+}
+
+/** File evidence can suggest one review. Only the sender can submit a reminder in their own DM. */
+export function invoiceSuggestion(parts: Evidence[], now: Date, timeZone: string): string | undefined {
+  const facts = invoiceFacts(parts, now, timeZone);
+  if (!facts || typeof facts === "string") return facts;
+  const { amount, amountAt, date, dateAt, today } = facts;
   const details = "Invoice amount " + amount + " (" + amountAt + ")\nDue " + date + " (" + dateAt + ")\n";
   if (date <= today) return details + (date === today ? "That’s today. " : "That date has passed. ") + REVIEW;
   if (exactInstant(date, "09:00", timeZone) === undefined) return details + REVIEW;

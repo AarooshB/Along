@@ -141,9 +141,87 @@ describe("business answers from uploaded records", () => {
       { row: 3, values: [null] }, { row: 4, values: [null], unavailable: ["Revenue"] },
     ]) } });
   });
+
+  it("continues the verified measure and literal filter until another topic takes over", async () => {
+    const { put, ask, files, ctx, llm } = await setup();
+    await put("Counter exports.csv", "Branch,Revenue,Day\nQuay,10,Friday\nQuay,24,Friday\nMill,103,Thursday", true);
+    expect((await ask("Total revenue in this spreadsheet?")).reply).toContain("Total of Revenue 137");
+    expect((await ask("And for Quay?")).reply).toMatch(/Total of Revenue 34.*\n.*Branch = quay/i);
+    expect((await ask("How about the average?")).reply).toMatch(/Average of Revenue 17.*\n.*Branch = quay/i);
+    expect((await ask("And Mill?")).reply).toMatch(/Average of Revenue 103.*\n.*Branch = mill/i);
+    expect((await ask("How many transactions were there?")).reply).toMatch(/^3 matching rows/);
+    expect((await ask("Average revenue per transaction?")).reply).toMatch(/^Average of Revenue 45\.666/);
+    expect((await ask("Total revenue in the Backup tab of this spreadsheet?")).reply).toMatch(/^Which tab.*Counter exports/);
+    expect(await files.handle("What's my schedule?", ctx)).toBeUndefined();
+    expect(await files.handle("And Friday?", ctx)).toBeUndefined();
+    expect(await files.handle("What about Quay?", ctx)).toBeUndefined();
+    expect((await ask("What's the total revenue in this spreadsheet?")).reply).toContain("Total of Revenue 137");
+    expect(llm.callCount).toBe(0);
+  });
+
+  it("asks for scope before applying a continuation to a query with multiple filters", async () => {
+    const llm = new MockLLMClient([callTools(["sheet_query", { metrics: [{ column: "Revenue", op: "sum" }], filters: [
+      { column: "Branch", op: "eq", value: "Quay" }, { column: "Tender", op: "eq", value: "Card" },
+    ] }])]);
+    const { put, ask } = await setup(llm);
+    await put("Counter exports.csv", "Branch,Revenue,Tender\nQuay,10,Card\nQuay,24,Cash\nMill,103,Card\nMill,300,Cash", true);
+    expect((await ask("Show the card revenue at Quay in this spreadsheet.")).reply).toContain("Total of Revenue 10");
+    expect((await ask("And Mill?")).reply).toMatch(/Which measure and filters/);
+    expect(llm.callCount).toBe(1);
+  });
 });
 
 describe("answers from document evidence", () => {
+  it("answers terse invoice follow-ups from the active upload without creating work or reminders", async () => {
+    const { put, ask, files, ctx, runtime, llm } = await setup();
+    await put("Vendor statement.txt", "Invoice No. 75\nTotal: $159.20\nDue date: 2027-02-14", true);
+    expect((await ask("What's the due date?")).reply).toMatch(/^Due 2027-02-14\.\nSource: Vendor statement\.txt/);
+    expect((await ask("And the amount?")).reply).toMatch(/^Invoice amount \$159\.20\.\nSource: Vendor statement\.txt/);
+    expect(await files.handle("And the amount?", { ...ctx, sessionId: "other" })).toBeUndefined();
+    expect(await files.handle("And the amount?", { ...ctx, actor: { ...ctx.actor, userId: "unrelated-manager" } })).toBeUndefined();
+    expect(await files.handle("And the amount?", { ...ctx, now: new Date(+now + 16 * 60_000) })).toBeUndefined();
+    expect(runtime.db.prepare("SELECT * FROM tickets").all()).toHaveLength(0);
+    expect(runtime.db.prepare("SELECT * FROM outbox").all()).toHaveLength(0);
+    expect(runtime.db.prepare("SELECT * FROM tool_approvals").all()).toHaveLength(0);
+    expect(llm.callCount).toBe(0);
+  });
+
+  it("keeps the subject of a private document follow-up and cites newly matched evidence", async () => {
+    const llm = new MockLLMClient([
+      (req) => {
+        const { untrustedExcerpts } = JSON.parse(req.messages.at(-1)!.content);
+        const passage = untrustedExcerpts.find(({ location }: { location: string }) => location === "Slide 1");
+        return say(JSON.stringify({ answer: "Dock K6.", sources: [passage.id] }));
+      },
+      (req) => {
+        const { previousQuestion, untrustedExcerpts } = JSON.parse(req.messages.at(-1)!.content);
+        expect(previousQuestion).toBe("Which dock does Cedar Wharf use in this file?");
+        expect(untrustedExcerpts[0]).toMatchObject({ location: "Slide 2", excerpt: expect.stringContaining("S4") });
+        return say(JSON.stringify({ answer: "Dock S4.", sources: [untrustedExcerpts[0].id] }));
+      },
+    ]);
+    const { put, files, ctx, actor, runtime } = await setup(llm);
+    const zip = new JSZip();
+    zip.file("[Content_Types].xml", "<Types/>");
+    zip.file("ppt/presentation.xml", '<p:presentation><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst></p:presentation>');
+    zip.file("ppt/_rels/presentation.xml.rels", '<Relationships><Relationship Id="rId1" Type="relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="relationships/slide" Target="slides/slide2.xml"/></Relationships>');
+    for (const [i, text] of ["Cedar Wharf uses dock K6.", "Lime Wharf uses dock S4. The math team staffs this location."].entries()) {
+      zip.file(`ppt/slides/slide${i + 1}.xml`, `<p:sld><p:cSld><p:spTree><a:p><a:r><a:t>${text}</a:t></a:r></a:p></p:spTree></p:cSld></p:sld>`);
+    }
+    const ref = await put("Dispatch rules.pptx", await zip.generateAsync({ type: "nodebuffer" }));
+    const sender = "+13105550123";
+    const conversationId = "fixture-dm";
+    runtime.local!.directory.addContact({ phone: sender, companyId: actor.companyId, userId: actor.userId });
+    files.focus(actor, `imessage:${conversationId}`, ref.id, ctx.now);
+    const send = (text: string, messageId: string) => runtime.imessage.handle({ text, chatType: "dm", sender, conversationId, messageId });
+    expect(await send("Which dock does Cedar Wharf use in this file?", "one")).toMatchObject({ reply: "Dock K6.\nSource: Dispatch rules.pptx · Slide 1" });
+    expect(await send("And Lime Wharf?", "two")).toMatchObject({ reply: "Dock S4.\nSource: Dispatch rules.pptx · Slide 2" });
+    const dm = { ...ctx, sessionId: `imessage:${conversationId}` };
+    expect(await files.handle("What shifts are open?", dm)).toBeUndefined();
+    expect(await files.handle("What about math?", dm)).toBeUndefined();
+    expect(llm.callCount).toBe(2);
+  });
+
   it("searches the whole index for a targeted question and handles an unrelated topic without a model call", async () => {
     const llm = new MockLLMClient([(request) => {
       const { untrustedExcerpts } = JSON.parse(request.messages.at(-1)!.content);

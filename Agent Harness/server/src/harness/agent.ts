@@ -11,6 +11,8 @@ import type { ApprovalRequest } from "./permissions";
 import { parseToolApprovalCommand, resolveToolApproval } from "./approvalCommands";
 import { renderToolOutcome, summarizeToolResult, turnStatus } from "./outcomes";
 import { redactTrace } from "./traceRedaction";
+import { TurnProgress, type RunningAgentTurn } from "./turnProgress";
+import { hasPublicEvidence, missingWebEvidenceReply, unavailableWebReply } from "./webLookup";
 import type {
   AgentTurnResult,
   ChatMessage,
@@ -53,6 +55,16 @@ export type ContextBuilder = (input: {
 /** A tool call the harness runs in code before the first model call. */
 /** User messages that count as "the user said it" for grounding guards. */
 const GROUNDING_TURNS = 20;
+const MAX_STREAM_TURNS = 12;
+const STREAM_TURN_TIMEOUT_MS = 180_000;
+
+export class MessageIdConflictError extends Error {
+  constructor() { super("That message ID already identifies another request."); }
+}
+
+export class ChatStreamBusyError extends Error {
+  constructor() { super("The playground is busy. Try reconnecting to this message shortly."); }
+}
 
 export interface RoutedCall {
   name: string;
@@ -133,6 +145,12 @@ export interface HandleMessageInput {
   saveTurn?: (result: AgentTurnResult, messages: ChatMessage[]) => void;
 }
 
+interface ActiveMessage {
+  digest: string;
+  run: RunningAgentTurn;
+  retainFailedResult: boolean;
+}
+
 /** A sentence that reports doing something (receipts already say that, verified). */
 const SUCCESS_WORDS = /\b(?:created|saved|made|drafted|done|generated|added|exported|built|prepared|wrote|sent|attached|here(?:['’]s| is) (?:the|your))\b/i;
 /** The request also asks for information back ("…then tell me what's outstanding"). */
@@ -203,9 +221,15 @@ export class AgentHarness {
     this.onTrace = opts.onTrace;
   }
 
-  private readonly activeMessages = new Map<string, { digest: string; result: Promise<AgentTurnResult> }>();
+  private readonly activeMessages = new Map<string, ActiveMessage>();
+  private streamedTurns = 0;
 
   async handleMessage(input: HandleMessageInput): Promise<AgentTurnResult> {
+    return this.startMessage(input).result;
+  }
+
+  /** Join the existing idempotent turn before it runs. A stream only observes the turn. */
+  startMessage(input: HandleMessageInput, streamed = false): RunningAgentTurn {
     // Resolve an old shared session before replay, history, retrieval or tool
     // selection. Its former private history must not become group context.
     if (!input.actor.group && !input.actor.directMessage) {
@@ -219,8 +243,11 @@ export class AgentHarness {
     } else if (input.sessionId.startsWith("imessage:group:")) {
       throw new Error("A group session requires a verified channel and conversation.");
     }
-    if (!input.messageId) return this.runMessage(input);
     const { actor, messageId, sessionId } = input;
+    if (!messageId) {
+      if (streamed) throw new Error("Streaming requires a message ID.");
+      return { result: this.runMessage(input), subscribe: () => () => {} };
+    }
     const key = JSON.stringify([actor.companyId, actor.userId, sessionId, messageId]);
     // A receipt is valid only for the original audience, permissions and content.
     // The legacy text-only digest is accepted below only for matching uncapped actors.
@@ -228,15 +255,59 @@ export class AgentHarness {
       input.allowedTools && [...new Set(input.allowedTools)].sort()]);
     const active = this.activeMessages.get(key);
     if (active) {
-      if (active.digest !== digest) throw new Error("That message ID already identifies another request.");
-      return { ...await active.result, replayed: true };
+      if (active.digest !== digest) throw new MessageIdConflictError();
+      if (streamed) active.retainFailedResult = true;
+      return { ...active.run, result: active.run.result.then((result) => ({ ...result, replayed: true })) };
     }
-    const result = this.runMessage(input, digest);
-    this.activeMessages.set(key, { digest, result });
-    try { return await result; } finally { this.activeMessages.delete(key); }
+
+    const previous = this.sessions.getProcessed?.({ companyId: actor.companyId, userId: actor.userId, sessionId }, messageId);
+    if (previous) {
+      const prior = previous.actor;
+      const legacy = !actor.group && !prior.group && !input.allowedTools &&
+        prior.role === actor.role && prior.level === actor.level && prior.employeeId === actor.employeeId &&
+        ((!streamed && !previous.requestDigest) || previous.requestDigest === operationDigest(input.text));
+      if (!legacy && previous.requestDigest !== digest) throw new MessageIdConflictError();
+      return {
+        subscribe: () => () => {},
+        result: Promise.resolve({
+          ...previous,
+          replayed: true,
+          trace: [
+            ...previous.trace,
+            { seq: previous.trace.length + 1, correlationId: previous.turnId, timestamp: new Date().toISOString(), type: "turn_replayed",
+              messageId: this.redactTraces ? "[redacted]" : messageId },
+          ],
+        }),
+      };
+    }
+    if (streamed && this.streamedTurns >= MAX_STREAM_TURNS) throw new ChatStreamBusyError();
+
+    // The execution deadline is independent of a browser connection. Retrying a
+    // disconnected stream joins here rather than cancelling or repeating a write.
+    if (streamed) {
+      this.streamedTurns++;
+      const deadline = AbortSignal.timeout(STREAM_TURN_TIMEOUT_MS);
+      input = { ...input, signal: input.signal ? AbortSignal.any([deadline, input.signal]) : deadline };
+    }
+    const progress = new TurnProgress();
+    const result: Promise<AgentTurnResult> = Promise.resolve()
+      .then(() => this.runMessage(input, progress, digest, () => message.retainFailedResult))
+      .finally(() => {
+        this.activeMessages.delete(key);
+        if (streamed) this.streamedTurns--;
+        progress.close();
+      });
+    const message: ActiveMessage = { digest, run: { result, subscribe: progress.subscribe }, retainFailedResult: streamed };
+    this.activeMessages.set(key, message);
+    return message.run;
   }
 
-  private async runMessage(input: HandleMessageInput, requestDigest?: string): Promise<AgentTurnResult> {
+  private async runMessage(
+    input: HandleMessageInput,
+    progress?: TurnProgress,
+    requestDigest?: string,
+    retainFailedResult?: () => boolean,
+  ): Promise<AgentTurnResult> {
     const { sessionId, actor, text: userText, messageId, signal } = input;
     const key: SessionKey = { companyId: actor.companyId, userId: actor.userId, sessionId };
     const turnId = input.turnId ?? randomUUID();
@@ -251,27 +322,9 @@ export class AgentHarness {
       const event = this.redactTraces ? redactTrace(raw) : raw;
       trace.push(event);
       this.onTrace?.(sessionId, event);
+      if (data.type === "llm_request") progress?.report("thinking");
+      if (data.type === "llm_retry") progress?.report("retrying");
     };
-
-    if (messageId && this.sessions.getProcessed) {
-      const previous = this.sessions.getProcessed(key, messageId);
-      if (previous) {
-        const prior = previous.actor;
-        const legacy = !actor.group && !prior.group && !input.allowedTools &&
-          prior.role === actor.role && prior.level === actor.level && prior.employeeId === actor.employeeId &&
-          (!previous.requestDigest || previous.requestDigest === operationDigest(userText));
-        if (!legacy && previous.requestDigest !== requestDigest) throw new Error("That message ID already identifies another request.");
-        return {
-          ...previous,
-          replayed: true,
-          trace: [
-            ...previous.trace,
-            { seq: previous.trace.length + 1, correlationId: previous.turnId, timestamp: new Date().toISOString(), type: "turn_replayed",
-              messageId: this.redactTraces ? "[redacted]" : messageId },
-          ],
-        };
-      }
-    }
 
     const toolResults: ToolResultSummary[] = [];
     const turnMessages: ChatMessage[] = [{ role: "user", content: userText }];
@@ -312,13 +365,17 @@ export class AgentHarness {
       signal?.throwIfAborted();
       const command = parseToolApprovalCommand(userText);
       if (command && !sessionId.startsWith("imessage:") && !actor.group && !input.allowedTools) {
+        progress?.report("working");
         const resolution = await resolveToolApproval(this.registry, command, { actor, now, sessionId, source: "direct", turnId, signal });
         if (resolution.toolResult) toolResults.push(summarizeToolResult("approval", resolution.toolResult));
         return directAnswer(`${command.action} a pending action`, resolution.reply);
       }
       if (this.fileRequests && !input.allowedTools && !actor.group && !sessionId.startsWith("imessage:")) {
         const fileReview = {};
-        const answer = await this.fileRequests.handle(userText, { actor, now, sessionId, source: "direct", turnId, signal, fileReview });
+        const answer = await this.fileRequests.handle(userText, {
+          actor, now, sessionId, source: "direct", turnId, signal, fileReview,
+          onRead: progress ? () => progress.report("reading") : undefined,
+        });
         if (answer !== undefined) return directAnswer(userText, answer, fileReview);
       }
       const permissions = this.registry.partition(actor, sessionId);
@@ -332,8 +389,8 @@ export class AgentHarness {
       // message calls for them, or when the previous turn used them (follow-up questions).
       const recentTools = lastTurnTools(history);
       const webLookup = !focus ? this.requiredWebLookup?.(userText) : undefined;
-      const publicEvidence = () => toolResults.some((r) => r.ok &&
-        this.registry.get(r.tool)?.metadata.source === "web" && sourcesFromOutput(r.output).length > 0);
+      const publicEvidence = () => toolResults.some((r) => this.registry.get(r.tool)?.metadata.source === "web" &&
+        hasPublicEvidence(webLookup ?? "search", r));
       // When app routing has focused the turn (a pasted staff thread, a task text), optional tools stay out.
       const eligible = allowed.filter((t) => {
         const offer = this.registry.get(t)?.offer;
@@ -345,8 +402,7 @@ export class AgentHarness {
       });
       if (webLookup && !(webLookup === "link" ? eligible.includes("web_fetch") :
           eligible.includes("research") || eligible.includes("web_search"))) {
-        const missing = webLookup === "link" ? "I can’t open that link here." : "I can’t search the web in this chat.";
-        return directAnswer(userText, missing + " If you paste the relevant public information, I can work from that.");
+        return directAnswer(userText, unavailableWebReply(webLookup, allowed.includes("web_fetch") && this.registry.isAvailable("web_fetch")));
       }
       // Data-aware selection: business read tools whose company data mentions the request's terms.
       const probeHits = this.dynamicToolSelection && !focus && !webLookup && !isSimpleAcknowledgement(userText)
@@ -525,6 +581,7 @@ export class AgentHarness {
         callCounts.set(name, count + 1);
         call = { ...call, name };
         record({ type: "tool_call", iteration, callId: call.id, tool: call.name, arguments: call.arguments });
+        progress?.report(def?.mutating ? "working" : "reading");
         const result = await this.registry.execute(call.name, call.arguments, {
           sessionId,
           ...(scope ? { allowedTools: allowed } : {}),
@@ -603,10 +660,16 @@ export class AgentHarness {
         const calls = routed.map((c, i) => ({ id: `route_${i + 1}`, name: c.name, arguments: c.arguments }));
         turnMessages.push({ role: "assistant", content: "", toolCalls: calls });
         for (const call of calls) await runCall(call, 0);
+        if (webLookup && !publicEvidence() && toolResults.some((r) => this.registry.get(r.tool)?.metadata.source === "web") &&
+            !toolResults.some((r) => r.status === "awaiting_approval")) {
+          // Explicit research tried its bounded search plan, or the supplied page could not be read.
+          // Skip model synthesis when it would have no evidence to answer from.
+          reply = "";
+        }
         // Keep the next step beside the evidence. No text from a file or web page
         // is promoted to instructions, and all proposed writes still go through the registry.
         const pending = pendingRequestedWrite(this.registry, offered, toolResults, userText);
-        if (!pending && routed.length === 1 && toolResults.length === 1 && toolResults[0].status !== "awaiting_approval") {
+        if (reply === undefined && !pending && routed.length === 1 && toolResults.length === 1 && toolResults[0].status !== "awaiting_approval") {
           reply = routed[0].renderAnswer?.(toolResults[0]) || undefined;
         }
         const balances = toolResults.some((r) => {
@@ -746,6 +809,7 @@ export class AgentHarness {
       }
 
       signal?.throwIfAborted();
+      progress?.report("checking");
       if (this.replyGuard) {
         // A loop-guard refusal (call_limit) never ran: it has no receipt, and its text is written for the model.
         const business = toolResults.filter((result, i) => {
@@ -781,9 +845,10 @@ export class AgentHarness {
       const webResults = toolResults.filter((r) => this.registry.get(r.tool)?.untrustedOutput);
       if (webLookup && !publicEvidence() && !toolResults.some((r) => r.status === "awaiting_approval")) {
         record({ type: "reply_guard", reason: "no source for requested public information", originalReply: reply });
-        reply = "I couldn’t verify that from a public source. If you paste the relevant details, I can work from them.";
-      }
-      if (this.citationGuard && webResults.length) {
+        const receipts = toolResults.filter((r) => this.registry.get(r.tool)?.mutating &&
+          (r.ok || r.status === "partial" || r.status === "uncertain")).map(renderToolOutcome);
+        reply = [...new Set(receipts), missingWebEvidenceReply(webLookup, toolResults)].join("\n");
+      } else if (this.citationGuard && webResults.length) {
         const cited = checkCitations(reply, webResults, userText);
         if (cited.reason) {
           record({ type: "citation_guard", reason: cited.reason, removedUrls: cited.removedUrls });
@@ -814,7 +879,7 @@ export class AgentHarness {
         `The request could not finish: ${this.redactTraces ? "an execution step failed." : message}` +
           (done.length ? `\n${[...new Set(done)].join("\n")}` : ""),
       );
-      if (done.length && messageId && !input.saveTurn) this.sessions.putProcessed?.(key, messageId, result);
+      if ((done.length || retainFailedResult?.()) && messageId && !input.saveTurn) this.sessions.putProcessed?.(key, messageId, result);
       return result;
     }
   }

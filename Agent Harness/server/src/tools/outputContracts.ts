@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { companyProfileSchema } from "../contracts/schemas";
 import { scheduleResultSchema } from "../contracts/schedulingSchemas";
+import { RESEARCH_OUTCOMES } from "../external/types";
 import { intakeResultSchema } from "../scheduling/intake/service";
 
 const string = z.string();
@@ -38,7 +39,8 @@ export const serviceOutputs: Readonly<Record<string, z.ZodType>> = {
   web_search: z.looseObject({ query: string, provider: string, results: z.array(page.extend({ n: z.number(), snippet: string })) }),
   web_fetch: z.looseObject({ url: z.url(), finalUrl: z.url(), title: string, text: string, truncated: z.boolean(), warnings: strings }),
   research: z.object({
-    question: string, queries: strings, sources: z.array(page.extend({ id: z.number(), site: string, read: z.boolean() })),
+    question: string, outcome: z.enum(RESEARCH_OUTCOMES), queries: strings,
+    sources: z.array(page.extend({ id: z.number(), site: string, read: z.boolean() })),
     findings: z.array(z.object({ sourceId: z.number(), text: string })), notes: strings,
     stats: z.object({ searches: z.number(), pagesFetched: z.number(), cacheHits: z.number(),
       chars: z.number(), durationMs: z.number(), externalCalls: z.number() }),

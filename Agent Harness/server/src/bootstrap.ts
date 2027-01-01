@@ -14,6 +14,7 @@ import { PermissionPolicy, SqliteApprovalStore, parseCompanyPolicies } from "./h
 import { SqliteExecutionLedger } from "./harness/executionLedger";
 import { redactTrace } from "./harness/traceRedaction";
 import type { AgentTurnResult, LLMClient, SessionKey, TraceEvent } from "./harness/types";
+import type { RunningAgentTurn } from "./harness/turnProgress";
 import { createLLM } from "./llm/createLLM";
 import { openDatabase, type DB } from "./local/db";
 import { LocalDirectory } from "./local/localDirectory";
@@ -92,6 +93,8 @@ export interface Runtime {
   local?: { directory: LocalDirectory; profiles: SqliteCompanyProfileService };
   /** The single entry point for any interaction channel (HTTP playground, Photon, tests). */
   chat(req: ChatRequest): Promise<AgentTurnResult>;
+  /** Starts or joins the same playground turn after the HTTP adapter resolves the testing identity. */
+  streamChat(actor: Actor, req: Omit<ChatRequest, "userId"> & { messageId: string }): RunningAgentTurn;
   resetChat(userId: string, sessionId: string): Promise<void>;
   /** Resolve a user to their trusted identity or throw UnknownUserError. */
   resolveActor(userId: string): Promise<Actor>;
@@ -323,6 +326,29 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     return actor;
   };
 
+  function startChat(actor: Actor, req: Omit<ChatRequest, "userId">, streamed = false): RunningAgentTurn {
+    const run = harness.startMessage({ sessionId: req.sessionId, actor, text: req.message, messageId: req.messageId }, streamed);
+    return {
+      ...run,
+      result: run.result.then((result) => {
+        // Playground chats are remembered too (as a DM with the assistant), so facts said there carry over.
+        if (memory && !result.replayed && !result.fileReview && !/^(?:approve|cancel)\s+[a-f\d]{32}$/i.test(req.message.trim())) {
+          memory.recordExchange({
+            actor,
+            channel: "playground",
+            conversationId: `playground:${req.sessionId}`,
+            chatType: "dm",
+            messageId: req.messageId ?? result.turnId,
+            text: req.message,
+            sentAt: clock().toISOString(),
+            reply: result.failed ? null : result.reply,
+          });
+        }
+        return result;
+      }),
+    };
+  }
+
   return {
     config,
     db,
@@ -359,22 +385,9 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     }),
     async chat(req) {
       const actor = await resolveActor(req.userId);
-      const result = await harness.handleMessage({ sessionId: req.sessionId, actor, text: req.message, messageId: req.messageId });
-      // Playground chats are remembered too (as a DM with the assistant), so facts said there carry over.
-      if (memory && !result.replayed && !result.fileReview && !/^(?:approve|cancel)\s+[a-f\d]{32}$/i.test(req.message.trim())) {
-        memory.recordExchange({
-          actor,
-          channel: "playground",
-          conversationId: `playground:${req.sessionId}`,
-          chatType: "dm",
-          messageId: req.messageId ?? result.turnId,
-          text: req.message,
-          sentAt: clock().toISOString(),
-          reply: result.failed ? null : result.reply,
-        });
-      }
-      return result;
+      return startChat(actor, req).result;
     },
+    streamChat: (actor, req) => startChat(actor, req, true),
     async resetChat(userId, sessionId) {
       const actor = await resolveActor(userId);
       const key: SessionKey = { companyId: actor.companyId, userId: actor.userId, sessionId };

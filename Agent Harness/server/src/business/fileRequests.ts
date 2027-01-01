@@ -19,7 +19,7 @@ import { urlsIn } from "../harness/citationGuard";
 import { answerSpreadsheet, isSpreadsheet, isSpreadsheetRead } from "./sheetAnswers";
 
 type Evidence = { location: string; excerpt: string };
-type ReviewContext = ToolContext & { fileReview?: AgentTurnResult["fileReview"] };
+type ReviewContext = ToolContext & { fileReview?: AgentTurnResult["fileReview"]; onRead?: () => void };
 const ASK_TASKS = /^(?:(?:please|can you|could you|would you)\s+)*(?:(?:extract|pull out|find|suggest|propose|list|make|create|assign|show me|what are|what is)\s+(?:(?:a|an|the|some|any|my|these) )?(?:action items?|to-?dos?|tasks?)\b|(?:turn|convert|make)\b.{1,160}\binto (?:an? )?(?:action items?|to-?dos?|tasks?)\b|(?:action items?|tasks?)\s+(?:from|in)\b)/i;
 const REF = /\b(?:(?:this|that|the uploaded|the latest|my latest|the attached|my uploaded) (?:file|document|pdf|photo|image|scan|deck|presentation|screenshot|attachment|invoice|bill|spreadsheet|sheet|workbook|csv|xlsx)|the (?:file|document|attachment|spreadsheet|workbook))\b/i;
 const DATA_FOLLOWUP = /\b(?:how (?:much|many)|amounts?|totals?|revenue|sales|payment|transaction|most|least|average|units?|missing|blank|rows?|columns?|tabs?|worksheets?|count|compare|group|rank)\b/i;
@@ -164,13 +164,17 @@ export class FileRequests {
     if (review && (!registry.isAllowed("create_ticket", actor, sessionId) || !registry.isAvailable("create_ticket"))) {
       return "I can't create tasks here. Nothing was saved.";
     }
-    if (pasted && !attached) return this.propose([{ location: "Pasted message", excerpt: neutralizeInstructions(pasted).text }], ctx);
+    if (pasted && !attached) {
+      ctx.onRead?.();
+      return this.propose([{ location: "Pasted message", excerpt: neutralizeInstructions(pasted).text }], ctx);
+    }
     if (!registry.allowsWithoutApproval("file_read", actor, sessionId) || !registry.isAvailable("file_read")) {
       return "I can't read company files here.";
     }
     const ref = attached ?? followup ?? this.pick(text, ctx, typeof pageFollowup === "string" ? pageFollowup : undefined);
     if (!ref) return review ? "Which file? Include a unique file name, attach it here or paste the notes after “Propose tasks from this message:”. No tasks were created." :
       "Which file? Include its unique file name or attach it here.";
+    ctx.onRead?.();
     const page = Number(PAGE.exec(text)?.[1]) || undefined;
     const source = ref.name;
     if (!review && isSpreadsheet(ref)) {

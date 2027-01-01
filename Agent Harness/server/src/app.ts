@@ -12,6 +12,7 @@ import express, { type NextFunction, type Request, type Response } from "express
 import { z } from "zod";
 import { UnknownUserError, type Runtime } from "./bootstrap";
 import { canReadArtifacts, sendArtifact } from "./adapters/http/businessArtifacts";
+import { createChatStream } from "./adapters/http/chatStream";
 import { telegramUploads } from "./adapters/http/telegramUploads";
 import { MAX_ARTIFACT_BYTES } from "./business/workspace";
 import type { Actor } from "./contracts";
@@ -28,6 +29,7 @@ import { imessageInboundSchema } from "./channels/imessageGateway";
 import { ChannelBusyError } from "./channels/receipts";
 import { parseToolApprovalCommand, resolveToolApproval } from "./harness/approvalCommands";
 import type { ToolExecutionResult } from "./harness/types";
+import { PHOTON_MANAGER_CHANNEL } from "./memory/extract";
 
 const chatBody = z.object({
   userId: z.string().min(1).max(100),
@@ -36,6 +38,13 @@ const chatBody = z.object({
     .refine((text) => text.length <= INLINE_CHAT_CHARS || looksLikeThread(text),
       "Long chat messages must be staff threads with lines labeled by speaker."),
   messageId: z.string().min(1).max(200).optional(),
+});
+const streamChatBody = chatBody.extend({
+  messageId: z.string().min(1).max(200),
+  sessionId: chatBody.shape.sessionId.refine(
+    (id) => id !== PHOTON_MANAGER_CHANNEL && !id.startsWith("imessage:"),
+    "Choose a playground session.",
+  ),
 });
 
 const newCompanyBody = z.object({
@@ -184,6 +193,17 @@ export function createApp(rt: Runtime) {
     }
     const result = await rt.chat(body.data);
     res.status(result.failed ? 502 : 200).json(result);
+  });
+
+  const streamChat = createChatStream(rt);
+  app.post("/api/chat/stream", async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    const body = streamChatBody.safeParse(req.body);
+    if (!body.success) {
+      res.status(400).json({ error: body.error.issues.map((issue) => issue.message).join(". ") });
+      return;
+    }
+    await streamChat(body.data, res);
   });
 
   app.post("/api/chat/reset", async (req, res) => {

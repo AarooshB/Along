@@ -2,19 +2,25 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { config } from "../src/config";
 import { FixtureSearchProvider } from "../src/external/providers";
 import { CRUNCH_WEB_CORPUS, CRUNCH_WEB_PAGES, fixtureFetch, fixtureLookup } from "../src/external/fixtures/crunchTutorWeb";
+import { WebError } from "../src/external/types";
 import { callTools, MockLLMClient, say, type ScriptStep } from "../src/llm/mockLlmClient";
 import { requiredWebLookup, routeExternal } from "../src/tools/externalRouting";
-import { testRuntime, type TestRuntime, USERS } from "./helpers";
+import { testConfig, testRuntime, type TestRuntime, USERS } from "./helpers";
 
 let rt: TestRuntime;
 afterEach(() => rt?.db.close());
-async function start(steps: ScriptStep[], mode: "off" | "empty" | "denied" | "fixture") {
+async function start(steps: ScriptStep[], mode: "off" | "empty" | "denied" | "fixture" | "unavailable", routing = true) {
   const llm = new MockLLMClient(steps);
   const search = new FixtureSearchProvider(mode === "empty" ? [] : CRUNCH_WEB_CORPUS);
+  const provider = mode === "unavailable" ? {
+    name: "unavailable-fixture",
+    async search() { throw new WebError("network", "PRIVATE_SEARCH_PROVIDER_ERROR"); },
+  } : search;
   rt = testRuntime(llm, {
     config: { business: { ...config.business, enabled: true, email: "mock", browser: "off",
-      companyPolicies: mode === "denied" ? JSON.stringify({ "crunch-tutor": { deniedTools: ["research", "web_search", "web_fetch"] } }) : undefined } },
-    external: mode === "off" ? {} : { forceWeb: true, searchProvider: search, lookup: fixtureLookup, fetchImpl: fixtureFetch(CRUNCH_WEB_PAGES) },
+      companyPolicies: mode === "denied" ? JSON.stringify({ "crunch-tutor": { deniedTools: ["research", "web_search", "web_fetch"] } }) : undefined },
+      external: { ...testConfig().external, routing } },
+    external: mode === "off" ? {} : { forceWeb: true, searchProvider: provider, lookup: fixtureLookup, fetchImpl: fixtureFetch(CRUNCH_WEB_PAGES) },
   });
   const actor = await rt.resolveActor(USERS.crunchManager);
   const turn = (text: string) => rt.harness.handleMessage({ actor, sessionId: "public-research", messageId: "message-1", text });
@@ -44,15 +50,42 @@ describe("research-dependent work", () => {
 
   it("blocks a fabricated write when the search returned no sources", async () => {
     const { turn, search, privateLookups, documents } = await start([
+      callTools(["research", { question: "Look up exam dates for spring" }]),
       callTools(["create_document", { title: "Spring dates", format: "pdf", sections: [{ content: "March 4" }] }]),
       say("I saved a PDF with the March 4 test date."),
-    ], "empty");
+    ], "empty", false);
     const result = await turn("Look up exam dates for spring and make a PDF");
     expect(search.calls).toBeGreaterThan(0);
     expect(result.toolResults.some((r) => r.tool === "create_document" && r.ok)).toBe(false);
     expect(result.reply).toMatch(/couldn’t verify/i);
+    expect(result.reply).toContain("more specific name, location, or date");
     expect(result.reply).not.toMatch(/March 4|saved/i);
     for (const fn of [...privateLookups, documents]) expect(fn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["empty", "empty", "no relevant results", "more specific name"],
+    ["unavailable", "unavailable", "web search didn’t finish", "Try again in a moment"],
+  ] as const)("explains a pre-routed %s search and offers a next step without calling the model", async (mode, outcome, reason, nextStep) => {
+    const { turn, llm, documents } = await start([], mode);
+    const result = await turn("Look up SAT test dates for spring and make a one page PDF");
+    expect(result.failed).toBe(false);
+    expect(result.toolResults[0]).toMatchObject({ tool: "research", output: { outcome } });
+    expect(result.reply).toContain(reason);
+    expect(result.reply).toContain(nextStep);
+    expect(result.reply).not.toMatch(/Sources:|PRIVATE_SEARCH_PROVIDER_ERROR/);
+    expect(llm.callCount).toBe(0);
+    expect(documents).not.toHaveBeenCalled();
+  });
+
+  it("offers a new link or pasted content when a supplied page could not be read", async () => {
+    const { turn, llm } = await start([], "fixture");
+    const result = await turn("Read and summarize https://lessonloop.example/does-not-exist");
+    expect(result.toolResults[0]).toMatchObject({ tool: "web_fetch", ok: false });
+    expect(result.reply).toContain("I couldn’t read that page.");
+    expect(result.reply).toContain("another public link or paste");
+    expect(result.reply).not.toContain("Sources:");
+    expect(llm.callCount).toBe(0);
   });
 
   it.each([

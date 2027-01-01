@@ -2,7 +2,7 @@
 import { readText } from "./factContext";
 import type { Channel } from "./outbox";
 
-type Topic = "general" | "automation" | "briefing" | "reminders" | "alerts" | "files" | "receipts" | "team" | "shift" | "approvals";
+type Topic = "general" | "automation" | "briefing" | "reminders" | "alerts" | "files" | "receipts" | "team" | "receive_messages" | "shift" | "approvals";
 const HELP_TOPICS: [Topic, RegExp][] = [
   ["general", /^(?:help|what can you (?:do|help(?: me)? with)|what can i ask you(?: about| to do)?|how do i use (?:along|this bot|you)|what are your capabilities)$/],
   ["automation", /^(?:what can (?:i automate|you automate(?: for me)?)|how can i automate (?:my work|routine checks)|help with automation)$/],
@@ -12,6 +12,7 @@ const HELP_TOPICS: [Topic, RegExp][] = [
   ["files", /^(?:help with (?:business )?(?:files|uploads|documents)|what can (?:i|you) do with (?:business )?(?:files|uploads|documents)|how (?:do|can) i (?:upload|send|read|ask about) (?:an? |my )?(?:files?|documents?|pdfs?|photos?))$/],
   ["receipts", /^(?:help with (?:receipts?|invoices?|bills?)(?: and (?:receipts?|invoices?|bills?))?|how can you help(?: me)? with (?:receipts?|invoices?|bills?)(?: and (?:receipts?|invoices?|bills?))?)$/],
   ["team", /^(?:help with team follow[- ]?ups|how can you help(?: me)? follow up with (?:my|the|our) team|how (?:do|can) i (?:follow up with (?:my|the|our) team|ask a teammate a question|message a teammate))$/],
+  ["receive_messages", /^(?:how (?:do|can) i (?:get|receive|read|see|check) (?:(?:my|waiting|team) (?:messages|replies)|(?:messages|replies) from (?:my |our |the )?(?:coworkers|co-workers|teammates|team))|how (?:do|can) (?:my |our |the )?(?:coworkers|co-workers|teammates|team) (?:send me (?:a message|messages)|message me)(?: (?:here|through along))?|how (?:are|do) (?:team|staff) messages (?:delivered|reach me))$/],
   ["shift", /^(?:help with (?:my )?shifts?|how (?:do|can) i (?:see|find|check|look up) (?:my (?:next )?shifts?|(?:when|whether) i (?:work|am scheduled)))$/],
   ["approvals", /^(?:help with (?:reviewing )?approvals|which things need my approval|what (?:types?|kinds?) of (?:actions|requests|changes) (?:need|require) (?:my )?approval|how (?:do|can) i (?:approve|review) (?:a proposal|proposals))$/],
 ];
@@ -131,6 +132,15 @@ export function staffHelp(topic: Topic, c: StaffHelpCapabilities): string {
         c.channel === "imessage" && c.replyOnly && "On this reply-only iMessage line, the teammate sees the question the next time they DM Along.",
         c.channel === "telegram" && "Teammates need a linked account and must DM /start to opt in to messages.",
         workInbox && "Text “my work inbox” for questions you’ve sent and those that need your reply.",
+      );
+    case "receive_messages":
+      if (!c.messages || !c.linkedStaff) return "Ask your manager to check whether your account is linked for team messages.";
+      return lines(
+        c.replyOnly ? "Messages from linked teammates wait for your next DM to Along."
+          : "Messages from linked teammates can arrive in this private chat.",
+        !c.replyOnly && c.channel === "telegram" && delivery(c),
+        "If more messages are waiting, text “next messages”. For answers to questions you asked, text “any replies?”.",
+        workInbox && "Text “my work inbox” to see which questions need your reply and which are waiting for an answer.",
       );
     case "shift":
       return c.scheduleRead ? "Text “when do I work?” to check the latest saved schedule, or “am I working Friday?” for a specific day."

@@ -197,12 +197,36 @@ describe("Staff usage help", () => {
     expect(llm.callCount).toBe(0);
   });
 
+  it.each([
+    ["imessage", /wait for your next DM/],
+    ["telegram", /DM \/start.*\/stop/],
+    ["whatsapp", /arrive in this private chat/],
+  ] as const)("explains how to receive messages on %s without opening the inbox", async (channel, delivery) => {
+    const { send, owner, llm, interpret } = fixture({ channel });
+    const reply = await send("How can I get messages from my coworkers?", owner);
+    expect(reply.reply).toMatch(delivery);
+    expect(reply.reply).toMatch(/next messages.*any replies.*my work inbox/s);
+    expect(reply.reply).not.toMatch(/message_person|ask Maya/);
+    expect(reply.outbound).toBeUndefined();
+    expect(interpret).not.toHaveBeenCalled();
+    expect(llm.callCount).toBe(0);
+    expect(rt.db.prepare("SELECT id FROM outbox UNION ALL SELECT id FROM pending_relays").all()).toEqual([]);
+  });
+
+  it("recognizes other standalone receiving-help questions", () => {
+    for (const text of ["How do I receive messages from my team?", "How can my teammates send me a message here?", "How do I check my messages?"]) {
+      expect(staffHelpTopic(text), text).toBe("receive_messages");
+    }
+  });
+
   it("leaves quoted help, mixed requests and actual work commands to their own handlers", () => {
     for (const text of [
       "Remind me tomorrow at 9am to help with invoices", "“Help with reminders”", "Help with reminders\nMark #7 done",
       "How can you help with receipts and bills and send them to Maya?", "Help me pay invoice #18", "When do I work?",
       "What can you do about a broken shelf?", "List files", "Which tasks are you watching for me?",
       "Approve the briefing", "What needs my approval?",
+      "Get my coworkers' messages", "Any replies?", "My work inbox", "Next messages", "Did Maya get my message?",
+      "How do I get messages from my coworkers and tell Maya I’m off?", "How can I get Maya’s message about Friday?",
     ]) expect(staffHelpTopic(text), text).toBeUndefined();
   });
 });

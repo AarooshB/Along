@@ -238,6 +238,67 @@ test("Telegram group, topic, asynchronous reminder, lost receipt and private app
   assert.equal(log.some((line) => /Nina|Friday|Alex|Maya|checkout/i.test(line)), false);
 });
 
+test("Telegram task alerts respect a pause that ended before the next poll", { timeout: 15_000 }, async (t) => {
+  const f = await fixture(t, "telegram", "tg:411=crunch-manager");
+  const inbox = f.store.telegramInbox(), updates = [], sent = [];
+  const contacts = new Map([["411", "crunch-manager"]]);
+  let seq = 0, polling = false;
+  const provider = new TelegramMessagingProvider({
+    connect: async () => ({ id: "123", username: "alongshop_bot", seesGroups: true, connectedAt: Date.parse(f.timestamp()) }),
+    updates: async (_offset, signal) => {
+      while (!updates.length) await wait(5, undefined, { signal });
+      return updates.splice(0);
+    },
+    send: async (target, text, _signal, permitted) => {
+      assert.notEqual(permitted?.(), false);
+      sent.push({ target, text });
+      return { id: String(800 + sent.length), date: f.timestamp() };
+    },
+  }, inbox, { contacts, groupIds: new Set(), wakeWord: "along", outboxEveryMs: 10,
+    outbox: {
+      claimOutbox: (signal, channel) => polling ? f.relay.claimOutbox(signal, channel) : Promise.resolve([]),
+      reportOutbox: f.relay.reportOutbox.bind(f.relay),
+    },
+  }, () => {});
+  provider.onMessage(item => f.engine.receive(item));
+  const run = provider.start(f.controller.signal);
+  f.cleanup.push(() => run);
+  const dm = async (text) => {
+    const id = ++seq;
+    updates.push({ update_id: id, message: { from: { id: 411, is_bot: false }, chat: { type: "private", id: 411 },
+      message_id: id, date: Date.parse(f.timestamp()) / 1000, text } });
+    await f.until(() => inbox.offset() > id && inbox.unfinished().length === 0, "DM did not finish");
+    await f.engine.drain();
+  };
+  const actor = await f.rt.resolveActor("crunch-manager");
+  const ctx = f.rt.serviceContext(actor);
+  const tasks = f.rt.services.tickets;
+  const create = async title => (await tasks.createTicket(ctx, { title, assignee: "Alex Morgan", assigneeEmployeeId: actor.employeeId })).ticket;
+  const first = await create("Review the logs"), second = await create("Close the front desk");
+  const notifications = () => sent.filter(item => item.text.startsWith("Task alert "));
+  await dm("/start");
+  await dm(`Let me know when task #${first.id} is done`);
+  assert.match(sent.at(-1).text, /^Alert 1 is set/);
+  await dm(`Let me know when task #${second.id} is done`);
+  assert.match(sent.at(-1).text, /^Alert 2 is set/);
+  await dm("/stop");
+  f.advance(1);
+  await tasks.updateTicket(ctx, { ticketId: first.id, status: "done" });
+  f.advance(1);
+  await dm("/start");
+  await tasks.updateTicket(ctx, { ticketId: first.id, title: "Logs reviewed" });
+  polling = true;
+  await f.until(() => f.statuses()[0] === "failed", "paused alert was not skipped");
+  assert.deepEqual(notifications(), []);
+  f.advance(1);
+  await tasks.updateTicket(ctx, { ticketId: second.id, status: "done" });
+  await f.until(() => f.statuses()[1] === "sent", "new event after resuming did not reach the requester");
+  const [delivered, ...rest] = notifications();
+  assert.equal(delivered.target.chatId, "411");
+  assert.equal(delivered.text, `Task alert 2 · Task #${second.id} is done.`);
+  assert.deepEqual(rest, []);
+});
+
 test("Telegram manager files, caption questions and approved proposals survive redelivery in the original DM topic",
   { timeout: 15_000 }, async (t) => {
     const f = await fixture(t, "telegram", "tg:411=crunch-manager,tg:422=crunch-employee,tg:433=cafe-manager");

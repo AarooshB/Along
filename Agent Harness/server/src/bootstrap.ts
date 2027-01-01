@@ -41,6 +41,7 @@ import { OutboxStore } from "./channels/outbox";
 import { Reminders } from "./reminders/service";
 import { WorkBriefings } from "./reminders/briefing";
 import { SourceChecks } from "./reminders/sources";
+import { TaskAlerts } from "./reminders/taskAlerts";
 import { PeopleMessenger } from "./channels/messenger";
 import { RequestStore } from "./channels/requests";
 import { TelegramTeam } from "./channels/telegramTeam";
@@ -234,10 +235,17 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
       companyId, actor: { userId: "system", role: "manager" },
     }))?.timezone ?? "",
   });
+  const outbox = new OutboxStore(db, clock);
+  const replyOnly = config.imessage.relay !== "instant";
   const reminders = !overrides.managerOnly
     ? new Reminders({
-        outbox: new OutboxStore(db, clock), messenger, clock, timezoneOf, replyOnly: config.imessage.relay !== "instant",
+        outbox, messenger, clock, timezoneOf, replyOnly,
         identities, bookings,
+        taskAlerts: new TaskAlerts({
+          db, outbox, clock, replyOnly, messenger, identities, registry,
+          localTickets: services.tickets === local.services.tickets,
+          tickets: services.tickets, companyProfile: services.companyProfile,
+        }),
         briefings: new WorkBriefings({
           registry, messenger, clock, tickets: services.tickets, bookings,
           sources: new SourceChecks({ registry, clock, employees: services.employees, business }),

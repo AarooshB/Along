@@ -235,7 +235,7 @@ export class ImessageGateway {
       for (const [i, o] of (outcome.outbound ?? []).entries()) await this.noteSent(o.toPhone, o.text, `${msg.messageId}:${i}`);
     }
     const consumeDue = await this.opts.reminders?.prepareReply(actor, msg.channel,
-      msg.chatType === "group" ? { conversationId: msg.conversationId } : { employeeId: actor.employeeId }, handle);
+      msg.chatType === "group" ? { conversationId: msg.conversationId } : { employeeId: actor.employeeId }, handle, sessionFor(msg));
     let memoryReply = outcome.reply;
     // A provider retry replays even a failed answer. A person trying again sends a new message ID.
     this.opts.db.transaction(() => {
@@ -313,7 +313,7 @@ export class ImessageGateway {
 
   async outboxResult(id: number, result: SendReport, receipt?: ClaimReceipt): Promise<void> {
     const item = this.opts.db.transaction(() => this.opts.reminders?.settle(id, result, receipt)).immediate();
-    if (!item || item.status !== "sent" || item.repeat?.check) return;
+    if (!item || item.status !== "sent" || item.repeat?.check || item.kind === "task_alert") return;
     if (item.conversationId) {
       this.opts.memory?.transcript.record(item.companyId, {
         channel: item.channel, conversationId: item.conversationId, messageId: `sent:outbox:${item.id}`,
@@ -357,6 +357,8 @@ export class ImessageGateway {
     const room = msg.chatType === "group" ? this.groupRouting.read(msg.text) : undefined;
     const addressed = !room || room.addressed;
     const text = room?.text ?? msg.text;
+    const alert = await this.opts.reminders?.taskAlert({ ...msg, actor, handle, text, sessionId: sessionFor(msg) });
+    if (alert !== undefined) return { reply: alert, route: "briefing", sender };
     if (!room && msg.channel === "telegram" && /^(?:(?:please |can you )?(?:show|list|name|tell me) (?:me )?(?:all )?(?:(?:my|our|the|current) )*(?:staff|team|employees|team members|roster)|who(?:['’]s| is| are|s) (?:on |in )?(?:my|our|the) (?:team|staff|employees|roster)|how many (?:staff|employees|people|team members|workers)(?: (?:do (?:we|i) (?:currently )?have|are there|are (?:in|on) (?:our|my|the) team|work (?:here|for me|at crunch tutor)|does (?:my company|our company|crunch tutor) have|are (?:in|at) (?:my company|our company|crunch tutor)))?(?: in total| right now| currently| at the moment)?|(?:what(?:['’]s| is) )?(?:our |my |the )?(?:team size|headcount|employee count))[?.! ]*$/i.test(text)) {
       const team = await this.opts.messenger.team(actor);
       const names = team.map(p => p.fullName).join(", ");

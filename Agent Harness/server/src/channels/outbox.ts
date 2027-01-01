@@ -9,7 +9,7 @@ import type { DB } from "../local/db";
 import { nextOccurrence, type ReminderRepeat } from "../reminders/repeat";
 
 export type Channel = "imessage" | "whatsapp" | "telegram";
-export type OutboxKind = "reminder" | "relay" | "question" | "answer" | "notice" | "manager_review";
+export type OutboxKind = "reminder" | "relay" | "question" | "answer" | "notice" | "manager_review" | "task_alert";
 export interface ClaimReceipt {
   attempt?: number;
   deliveryId?: string;
@@ -111,7 +111,7 @@ export class OutboxStore {
     // Reclaims require an upgraded listener that reports its attempt number.
     const rows = this.db.prepare(`UPDATE outbox SET status = 'sending', claimed_at = ?, attempts = attempts + 1
       ${legacyWhatsapp ? ", delivery_id = NULL" : ""} WHERE id IN (
-        SELECT id FROM outbox WHERE channel = ? ${legacyWhatsapp ? "AND attempts = 0" : ""}
+        SELECT id FROM outbox WHERE channel = ? ${legacyWhatsapp ? "AND attempts = 0 AND kind <> 'task_alert'" : ""}
         AND ((status = 'scheduled' AND send_at <= ? AND (retry_at IS NULL OR retry_at <= ?)) OR (status = 'sending' AND claimed_at <= ?))
         ORDER BY send_at, id LIMIT ?) RETURNING *`)
       .all(now.toISOString(), channel, now.toISOString(), now.toISOString(), new Date(now.getTime() - LEASE_MS).toISOString(), limit) as Row[];
@@ -218,9 +218,9 @@ export class OutboxStore {
   }
 
   /** A derived notification lost its subject before this claim could return to the listener. */
-  cancelClaim(item: OutboxItem): void {
-    this.db.prepare(`UPDATE outbox SET status = 'cancelled', settled_at = ?
+  cancelClaim(item: OutboxItem): boolean {
+    return !!this.db.prepare(`UPDATE outbox SET status = 'cancelled', settled_at = ?
       WHERE company_id = ? AND id = ? AND status = 'sending' AND attempts = ?`)
-      .run(this.clock().toISOString(), item.companyId, item.id, item.attempts);
+      .run(this.clock().toISOString(), item.companyId, item.id, item.attempts).changes;
   }
 }

@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { migrateStaffTexts } from "../channels/staffTexts";
 import { migrateBookings } from "../bookings";
 import { migrateTranscriptSearch } from "../memory/transcriptSearch";
+import { migrateTaskAlerts } from "../reminders/taskAlerts";
 
 export type DB = Database.Database;
 
@@ -313,6 +314,7 @@ function migrate(db: DB): void {
     CREATE UNIQUE INDEX IF NOT EXISTS outbox_one_active_repeat ON outbox(company_id, series_id)
       WHERE series_id IS NOT NULL AND status IN ('scheduled', 'sending');
   `);
+  migrateTaskAlerts(db);
 
   // "Can Maya take #3 instead of me?": a yes moves that task.
   const requestColumns = columns(db, "person_requests");

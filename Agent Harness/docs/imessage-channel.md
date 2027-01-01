@@ -40,6 +40,8 @@ Routing is code in `server/src/channels/imessageGateway.ts`. The model doesn't m
 
 Scheduling content is decided by the same deterministic rules as [schedule intake](schedule-intake.md), run on that one message with a 28-day window. A question asking for information ("when am I working Friday?") is not stored. A question asking for a change ("can I get Saturday off?") is stored.
 
+To set a [private task alert](task-alerts.md), DM `let me know when task #7 is done` or `notify me if task #7 becomes overdue`. On a reply-only line, the update comes with your next DM after the condition is met.
+
 ## Identity
 
 - The sender's phone number is the only identity input. `IdentityService.resolvePhone` maps it to one `Actor`, and that actor's `companyId` scopes every read and write. The request body can't name a company: the endpoint's schema is strict, so an extra `companyId` field is rejected with 400.

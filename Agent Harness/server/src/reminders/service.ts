@@ -16,6 +16,7 @@ import { stems } from "../tools/common";
 import { dateInTimezone, timeInTimezone } from "../util/dates";
 import { moveRecurringClock, moveTime, parseReminder, reminderEdit, type ReminderCommand, type ReminderEdit } from "./parse";
 import { repeatLabel } from "./repeat";
+import type { TaskAlerts } from "./taskAlerts";
 
 export interface ReminderText {
   channel: Channel;
@@ -66,10 +67,15 @@ export class Reminders {
     identities: IdentityService;
     briefings: WorkBriefings;
     bookings?: StaffBookings;
+    taskAlerts?: TaskAlerts;
     timezoneOf: (companyId: string) => Promise<string>;
     clock: () => Date;
     replyOnly: boolean;
   }) {}
+
+  taskAlert(msg: Parameters<TaskAlerts["handle"]>[0]) {
+    return this.opts.taskAlerts?.handle(msg);
+  }
 
   /** The authenticated listener polls this queue. It is the only sender for instant relay turns. */
   enqueueRelay(actor: Actor, channel: Channel, messageKey: string, relay: HeldRelay): void {
@@ -85,19 +91,22 @@ export class Reminders {
   }
 
   /** Run reads before the synchronous receipt transaction. Only consume the exact rows we checked. */
-  async prepareReply(actor: Actor, channel: Channel, target: OutboxTarget, handle: string) {
+  async prepareReply(actor: Actor, channel: Channel, target: OutboxTarget, handle: string, sessionId: string) {
     if (!this.opts.replyOnly) return;
     const checkedAt = this.opts.clock().toISOString();
     const items = this.opts.outbox.dueForReply(actor.companyId, channel, target);
-    if (!items.length) return;
+    const alerts = target.employeeId && !target.conversationId
+      ? this.opts.taskAlerts?.prepareReply({ actor, channel, handle }, sessionId) : undefined;
+    if (!items.length) return alerts;
     const rows = await Promise.all(items.map(async item => {
       try {
         const text = item.repeat?.check ? await this.privateResult(item, handle) : item.text;
         return { item, text };
       } catch { return; } // Temporary read failure. Keep this check due for the next DM.
     }));
-    return () => rows.flatMap(row => row && this.opts.outbox.consumeForReply(row.item, checkedAt, !!row.text)
-      ? [{ text: row.text!, private: !!row.item.repeat?.check }] : []);
+    const consumeAlerts = await alerts;
+    return () => [...rows.flatMap(row => row && this.opts.outbox.consumeForReply(row.item, checkedAt, !!row.text)
+      ? [{ text: row.text!, private: !!row.item.repeat?.check }] : []), ...(consumeAlerts?.() ?? [])];
   }
 
   /** No saved role or provider address grants access to a later briefing. */
@@ -365,13 +374,25 @@ export class Reminders {
   /** What the channel should send now. Someone who no longer has a number is settled as failed. */
   async due(channel: Channel, limit?: number, legacyWhatsapp = false): Promise<DueMessage[]> {
     if (this.opts.replyOnly) return [];
+    if (!legacyWhatsapp) await this.opts.taskAlerts?.enqueueDue(channel);
     const items = this.opts.outbox.claim(channel, limit, legacyWhatsapp);
     // Resolve a bounded poll batch concurrently. One slow check must not add a timeout per item.
     const results = await Promise.all(items.map(async (item): Promise<DueMessage | undefined> => {
+      const receipt = { attempt: item.attempts, deliveryId: item.deliveryId };
+      if (item.kind === "task_alert") {
+        try {
+          const alert = await this.opts.taskAlerts?.claim(item);
+          if (!this.opts.taskAlerts) this.opts.outbox.cancelClaim(item);
+          return alert ? { id: item.id, channel, ...receipt, text: alert.text, ...alert.address,
+            ...(channel === "telegram" ? { scheduledAt: item.sendAt } : {}) } : undefined;
+        } catch {
+          this.settle(item.id, "retry", receipt);
+          return;
+        }
+      }
       const handle = item.employeeId ? this.opts.identities.phoneFor?.(item.companyId, { employeeId: item.employeeId }) : undefined;
       const toPhone = channel !== "telegram" && handle ? normalizePhone(handle) : null;
       const toTelegramUserId = channel === "telegram" && handle ? telegramUserId(handle) : undefined;
-      const receipt = { attempt: item.attempts, deliveryId: item.deliveryId };
       if (item.kind === "manager_review") {
         const isManager = (await this.opts.messenger.managers(item.companyId)).some((manager) => manager.employeeId === item.employeeId);
         if (!this.opts.bookings?.needsReview(item.companyId, item.bookingReviewId)) {
@@ -408,6 +429,7 @@ export class Reminders {
   settle(id: number, result: SendReport, receipt?: ClaimReceipt): OutboxItem | undefined {
     const item = this.opts.outbox.report(id, result, receipt);
     if (!item) return;
+    if (item.kind === "task_alert") this.opts.taskAlerts?.settled(item);
     if (item.kind === "question" && item.requestId) {
       if (item.status === "sent") this.opts.messenger.requests.markSeen(item.companyId, [item.requestId]);
       if (item.status === "failed") this.opts.messenger.requests.withdrawUnsent(item.companyId, item.requestId);

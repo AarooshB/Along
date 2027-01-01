@@ -71,6 +71,7 @@ Each person can opt in by DM and choose a time in the company's time zone. Send 
 | `check Maya's tasks every Monday at 10am` | A lead or manager can check a teammate's permitted assignments. Omit the schedule to check once. |
 | `check for new files every day at 11am` | Managers see the count and up to five new filenames in the company workspace. A one-time check covers 24 hours. External inboxes and folders are outside this check. |
 | `check public mentions of Acme Bikes every weekday at 9am` | With web search enabled, returns up to three matching links in the top results. Use a public name and omit private details. Links can repeat. |
+| `let me know when task #7 is done` | Opt into a one-time [private task alert](task-alerts.md). You can also watch for a task becoming overdue. Use `my alerts` to see what you’ve set. |
 
 For document uploads, the dedicated Telegram harness needs `BUSINESS_ENABLED=true` and a private `BUSINESS_API_TOKEN`. The launcher forwards that token to the listener alongside the separate channel key. The listener checks manager access before downloading a file. The server checks again on upload. Only linked manager DMs can add files this way. The workspace is shared with authorized company managers.
 

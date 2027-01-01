@@ -91,6 +91,8 @@ export type ImessageRoute =
   | "agent"
   | "group_observed";
 
+const PRIVATE_REMINDER = Symbol("private reminder history");
+
 export interface ImessageOutcome {
   /** Text to send back into the same conversation, or null to stay silent. */
   reply: string | null;
@@ -108,6 +110,7 @@ export interface ImessageOutcome {
   attachments?: Attachment[];
   /** Messages the turn relays to other people, for the channel to send into their threads. */
   outbound?: Outbound[];
+  [PRIVATE_REMINDER]?: true;
 }
 
 export interface ImessageGatewayOptions {
@@ -265,7 +268,7 @@ export class ImessageGateway {
     // Customer names and confirmation codes belong only in the booking book and the
     // short-lived replay receipt. Never add them to searchable chat or model history.
     // On an exception before routing finishes we don't know whether this text was private booking input.
-    if (this.opts.memory && routed && !["booking", "briefing", "file_review", "approval"].includes(outcome.route)) {
+    if (this.opts.memory && routed && !outcome[PRIVATE_REMINDER] && !["booking", "briefing", "file_review", "approval"].includes(outcome.route)) {
       try {
         this.opts.memory.recordExchange({
           actor,
@@ -398,7 +401,7 @@ export class ImessageGateway {
       if (answer !== undefined) return { reply: answer, route: "file_review", sender };
     }
     if (addressed && this.opts.reminders) {
-      const reply = await this.opts.reminders.briefing({ ...msg, actor, text });
+      const reply = await this.opts.reminders.briefing({ ...msg, actor, handle, text, previous });
       if (reply !== undefined) return { reply, route: "briefing", sender };
     }
     const notices: Outbound[] = [];
@@ -486,15 +489,17 @@ export class ImessageGateway {
         previous, allowMessages: this.opts.registry.allowsWithoutApproval("message_person", actor),
       });
       if (set) {
-        this.opts.harness.sessions.append({ companyId: actor.companyId, userId: actor.userId, sessionId: sessionFor(msg) },
+        if (room) this.opts.harness.sessions.append({ companyId: actor.companyId, userId: actor.userId, sessionId: sessionFor(msg) },
           [{ role: "user", content: msg.text }, { role: "assistant", content: set.reply }]);
-        if (!set.rest) return { reply: set.reply, route: "understood", sender };
+        const privacy = room ? {} : { [PRIVATE_REMINDER]: true as const };
+        if (!set.rest) return { reply: set.reply, route: "understood", sender, ...privacy };
         const restClarification: ClarificationTurn | undefined = clarification ? {} : undefined;
         const other = await this.route({ ...msg, text: set.rest }, handle, actor, held, undefined, restClarification);
         if (clarification) clarification.next = restClarification?.next;
         // The reminder is set either way, so a failure in the rest must not read as "nothing happened".
         const reply = [set.reply, other.turn?.failed ? this.failureReply(other.turn) : other.reply].filter(Boolean).join("\n\n");
-        return { ...other, reply, ...(other.turn ? { turn: { ...other.turn, failed: false } } : {}) };
+        return { ...other, reply, ...privacy,
+          ...(other.turn ? { turn: { ...other.turn, failed: false } } : {}) };
       }
     }
     if (!room && !command) {

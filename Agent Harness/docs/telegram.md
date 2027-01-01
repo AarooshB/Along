@@ -61,6 +61,8 @@ For ordinary ambient mode, try `lol see you there` (silence) then `what time do 
 
 Each person can opt in by DM and choose a time in the company's time zone. Send `my reminders` to see scheduled checks. Use `move reminder 3 to 8:30am` to change the time of a private check or `cancel reminder 3` to stop it. Use the reminder number from your list. In reply-only iMessage mode a due check waits for the next DM.
 
+To look up a scheduled reminder in a DM, text `reminder #3` or ask `what was the reminder about inventory?` with a word from its subject. After opening one, you can ask `what time was that for?`. Use `my reminders page 2` when the list has more entries. Searches cover reminders addressed to you and currently scheduled.
+
 | Send in a DM | Result |
 | --- | --- |
 | `my work inbox` | A one-time checklist of your open task IDs and deadlines, questions to answer, replies you're waiting for, and booking requests. Managers see company booking requests they can review. Staff see their own requests. The preview uses IDs and times. Open an item with `my task #12`, `question #3` or `booking #5`. |

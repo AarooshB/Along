@@ -14,6 +14,7 @@ import type { Actor, IdentityService } from "../contracts";
 import type { WorkBriefings } from "./briefing";
 import { stems } from "../tools/common";
 import { dateInTimezone, timeInTimezone } from "../util/dates";
+import { reminderLookup, reminderTopicWords, type ReminderLookup } from "./lookup";
 import { moveRecurringClock, moveTime, parseReminder, reminderEdit, type ReminderCommand, type ReminderEdit } from "./parse";
 import { repeatLabel } from "./repeat";
 import type { TaskAlerts } from "./taskAlerts";
@@ -43,6 +44,10 @@ export interface DueMessage extends ClaimReceipt {
 
 const TEAM = /^(?:us|everyone|everybody|(?:the\s+)?(?:whole\s+)?(?:team|group|staff))$/i;
 const LATE_MS = 15 * 60_000;
+const REMINDER_PAGE = 8;
+const REMINDER_SCAN = 100;
+const NO_REMINDERS = "You have no reminders scheduled.";
+const REMINDER_NOT_FOUND = "I couldn't find that active reminder. Text “my reminders” to see what's scheduled.";
 const BRIEFING = /^(?:(?:send|give|show)(?: me)? |(?:schedule|set up) |(?:can|could|may) i (?:get|have) |i(?: want| need| would like|['’]d like) )?(?:my |a |the )?((?:(?:short|quick|brief|daily|weekday|workday|weekly|morning|afternoon|evening|work|task)\s+){0,4})(?:briefings?|digests?)\b/i;
 const REPEAT_WORD = /\b(?:every|each|daily|weekdays|weekly)\b/i;
 const BARE_INBOX_SUMMARY = /^(?:summari[sz]e|give me (?:a )?summary of|what(?:['’]s| is) in) (?:my |the )?inbox$/i;
@@ -127,8 +132,14 @@ export class Reminders {
   }
 
   /** Direct personal checks and explicit recurring checks. Ordinary reminders keep their original routing. */
-  async briefing(msg: ReminderText): Promise<string | undefined> {
+  async briefing(msg: ReminderText & { handle: string }): Promise<string | undefined> {
     const { briefings, clock } = this.opts;
+    const reminderRead = reminderLookup(msg.text, msg.previous) ?? (msg.chatType === "dm" && /^(?:our|group) reminders[?.!]*$/i.test(msg.text.trim())
+      ? { kind: "other" } : undefined);
+    if (reminderRead && (msg.chatType === "dm" || (reminderRead.kind !== "list" && (reminderRead.kind !== "topic" || reminderRead.explicit)))) {
+      const reply = await this.readReminder(msg, reminderRead);
+      if (reply !== undefined) return reply;
+    }
     const request = msg.text.trim().replace(/^(?:please |can you |could you )+/i, "").replace(/[?.!]+$/, "");
     if (BARE_INBOX_SUMMARY.test(request)) {
       return msg.chatType === "dm"
@@ -193,6 +204,63 @@ export class Reminders {
       return (await this.schedule(msg, command, timezone))?.reply;
     } catch {
       return "I couldn't run that check just now. Please try again.";
+    }
+  }
+
+  private async readReminder(msg: ReminderText & { handle: string }, request: ReminderLookup): Promise<string | undefined> {
+    if (msg.chatType !== "dm") return "DM me to check a private reminder.";
+    if (request.kind === "other") return "Reminders are private. Text “my reminders” to see yours.";
+    if (request.kind === "relay") return "Send their name and what you'd like me to remind them about.";
+    if (this.opts.replyOnly && msg.channel !== "imessage") return "Private reminders are unavailable on this channel.";
+    const { actor, channel, handle } = msg;
+    try {
+      const timezone = await this.opts.timezoneOf(actor.companyId);
+      const fresh = await this.opts.identities.resolvePhone?.(handle);
+      if (!fresh?.employeeId || fresh.userId !== actor.userId || fresh.employeeId !== actor.employeeId || fresh.companyId !== actor.companyId) {
+        return "Private reminders need your linked staff account.";
+      }
+      const scope = { companyId: fresh.companyId, userId: fresh.userId, employeeId: fresh.employeeId };
+      const get = (opts: Parameters<OutboxStore["personalReminders"]>[2]) => this.opts.outbox.personalReminders(scope, channel, opts);
+      const focus = (item: OutboxItem) => {
+        if (item.createdByUserId === fresh.userId) this.opts.outbox.focus(msg, item.seriesId ?? item.id);
+      };
+      const describe = (item: OutboxItem) => this.describe(item, fresh, timezone, 180);
+      if (request.kind === "list") {
+        const rows = get({ limit: REMINDER_PAGE + 1, offset: (request.page - 1) * REMINDER_PAGE });
+        if (!rows.length) return request.page === 1 ? NO_REMINDERS : "There are no reminders on that page.";
+        if (request.page === 1 && rows.length === 1) focus(rows[0]);
+        const more = rows.length > REMINDER_PAGE ? `\nMore? Text “my reminders page ${request.page + 1}”.` : "";
+        return `Coming up:\n${rows.slice(0, REMINDER_PAGE).map(describe).join("\n")}${more}`;
+      }
+      if (request.kind === "topic") {
+        const words = reminderTopicWords(request.topic);
+        const recent = get({ limit: REMINDER_SCAN + 1, recent: true });
+        const hits = words.length ? recent.slice(0, REMINDER_SCAN).filter(item => {
+          const body = new Set(reminderTopicWords(reminderSubject(item)));
+          return words.every(word => body.has(word));
+        }) : [];
+        if (hits.length === 1) { focus(hits[0]); return `Reminder ${describe(hits[0])}`; }
+        if (hits.length > 1) return `That matches ${hits.length} reminders. Open one by number:\n${hits.slice(0, 3).map(describe).join("\n")}`;
+        if (!request.explicit) return;
+        return recent.length > REMINDER_SCAN ? "I couldn't find that topic in your 100 newest active reminders. Try the reminder number."
+          : "I couldn't find an active reminder about that.";
+      }
+      if (request.kind === "id" || request.kind === "time" || request.kind === "latest") {
+        const latest = request.kind === "latest";
+        const rows = get({ limit: latest || request.id !== undefined ? 1 : 2, id: latest ? undefined : request.id, recent: latest });
+        if (!rows.length) return latest ? NO_REMINDERS : REMINDER_NOT_FOUND;
+        if (rows.length > 1) return "Which reminder? Text its number from “my reminders”.";
+        const [item] = rows;
+        focus(item);
+        if (request.kind === "time") {
+          const repeat = item.repeat ? ` (${repeatLabel(item.repeat)})` : "";
+          return `Reminder ${item.seriesId ?? item.id} is scheduled for ${reminderTime(item, timezone)}${repeat}.`;
+        }
+        return `Reminder ${describe(item)}`;
+      }
+      return REMINDER_NOT_FOUND;
+    } catch {
+      return "I couldn't check your reminders just now. Please try again.";
     }
   }
 
@@ -321,12 +389,13 @@ export class Reminders {
     return this.visible(msg).filter((r) => r.createdByUserId === actor.userId || (!!actor.employeeId && r.employeeId === actor.employeeId));
   }
 
-  private describe(r: OutboxItem, actor: Actor, timezone: string): string {
-    const at = new Date(r.sendAt);
-    const localZone = r.repeat?.timezone ?? timezone;
+  private describe(r: OutboxItem, actor: Actor, timezone: string, maxSubject?: number): string {
     const to = r.employeeId && r.employeeId === actor.employeeId ? "" : ` (to ${r.toName})`;
     const every = r.repeat ? ` · ${repeatLabel(r.repeat)}` : "";
-    return `${r.seriesId ?? r.id}. ${shortDate(dateInTimezone(at, localZone))} at ${shortTime(timeInTimezone(at, localZone))}${every}: ${r.text.replace(/^Reminder(?: from [^:]+)?: /, "")}${to}`;
+    const subject = reminderSubject(r);
+    const plain = maxSubject === undefined ? subject : subject.replace(/[\p{Cc}\p{Cf}]+/gu, " ").replace(/\s+/g, " ").trim();
+    const preview = maxSubject !== undefined && plain.length > maxSubject ? plain.slice(0, maxSubject - 1) + "…" : plain;
+    return `${r.seriesId ?? r.id}. ${reminderTime(r, timezone)}${every}: ${preview}${to}`;
   }
 
   private list(msg: ReminderText, timezone: string): { reply: string } | undefined {
@@ -447,4 +516,14 @@ export class Reminders {
     }
     return item;
   }
+}
+
+function reminderSubject(item: OutboxItem): string {
+  return item.text.replace(/^Reminder(?: from [^:]+)?: /, "");
+}
+
+function reminderTime(item: OutboxItem, timezone: string): string {
+  const at = new Date(item.sendAt);
+  const zone = item.repeat?.timezone ?? timezone;
+  return `${shortDate(dateInTimezone(at, zone))} at ${shortTime(timeInTimezone(at, zone))}`;
 }

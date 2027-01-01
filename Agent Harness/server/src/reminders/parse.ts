@@ -6,6 +6,7 @@
 import { resolveRelativeDate } from "../utility/dateTime";
 import { addDays, dateInTimezone, exactInstant, fromMinutes, timeInTimezone, toMinutes } from "../util/dates";
 import { retractedInstruction } from "../understanding/staffIntent";
+import { reminderLookup } from "./lookup";
 import { nextOccurrence, repeatDays, repeatLabel, type ReminderRepeat } from "./repeat";
 
 export type ReminderCommand =
@@ -65,8 +66,7 @@ export function parseReminder(raw: string, now: Date, timezone: string): Reminde
   // A period in "4p.m." or "Dec. 22" must not split off a second request.
   const text = raw.trim().replace(LEAD, "").replace(/(\d\s*)([ap])\.m\.(?=\s|$)/gi, "$1$2m").replace(MONTH_DOT, "$1");
   if ((QUOTE.test(text) || /^(?:don['’]?t|do not|never|avoid)\s+/i.test(text)) && /\bremind(?:er|ers)?\b/i.test(text)) return problem(HOLD);
-  if (/^(?:(?:my|our|group|the)\s+)?reminders[?.!]*$/i.test(text)) return { kind: "list" };
-  if (/^(?:what|which|show|list|any|do i have|got any|see)\b.{0,30}\breminders?\b/i.test(text) && !/\btasks?\b/i.test(text)) return { kind: "list" };
+  if (reminderLookup(text)?.kind === "list" || /^(?:our|group)\s+reminders[?.!]*$/i.test(text)) return { kind: "list" };
   const cancel = /^(?:cancel|delete|remove|stop|drop|forget|scrap|never ?mind)\s+(.*\breminders?\b.*)$/is.exec(text);
   if (cancel) return cancelCommand(cancel[1]);
 

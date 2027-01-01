@@ -172,6 +172,19 @@ export class OutboxStore {
       ORDER BY send_at, id`).all(companyId, channel) as Row[]).map(toItem);
   }
 
+  /** A private read only sees scheduled reminders addressed to the current roster identity. */
+  personalReminders(actor: { companyId: string; userId: string; employeeId: string }, channel: Channel, opts: {
+    limit: number; offset?: number; id?: number; recent?: boolean;
+  }): OutboxItem[] {
+    if (opts.id !== undefined && (!Number.isSafeInteger(opts.id) || opts.id < 1)) return [];
+    return (this.db.prepare(`SELECT * FROM outbox WHERE company_id = @companyId AND channel = @channel
+      AND status = 'scheduled' AND kind = 'reminder' AND to_employee_id = @employeeId AND to_conversation_id IS NULL
+      AND (created_by_employee_id IS NOT to_employee_id OR created_by_user_id = @userId)
+      ${opts.id === undefined ? "" : "AND COALESCE(series_id, id) = @id"}
+      ORDER BY ${opts.recent ? "COALESCE(series_id, id) DESC" : "send_at, id"} LIMIT @limit OFFSET @offset`)
+      .all({ ...actor, channel, id: opts.id ?? null, limit: opts.limit, offset: opts.offset ?? 0 }) as Row[]).map(toItem);
+  }
+
   /** Resolve any private checks outside the transaction that consumes a reply. */
   dueForReply(companyId: string, channel: Channel, target: OutboxTarget): OutboxItem[] {
     if (!target.employeeId && !target.conversationId) return [];

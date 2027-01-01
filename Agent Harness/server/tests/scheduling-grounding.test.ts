@@ -79,6 +79,37 @@ describe("manager scheduling requests", () => {
     }]);
   });
 
+  it("uses the company-local calendar for explicit weekdays while the UTC date is already Monday", async () => {
+    rt = testRuntime(new MockLLMClient([callTools(["generate_schedule", {}]), say("Draft ready.")]), {
+      clock: () => new Date("2026-11-23T07:59:00Z"), // Sunday in Los Angeles.
+    });
+    const result = await rt.chat({
+      userId: USERS.cafeManager, sessionId: "qualified-days",
+      message: "Build the rota for the next two weeks. Sam can only work mornings next Tuesday. Theo is on parental leave next Friday.",
+    });
+    expect(result.toolResults).toMatchObject([{
+      tool: "generate_schedule", ok: true, input: {
+        weekStart: "2026-11-23", periodEnd: "2026-12-06",
+        unavailability: [{ employee: "Theo", date: "2026-11-27" }],
+        availabilityLimits: [{ employee: "Sam", date: "2026-11-24", end: "12:00" }],
+      },
+    }]);
+  });
+
+  it("grounds work restrictions the model omitted and leaves a negated leave statement clear", async () => {
+    rt = testRuntime(new MockLLMClient([callTools(["generate_schedule", {}]), say("Draft ready.")]));
+    const result = await rt.chat({
+      userId: USERS.cafeManager, sessionId: "shift-exclusions",
+      message: "Build next week's rota. Don’t give Sam any shifts Monday. Jordan is on leave Wednesday. Theo is not working Thursday. Priya is no longer on sick leave Tuesday.",
+    });
+    expect(result.toolResults).toMatchObject([{
+      tool: "generate_schedule", ok: true, input: { ...period, unavailability: [
+        { employee: "Sam", date: "2026-11-23" }, { employee: "Jordan", date: "2026-11-25" },
+        { employee: "Theo", date: "2026-11-26" },
+      ] },
+    }]);
+  });
+
   it.each([
     ["Draft next week's rota. Sam is unavailable Tuesday or Wednesday.", /which days and hours.*Sam/i],
     ["Draft next week's rota. Theo is unavailable Tuesday. Sam can't work.", /restate|which day/i],
@@ -89,6 +120,11 @@ describe("manager scheduling requests", () => {
     ["Draft the rota for February 31, 2027.", /February 31.*calendar/i],
     ["Draft next week's rota. Theo is out November 31.", /restate|calendar/i],
     ["Draft next week's rota or the week after next.", /what exact start and end/i],
+    ["Draft this week's rota. Sam is off next Tuesday.", /2026-11-24.*outside.*which date/is],
+    ["Draft next week's rota. Sam is out this Friday.", /2026-11-20.*outside.*which date/is],
+    ["Draft the rota for the week after next. Sam can only work mornings next Tuesday.", /2026-11-24.*outside.*which date/is],
+    ["Draft next week's rota. Sam is off this Tuesday November 24.", /weekday and week.*2026-11-17.*2026-11-24/i],
+    ["Draft the rota for the next two weeks. Sam works mornings only next week.", /which dates.*Sam.*hours/i],
   ])("stops before the solver when the user needs to clarify (%s)", async (message, question) => {
     rt = testRuntime(new MockLLMClient([callTools(["generate_schedule", {}]), say("Done, I saved the schedule.")]));
     const turn = await rt.chat({ userId: USERS.cafeManager, sessionId: "clarify", message });

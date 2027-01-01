@@ -6,8 +6,8 @@ import type { Employee, EmployeeMatch, Weekday } from "../../contracts";
 import { matchEmployee } from "../../local/localDirectory";
 import { timesMentioned } from "../../tools/common";
 import { DATE_RE, TIME_RE, WEEKDAYS, addDays, isValidDate, toMinutes, weekdayOf } from "../../util/dates";
-import { SAME_AS_RE, clauseWindows, extractDays, hedgedSpans, questionSpans, sentenceHedged } from "./rules";
-import { localDateOf, monthScope } from "./standing";
+import { SAME_AS_RE, clauseWindows, extractDays, hedgedSpans, questionSpans, sentenceHedged, statedWeeks } from "./rules";
+import { localDateOf, monthScope, weekdayFromSend } from "./standing";
 import type {
   ConstraintKind,
   ConstraintStatus,
@@ -190,6 +190,17 @@ function resolveDay(c: RawCandidate, msg: IntakeMessage, ctx: IntakeContext, v: 
     const base = localDateOf(msg.sentAt, ctx);
     date = c.relativeDay === "tomorrow" ? addDays(base, 1) : base;
     v.notes.push(`${c.relativeDay} resolved to ${date}`);
+  }
+  if (ctx.anchorExplicitWeeks) {
+    const weekday = c.weekday ?? (date ? weekdayOf(date) : undefined);
+    const weeks = statedWeeks(c.evidence, weekday);
+    if (weeks.length > 1) {
+      v.confirm("the statement names both this week and next week");
+    } else if (weekday && weeks[0]) {
+      const qualified = weekdayFromSend(weekday, localDateOf(msg.sentAt, ctx), `${weeks[0]} week`);
+      if (date && date !== qualified) v.confirm(`the weekday and week you named indicate ${qualified}, but the date you gave is ${date}`);
+      else date = qualified;
+    }
   }
   if (date) {
     if (date < weekStart || date > periodEnd) {

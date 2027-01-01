@@ -142,13 +142,29 @@ const SHIFT_WORD = new RegExp(String.raw`^(?:(?:on|any|every|each|all|the|my|it|
 const PERSON_WORD = String.raw`(?!and\b)[\p{L}][\p{L}'’\-]*`;
 const PERSON_REFERENCE = String.raw`${PERSON_WORD}(?:\s+${PERSON_WORD})?`;
 const PEOPLE_REFERENCE = String.raw`${PERSON_REFERENCE}(?:\s+(?:and|&)\s+${PERSON_REFERENCE})*`;
-const COMMAND_ABSENCE = String.raw`\b(?:(?:exclud(?:e|ing)|omit(?:ting)?|(?:don['’]t|do not|never)\s+(?:put|schedule|assign))\s+|(?:need|leave|keep|mark)\s+(?=${PEOPLE_REFERENCE}\s+off\b)|no\s+(?=${PEOPLE_REFERENCE}\s+(?:(?:on|this|next)\s+)*(?:${ANY_WEEKDAY}|today|tomorrow)\b))`;
+const NO_SHIFTS = String.raw`give(?=\s+${PEOPLE_REFERENCE}\s+(?:(?:any|a)\s+)?shifts?\b)`;
+const COMMAND_ABSENCE = String.raw`\b(?:(?:exclud(?:e|ing)|omit(?:ting)?|(?:don['’]t|do not|never)\s+(?:put|schedule|assign|${NO_SHIFTS}))\s+|(?:need|leave|keep|mark)\s+(?=${PEOPLE_REFERENCE}\s+off\b)|no\s+(?=${PEOPLE_REFERENCE}\s+(?:(?:on|this|next)\s+)*(?:${ANY_WEEKDAY}|today|tomorrow)\b))`;
 export const managerAbsenceDirective = new RegExp(COMMAND_ABSENCE, "iu");
+const LEAVE_OF_ABSENCE = String.raw`\bon\s+(?:(?:annual|medical|parental|personal|paid|unpaid|sick|bereavement)\s+)?leave\b`;
+const NEGATED_STATUS = String.raw`(?:\bnot|n['’]t|\bno longer)\s+(?:be\s+)?`;
+const managerLeaveRelease = new RegExp(`${NEGATED_STATUS}${LEAVE_OF_ABSENCE}`, "i");
+export const managerAbsenceStatement = new RegExp(String.raw`(?<!${NEGATED_STATUS})${LEAVE_OF_ABSENCE}|(?:\bnot|n['’]t)\s+(?:working|coming in)\b`, "i");
 
 function weekdayFromWord(word: string): Weekday | null {
   const w = word.toLowerCase();
   for (const day of WEEKDAYS) if (WEEKDAY_WORDS[day].split("|").includes(w)) return day;
   return null;
+}
+
+const qualifiedDay = new RegExp(String.raw`\b(this|next)\s+(weekend|week|${ANY_WEEKDAY})\b`, "gi");
+
+/** Read only weeks the clause names explicitly. A specific weekday takes priority over a clause-wide qualifier. */
+export function statedWeeks(text: string, day?: Weekday): Array<"this" | "next"> {
+  const matches = [...text.matchAll(qualifiedDay)];
+  const specific = day ? matches.filter(([, , word]) => weekdayFromWord(word) === day ||
+    /^weekend$/i.test(word) && (day === "saturday" || day === "sunday")) : [];
+  const scoped = specific.length ? specific : matches.filter(([, , word]) => /^week$/i.test(word));
+  return [...new Set(scoped.map(([, week]) => week.toLowerCase() as "this" | "next"))];
 }
 
 // ───────────────────────────── Days ─────────────────────────────
@@ -851,10 +867,11 @@ function classify(c: string, managerRequest = false): ClauseKind | null {
   if (NOBODY_RE.test(c)) return "ignore";
   if (managerRequest && managerAbsenceDirective.test(c)) return "unavailable";
   if (EXCEPT_RE.test(c) && ANY_RE.test(c) && !CANT_RE.test(c)) return "except";
-  if (NEG_ABSENCE_RE.test(c)) return "positive";
+  if (NEG_ABSENCE_RE.test(c) || managerRequest && managerLeaveRelease.test(c)) return "positive";
   if (FED_UP_RE.test(c)) return "avoids";
   if (AVOID_RE.test(c)) return "avoids";
   if (PREFER_SOFT_RE.test(c) && OFF_RE.test(c)) return "avoids";
+  if (managerRequest && managerAbsenceStatement.test(c)) return "unavailable";
   if (ONLY_RE.test(c) && !CANT_RE.test(c)) return "available_only";
   // "Sat 7-12 works, can't stay later" → only 7–12 on Saturday.
   if (POSITIVE_WINDOW_RE.test(c) && LIMIT_TAIL_RE.test(c) && RANGE_RE.test(c)) return "available_only";

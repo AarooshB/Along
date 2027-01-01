@@ -129,6 +129,8 @@ export interface IntakeContext {
   timezone: string;
   /** "Now", used for relative days when a message has no sentAt. */
   now: Date;
+  /** Interpret explicitly qualified weeks relative to the message time. */
+  anchorExplicitWeeks?: boolean;
   period: { weekStart: string; periodEnd: string };
 }
 

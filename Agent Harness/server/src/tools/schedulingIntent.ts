@@ -2,7 +2,8 @@ import type { ScheduleRequest } from "../contracts";
 import { ToolInputError } from "../harness/toolRegistry";
 import type { ToolContext } from "../harness/types";
 import { extractDays, toScheduleRequest, type ExtractedConstraint, type IntakeResult } from "../scheduling/intake";
-import { hasAmbiguousWindow, managerAbsenceDirective } from "../scheduling/intake/rules";
+import { hasAmbiguousWindow, managerAbsenceDirective, managerAbsenceStatement, statedWeeks } from "../scheduling/intake/rules";
+import { weekdayFromSend } from "../scheduling/intake/standing";
 import type { IntakeService } from "../scheduling/intake/service";
 import { addDays, dateInTimezone, nextMonday, WEEKDAYS, weekdayOf } from "../util/dates";
 import { serviceCtx } from "./common";
@@ -34,7 +35,7 @@ function dateMatches(spoken: string, iso: string | undefined): boolean {
 export function checkRequestedScheduleRange(said: string, input: ScheduleRequest): void {
   const range = Array.from(said.matchAll(explicitRange)).find(({ index }) => {
     const clause = said.slice(0, index).split(/[.!?,;]|\b(?:and|but|while)\b/i).at(-1) ?? "";
-    return !scheduledAbsence.test(clause);
+    return !scheduledAbsence.test(clause) && !managerAbsenceDirective.test(clause) && !managerAbsenceStatement.test(clause);
   });
   if (range && (!dateMatches(range[1], input.weekStart) || !dateMatches(range[2], input.periodEnd))) {
     throw new ToolInputError(`Set weekStart to ${range[1]} and periodEnd to ${range[2]}, both in YYYY-MM-DD.`);
@@ -43,7 +44,7 @@ export function checkRequestedScheduleRange(said: string, input: ScheduleRequest
 
 const scheduleRequest = /\b(?:draft|generate|schedule|staffing|roster|rota)\b/i;
 const declaredRestriction = /\b(?:(?:can(?:not|['’]t)|couldn['’]t|won['’]t|will not|unable to)\s+(?:work|do|make|be (?:available|in|there))|(?:is|are|am|be)\s+(?:both\s+)?(?:unavailable|off|absent|away|out(?!\s+of)|on vacation)|(?:needs?|takes?)\b[^.!?;,]*?\boff|only\s+(?:can\s+)?(?:work|start|be available|available|mornings?|afternoons?|evenings?)|(?:mornings?|afternoons?|evenings?|available)\s+only|unavailable|not available)\b/iu;
-const statedRestriction = new RegExp(`${declaredRestriction.source}|${managerAbsenceDirective.source}`, "giu");
+const statedRestriction = new RegExp(`${declaredRestriction.source}|${managerAbsenceDirective.source}|${managerAbsenceStatement.source}`, "giu");
 const possibleRestriction = /\b(?:(?:un)?availab\w*|off|away|out|absent|only|sick|busy|free|work|vacation|pto|prefers?|avoid|can['’]?t|cannot|won['’]?t)\b/i;
 const shortDate =
   /^(?:on\s+)?(?:(?:this|next)\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow|\d{4}-\d{2}-\d{2})$/i;
@@ -207,16 +208,20 @@ export async function groundedScheduleIntent(
   const periodEnd = period.periodEnd ?? addDays(weekStart, 6);
   checkRequestedScheduleRange(text, { weekStart, periodEnd });
   const proposedChanges = Boolean(input.unavailability?.length || input.availabilityLimits?.length);
-  const mentionsRestriction = possibleRestriction.test(text) || managerAbsenceDirective.test(text);
+  const mentionsRestriction = possibleRestriction.test(text) || managerAbsenceDirective.test(text) || managerAbsenceStatement.test(text);
   if (!mentionsRestriction && !proposedChanges) return { weekStart, periodEnd };
   if (!intake) throw new ToolInputError(askForRestriction);
   const analysis = await intake.analyze(serviceCtx(ctx), {
-    mode: "manager_request", text, weekStart, periodEnd, useModel: false, actorName: ctx.actor.displayName, referenceTime: ctx.now,
+    mode: "manager_request", text, weekStart, periodEnd, useModel: false, actorName: ctx.actor.displayName,
+    referenceTime: ctx.now, anchorExplicitWeeks: true,
   });
   const restrictions = analysis.constraints.filter(({ kind }) => kind === "unavailable" || kind === "available_only");
   for (const constraint of restrictions) {
     const { status, evidence, employeeRef, employeeName, date, weekday, start, end } = constraint;
     requireValidCalendarDates(evidence, extractDays(evidence, analysis.period).dateSpans);
+    if (date && (date < weekStart || date > periodEnd)) {
+      throw new ToolInputError(`${date} is outside the draft period (${weekStart} to ${periodEnd}). Which date should I use for ${employeeName ?? employeeRef}?`);
+    }
     if (status !== "apply") {
       throw new ToolInputError(analysis.questions.find(({ messageIndex, text }) =>
         messageIndex === constraint.messageIndex && text.includes(evidence))?.text ??
@@ -233,6 +238,13 @@ export async function groundedScheduleIntent(
       const repeated = new RegExp(`\\b(?:(?:each|every|all)\\s+${weekday}s?|${weekday}s)\\b`, "i");
       if (!repeated.test(evidence)) {
         throw new ToolInputError(`This draft contains more than one ${weekday}. Which date should the restriction apply to?`);
+      }
+    }
+    if (!date && !weekday) {
+      const weeks = statedWeeks(evidence);
+      const monday = weeks[0] ? weekdayFromSend("monday", today, `${weeks[0]} week`) : undefined;
+      if (weeks.length > 1 || monday && (weekStart < monday || periodEnd > addDays(monday, 6))) {
+        throw new ToolInputError(`Which dates should I use for ${employeeName ?? employeeRef}'s hours in this draft?`);
       }
     }
     if (/\b(?:or|either)\b/i.test(evidence) || anotherPredicate.test(evidence)) {

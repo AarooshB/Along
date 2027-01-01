@@ -33,6 +33,8 @@ export interface AnalyzeInput {
   actorName?: string;
   /** Trusted reference clock for a previously approved input, set only by the caller. */
   referenceTime?: Date;
+  /** Chat requests anchor explicitly qualified weekdays to the sender's company-local date. */
+  anchorExplicitWeeks?: boolean;
 }
 
 /** An analysis as received back from a client: `request` is ignored and rebuilt server-side. */
@@ -190,6 +192,7 @@ export function createIntakeService(opts: IntakeServiceOptions): IntakeService {
         actorName: actorEmployee?.name ?? personName(input.actorName) ?? "Manager",
         timezone: profile.timezone,
         now,
+        anchorExplicitWeeks: input.anchorExplicitWeeks,
         period: { weekStart, periodEnd },
       };
       const useModel = opts.useModel && input.useModel !== false && extractor !== undefined;

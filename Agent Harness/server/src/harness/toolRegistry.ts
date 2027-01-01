@@ -115,6 +115,8 @@ export interface ToolDefinition<TInput = any, TOutput = any> {
    * Applied to agent calls only; direct calls must already match the schema.
    */
   repairArgs?: (args: unknown) => unknown;
+  /** Ground an agent call in trusted turn context before recording or approving the final input. */
+  groundAgentInput?(input: TInput, ctx: ToolContext): TInput | Promise<TInput>;
 }
 
 export type ToolProbe = (input: { text: string; actor: HarnessActor }) => boolean | Promise<boolean>;
@@ -588,6 +590,9 @@ export class ToolRegistry {
           ctx.traceHttp?.(event);
         },
       };
+      if (tool.groundAgentInput && ctx.source === "agent" && !approved && !execution.confirmedProposal) {
+        input = schema.parse(await abortable(signal, () => tool.groundAgentInput!(input, execution)));
+      }
       if (!approved && this.policy.requiresApproval(name, tool.metadata, ctx.actor)) {
         if (!this.approvals) return fail("permission_denied", "No approval service is configured for this action.");
         const preview = tool.approvalSummary

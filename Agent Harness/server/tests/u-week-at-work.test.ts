@@ -6,8 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ImessageOutcome } from "../src/channels/imessageGateway";
 import { MockLLMClient, say } from "../src/llm/mockLlmClient";
 import type { Act, Understanding } from "../src/understanding/types";
-import { schedulingIntent } from "../src/tools/schedulingIntent";
-import { COMPANIES, testRuntime, type TestRuntime } from "./helpers";
+import { COMPANIES, testRuntime, toolCtx, type TestRuntime, USERS } from "./helpers";
 
 const ALEX = "+13105550401", MAYA = "+13105550403", JORDAN = "+13105550404";
 const act = (a: Partial<Act> & Pick<Act, "intent">): Act => ({ person: "", text: "", answer: "none", task: "", change: "none", due: "", ...a });
@@ -301,12 +300,20 @@ describe("U the second week", () => {
 });
 
 describe("U names and jobs", () => {
-  it("a full name for someone the manager called by first name is that person", () => {
-    const run = (userMessage: string, employee: string) => schedulingIntent({ weekStart: "2026-11-23", unavailability: [{ employee, date: "2026-11-25" }] } as never,
-      { source: "agent", conversation: { userMessage, priorUserMessages: [] } } as never).unavailability?.[0].employee;
-    expect(run("build next week's schedule. jordan is off wednesday", "Jordan Kim")).toBe("Jordan");
-    expect(run("jordan kim is off wednesday", "Jordan Kim")).toBe("Jordan Kim");
-    expect(() => run("build it, lucas is off wednesday", "Jordan Kim")).toThrow(/Confirm who/);
+  it("a full name for someone the manager called by first name is that person", async () => {
+    rt = testRuntime(new MockLLMClient([]));
+    const run = async (userMessage: string) => rt.registry.execute("generate_schedule", {
+      weekStart: "2026-11-23", unavailability: [{ employee: "Jordan Kim", date: "2026-11-25" }],
+    }, await toolCtx(rt, USERS.crunchManager, { userMessage }));
+    expect(await run("build next week's schedule. jordan is off wednesday")).toMatchObject({
+      ok: true, input: { unavailability: [{ employee: "Jordan" }] },
+    });
+    expect(await run("jordan kim is off wednesday")).toMatchObject({
+      ok: true, input: { unavailability: [{ employee: "Jordan Kim" }] },
+    });
+    expect(await run("build it, lucas is off wednesday")).toMatchObject({
+      ok: false, errorType: "validation_error", message: expect.stringMatching(/confirm who/i),
+    });
   });
 
   it("'have jamie call …' is a job for Jamie, even when read as a message", async () => {

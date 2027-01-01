@@ -139,6 +139,11 @@ const WEEKDAY_WORDS: Record<Weekday, string> = {
 };
 const ANY_WEEKDAY = Object.values(WEEKDAY_WORDS).join("|");
 const SHIFT_WORD = new RegExp(String.raw`^(?:(?:on|any|every|each|all|the|my|it|in)\s+)*(?:${ANY_WEEKDAY}|weekends?|weekdays?|shifts?|mornings?|afternoons?|evenings?|nights?|before|after|from|until|between|\d{1,2})\b`, "i");
+const PERSON_WORD = String.raw`(?!and\b)[\p{L}][\p{L}'’\-]*`;
+const PERSON_REFERENCE = String.raw`${PERSON_WORD}(?:\s+${PERSON_WORD})?`;
+const PEOPLE_REFERENCE = String.raw`${PERSON_REFERENCE}(?:\s+(?:and|&)\s+${PERSON_REFERENCE})*`;
+const COMMAND_ABSENCE = String.raw`\b(?:(?:exclud(?:e|ing)|omit(?:ting)?|(?:don['’]t|do not|never)\s+(?:put|schedule|assign))\s+|(?:need|leave|keep|mark)\s+(?=${PEOPLE_REFERENCE}\s+off\b)|no\s+(?=${PEOPLE_REFERENCE}\s+(?:(?:on|this|next)\s+)*(?:${ANY_WEEKDAY}|today|tomorrow)\b))`;
+export const managerAbsenceDirective = new RegExp(COMMAND_ABSENCE, "iu");
 
 function weekdayFromWord(word: string): Weekday | null {
   const w = word.toLowerCase();
@@ -555,6 +560,11 @@ class SubjectReader {
     return this.rosterTokens.has(w.toLowerCase());
   }
 
+  endsWithSubject(clause: string): boolean {
+    const last = /[\p{L}][\p{L}'’\-]*\s*$/u.exec(clause)?.[0].trim();
+    return !!last && this.nameWord(last, "is", true);
+  }
+
   private static bare(word: string): string {
     return word.replace(/['’]s$/i, "");
   }
@@ -673,6 +683,15 @@ class SubjectReader {
 
   /** Subject anywhere in the clause: the earliest of a first-person pronoun or a name. */
   anywhere(full: string): string[] | null {
+    const directive = this.ctx.mode === "manager_request" ? managerAbsenceDirective.exec(full) : null;
+    if (directive) {
+      const rest = full.slice(directive.index + directive[0].length);
+      const declared = this.leading(rest);
+      if (declared) return declared.refs;
+      // Preserve an unknown reference so roster validation can ask about it.
+      const candidate = /^[\p{L}][\p{L}'’\-]*/u.exec(rest)?.[0];
+      if (candidate && !STOPWORDS.has(candidate.toLowerCase())) return [candidate];
+    }
     const lead = this.leading(full);
     if (lead) return lead.refs;
     const clause = full.slice(this.addressLength(full));
@@ -684,7 +703,7 @@ class SubjectReader {
       if (STOPWORDS.has(bare.toLowerCase())) continue;
       const before = clause.slice(0, m.index);
       if (this.isRosterWord(bare) || (SubjectReader.capitalized(bare) && (m.index ?? 0) > 0 && SUBJECT_VERBS_BEFORE.test(before))) {
-        return [bare];
+        return this.leading(clause.slice(m.index))?.refs ?? [bare];
       }
     }
     return pronoun ? ["self"] : null;
@@ -722,7 +741,9 @@ function clauseSpans(text: string, subjects: SubjectReader): ClauseSpan[] {
       const leftSubject = subjects.leading(left);
       const leftHasContent = /\w/.test(left.slice(leftSubject?.consumed ?? 0));
       const coverRequest = COVER_REQUEST_RE.test(right) && SWAP_RE.test(right);
-      if (leftHasContent && !isMonthPrefix(left) && (subjects.leading(right) || coverRequest)) {
+      const nextSubject = subjects.leading(right);
+      const sharedPredicate = nextSubject && /\band\b|&/i.test(m[0]) && !classify(left) && subjects.endsWithSubject(left);
+      if (leftHasContent && !sharedPredicate && !isMonthPrefix(left) && (nextSubject || coverRequest)) {
         push({ start: s.start + from, end: s.start + at });
         from = at + m[0].length;
       }
@@ -824,10 +845,11 @@ function weakAbsence(c: string): boolean {
   return !strong && WEAK_ABSENCE_RE.test(c) && !STRONG_WEAK_RE.test(c);
 }
 
-function classify(c: string): ClauseKind | null {
+function classify(c: string, managerRequest = false): ClauseKind | null {
   if (NEG_SWAP_RE.test(c)) return "ignore";
   if (SWAP_RE.test(c) && SWAP_INTENT_RE.test(c)) return "swap_or_cover";
   if (NOBODY_RE.test(c)) return "ignore";
+  if (managerRequest && managerAbsenceDirective.test(c)) return "unavailable";
   if (EXCEPT_RE.test(c) && ANY_RE.test(c) && !CANT_RE.test(c)) return "except";
   if (NEG_ABSENCE_RE.test(c)) return "positive";
   if (FED_UP_RE.test(c)) return "avoids";
@@ -914,7 +936,7 @@ function analyzeExcept(evidence: string, sentenceHedge: boolean, refs: string[],
 }
 
 function analyzeClause(evidence: string, sentenceHedge: boolean, refs: string[], ctx: IntakeContext, monthAnchor?: string): ClauseResult {
-  const kind = classify(evidence);
+  const kind = classify(evidence, ctx.mode === "manager_request");
   const none: ClauseResult = { candidates: [], handled: false, positiveDays: [], refs };
   if (!kind) return none;
   if (kind === "ignore") return { ...none, handled: true };
@@ -1051,7 +1073,7 @@ export function extractWithRules(
         }
         continue;
       }
-      const kind = classify(evidence);
+      const kind = classify(evidence, ctx.mode === "manager_request");
       const explicit = kind === "swap_or_cover" ? subjects.leading(evidence)?.refs : subjects.anywhere(evidence);
       // Questions become candidates too (validate marks them "asked as a question"), except "are you off …?"
       // with no named person, where it is unclear who is meant.

@@ -75,7 +75,7 @@ export function registerDefaultTools(
   };
   for (const tool of createCompanyProfileTools(services.companyProfile, { profileMode: opts.profileMode ?? "full" }))
     register(tool, "profile", ["policy", "hours", "refund", "onboarding", "price", "company", "our"]);
-  for (const tool of createScheduleTools(services.scheduling)) {
+  for (const tool of createScheduleTools(services.scheduling, { intake: opts.intake, timezoneOf })) {
     const keywords = tool.name === "generate_schedule" ? ["make", "next", "draft", "generate", "create"]
       : tool.name === "validate_schedule" ? ["validate", "conflict", "check", "verify"] : ["read", "who", "latest", "get", "show", "working"];
     register(tool, "schedule", keywords, 35_000);

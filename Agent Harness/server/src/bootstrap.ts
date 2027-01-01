@@ -29,7 +29,7 @@ import { SchedulingApi } from "./adapters/scheduling";
 import { projectScheduleThread } from "./scheduling/intake/transcript";
 import { createIntakeService, type IntakeService } from "./scheduling/intake/service";
 import { registerDefaultTools, type Services } from "./tools";
-import { checkSchedulingReply } from "./tools/scheduleTool";
+import { checkSchedulingReply, routeSavedSchedule } from "./tools/scheduleTool";
 import { focusScheduleTools } from "./tools/scheduleFromMessagesTool";
 import { focusTicketTools } from "./tools/ticketTools";
 import { ImessageGateway } from "./channels/imessageGateway";
@@ -269,7 +269,8 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     // Scheduling routing first (pasted threads, staff texts), then task texts (report / resolve).
     focusTools: (input) => focusScheduleTools(input) ?? focusTicketTools(input),
     // Unambiguous outside lookups (a URL, explicit research, pure arithmetic) run before the model.
-    preRoute: async (input) => (config.external.routing ? routeExternal(input) : undefined)
+    preRoute: async (input) => routeSavedSchedule(input)
+      ?? (config.external.routing ? routeExternal(input) : undefined)
       ?? await business?.routeNamedSource(input)
       ?? routeMemory(input, memory?.transcript, () => local.directory.roster(input.actor.companyId)?.employees),
     projectUserMessage: projectScheduleThread,

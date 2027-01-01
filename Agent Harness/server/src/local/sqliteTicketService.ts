@@ -159,7 +159,17 @@ export class SqliteTicketService implements TicketService {
     }
     const join = group ? "JOIN group_tickets g ON g.company_id = tickets.company_id AND g.ticket_id = tickets.id" : "";
     let order = group ? "g.ticket_id DESC" : "tickets.id DESC";
-    if (filter.nextDueFrom) {
+    if (filter.briefing) {
+      where.push("assignee_employee_id = ? AND status <> 'done'");
+      const { employeeId, day, time } = filter.briefing;
+      params.push(employeeId, day, day, time, day);
+      // Interleave deadlines before LIMIT so a backlog can't hide all of today's work.
+      const byDate = "due_date IS NULL, due_date, COALESCE(due_time, '99:99'), tickets.id DESC";
+      order = `ROW_NUMBER() OVER (PARTITION BY CASE
+        WHEN due_date IS NULL THEN 3
+        WHEN due_date < ? OR (due_date = ? AND due_time < ?) THEN 0
+        WHEN due_date = ? THEN 1 ELSE 2 END ORDER BY ${byDate}), ${byDate}`;
+    } else if (filter.nextDueFrom) {
       where.push("due_date >= ?");
       params.push(filter.nextDueFrom);
       order = "due_date, COALESCE(due_time, '99:99'), tickets.id DESC";

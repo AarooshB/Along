@@ -1,8 +1,9 @@
 import type { Weekday } from "../contracts";
+import type { PrivateCheck } from "./briefing";
 import { addDays, dateInTimezone, wallInstants, WEEKDAYS, weekdayOf } from "../util/dates";
 
 /** A company-local wall clock, anchored to a day of the week. No server-zone arithmetic. */
-export type ReminderRepeat = { timezone: string; time: string; days: Weekday[] };
+export type ReminderRepeat = { timezone: string; time: string; days: Weekday[]; check?: PrivateCheck; since?: string };
 
 export function repeatDays(piece: string): Weekday[] | undefined {
   const what = piece.trim().toLowerCase().replace(/\s+/g, " ");

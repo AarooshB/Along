@@ -9,10 +9,11 @@ import { createHash } from "node:crypto";
 import { firstName, renderRelay, type PeopleMessenger, type Person } from "../channels/messenger";
 import type { Channel, ClaimReceipt, OutboxItem, OutboxStore, OutboxTarget, SendReport } from "../channels/outbox";
 import type { HeldRelay } from "../channels/pendingRelays";
-import type { Actor } from "../contracts";
+import type { Actor, IdentityService } from "../contracts";
+import type { WorkBriefings } from "./briefing";
 import { stems } from "../tools/common";
 import { dateInTimezone, timeInTimezone } from "../util/dates";
-import { moveTime, parseReminder, reminderEdit, type ReminderEdit } from "./parse";
+import { moveTime, parseReminder, reminderEdit, type ReminderCommand, type ReminderEdit } from "./parse";
 import { repeatLabel } from "./repeat";
 
 export interface ReminderText {
@@ -42,7 +43,8 @@ export class Reminders {
   constructor(private readonly opts: {
     outbox: OutboxStore;
     messenger: PeopleMessenger;
-    phoneFor: (companyId: string, employeeId: string) => string | undefined;
+    identities: IdentityService;
+    briefings: WorkBriefings;
     timezoneOf: (companyId: string) => Promise<string>;
     clock: () => Date;
     replyOnly: boolean;
@@ -60,8 +62,83 @@ export class Reminders {
     });
   }
 
-  dueOnReply(companyId: string, channel: Channel, target: OutboxTarget) {
-    return this.opts.replyOnly ? this.opts.outbox.takeDue(companyId, channel, target) : [];
+  /** Run reads before the synchronous receipt transaction. Only consume the exact rows we checked. */
+  async prepareReply(actor: Actor, channel: Channel, target: OutboxTarget, handle: string) {
+    if (!this.opts.replyOnly) return;
+    const checkedAt = this.opts.clock().toISOString();
+    const items = this.opts.outbox.dueForReply(actor.companyId, channel, target);
+    if (!items.length) return;
+    const rows = await Promise.all(items.map(async item => {
+      try {
+        const text = item.repeat?.check ? await this.privateResult(item, handle) : item.text;
+        return { item, text };
+      } catch { return; } // Temporary read failure. Keep this check due for the next DM.
+    }));
+    return () => rows.flatMap(row => row && this.opts.outbox.consumeForReply(row.item, checkedAt, !!row.text)
+      ? [{ text: row.text!, private: !!row.item.repeat?.check }] : []);
+  }
+
+  /** No saved role or provider address grants access to a later briefing. */
+  private async privateResult(item: OutboxItem, handle: string): Promise<string | undefined> {
+    const repeat = item.repeat;
+    if (!repeat?.check || item.conversationId || !item.employeeId || item.createdByEmployeeId !== item.employeeId) return;
+    const resolve = async () => {
+      const actor = await this.opts.identities.resolvePhone?.(handle);
+      return actor && actor.companyId === item.companyId && actor.userId === item.createdByUserId &&
+        actor.employeeId === item.employeeId ? actor : undefined;
+    };
+    const actor = await resolve();
+    if (!actor) return;
+    const text = await this.opts.briefings.render(actor, repeat.check, repeat.timezone, repeat.since ? new Date(repeat.since) : undefined);
+    const current = await resolve();
+    if (current && actor.role === current.role && actor.level === current.level) return text;
+  }
+
+  /** Direct personal checks and explicit recurring checks. Ordinary reminders keep their original routing. */
+  async briefing(msg: ReminderText): Promise<string | undefined> {
+    const { briefings, clock } = this.opts;
+    const request = msg.text.trim().replace(/^(?:please |can you |could you )+/i, "").replace(/[?.!]+$/, "");
+    // "Show me my daily briefing" is one read. Only a schedule opts someone into future DMs.
+    const text = request.replace(/^(?:(?:send|give|show) me )?(?:my |a )?daily (?:(?:work|task) )?(?:briefing|digest)\b/i,
+      phrase => phrase === request ? "my day" : "my tasks every day");
+    const repeat = /\b(?:every|each|daily|weekdays|weekly)\b/i.test(text);
+    const explicit = /\bremind(?:er)?\b/i.test(text);
+    const instant = !repeat && briefings.now(text);
+    if (!instant && (!repeat || !/\b(?:tasks?|ticket|my day|mentions?|uploads|files|documents)\b/i.test(text))) return;
+    // In a group we only recognize the request and redirect it to a DM.
+    const timezone = msg.chatType === "dm" ? await this.opts.timezoneOf(msg.actor.companyId) : "UTC";
+    const instruction = explicit ? request : "remind me " + text;
+    const reminder = /\b(?:task|ticket)\s*#\s*\d+\b/i.test(text)
+      ? instruction.replace(/\s+until (?:(?:it['’]s|it is) )?(?:done|complete|completed)$/i, "") : instruction;
+    const command = instant ? undefined : parseReminder(reminder, clock(), timezone);
+    const what = command?.kind === "set" ? command.what : text;
+    if (!briefings.matches(what)) {
+      if (!explicit && repeat && briefings.matches(text.split(/\s+(?:every|each|daily|weekdays|weekly)\b/i)[0])) {
+        return "Please specify one schedule, like “my tasks every weekday at 9am”.";
+      }
+      return;
+    }
+    if (msg.chatType !== "dm") return "DM me to check work privately.";
+    if (!instant && (command?.kind !== "set" || !command.repeat || command.rest || !/^(me|myself)$/i.test(command.who))) {
+      return "I can schedule one private check for you at a time. Try “my tasks every weekday at 9am”.";
+    }
+    try {
+      const check = await briefings.resolve(msg.actor, what);
+      if ("reply" in check) return check.reply;
+      if (instant) return await briefings.render(msg.actor, check, timezone) ?? "I can't run that check with your current permissions.";
+      if (command?.kind !== "set" || !command.repeat) return;
+      if (this.opts.replyOnly && msg.channel !== "imessage") return "This channel isn't set up for private checks.";
+      const pattern = command.repeat;
+      const duplicate = this.mine(msg).find(r => r.repeat?.check && r.repeat.timezone === timezone &&
+        r.repeat.time === pattern.time && r.repeat.days.join() === pattern.days.join() &&
+        JSON.stringify(r.repeat.check) === JSON.stringify(check));
+      if (duplicate) return `That's already scheduled. (Reminder ${duplicate.seriesId})`;
+      command.repeat.check = check;
+      if (check.kind === "uploads") command.repeat.since = clock().toISOString();
+      return (await this.schedule(msg, command, timezone))?.reply;
+    } catch {
+      return "I couldn't run that check just now. Please try again.";
+    }
   }
 
   consumeFocus(msg: Pick<ReminderText, "actor" | "channel" | "conversationId">) {
@@ -83,6 +160,11 @@ export class Reminders {
     if (command.kind === "list") return this.list(msg, timezone);
     if (command.kind === "cancel") return this.cancel(msg, command, timezone);
 
+    return this.schedule(msg, command, timezone);
+  }
+
+  private async schedule(msg: ReminderText, command: Extract<ReminderCommand, { kind: "set" }>, timezone: string) {
+    const { actor } = msg;
     const targets = await this.targets(msg, command.who);
     if (!targets) return undefined;
     if (typeof targets === "string") return { reply: targets };
@@ -119,6 +201,11 @@ export class Reminders {
     const when = command.repeat
       ? `${repeatLabel(command.repeat)} at ${shortTime(command.time)} (${timezone}), starting ${shortDate(command.date)}`
       : `${shortDate(command.date)} at ${shortTime(command.time)}`;
+    if (command.repeat?.check) {
+      const timing = this.opts.replyOnly ? " You'll get the update on your next private message after it's due." : "";
+      const stop = command.repeat.check.kind === "task" ? " I'll stop when it's done or no longer assigned to you." : "";
+      return { reply: `Private check for “${command.what}” ${when}.${timing}${stop} (Reminder ${ids[0]})` };
+    }
     const promise = this.opts.replyOnly
       ? `I can only reply on this line. I'll remind ${who} to ${command.what} on the next message ${who === "you" ? "from you" : msg.chatType === "group" && TEAM.test(command.who) ? "in this group" : "from each recipient"} at or after ${when}`
       : `Okay, I'll remind ${who} ${when}: "${command.what}"`;
@@ -166,7 +253,9 @@ export class Reminders {
 
   private visible(msg: ReminderText): OutboxItem[] {
     return this.opts.outbox.upcoming(msg.actor.companyId, msg.channel)
-      .filter((r) => msg.chatType === "dm" || r.conversationId === msg.conversationId);
+      .filter((r) => r.repeat?.check
+        ? msg.chatType === "dm" && r.createdByUserId === msg.actor.userId && r.employeeId === msg.actor.employeeId
+        : msg.chatType === "dm" || r.conversationId === msg.conversationId);
   }
 
   private mine(msg: ReminderText): OutboxItem[] {
@@ -189,7 +278,7 @@ export class Reminders {
     return mine.length ? { reply: `Coming up:\n${mine.map((r) => this.describe(r, actor, timezone)).join("\n")}` } : undefined;
   }
 
-  private cancel(msg: ReminderText, command: { id?: number; all?: boolean; words?: string }, timezone: string): { reply: string } | undefined {
+  private cancel(msg: ReminderText, command: Extract<ReminderCommand, { kind: "cancel" }>, timezone: string): { reply: string } | undefined {
     // People cancel what they set or what is coming to them. A lead or manager can cancel anyone's.
     const { actor } = msg;
     const mine = this.mine(msg);
@@ -199,12 +288,19 @@ export class Reminders {
       if (!one || !this.opts.outbox.cancel(actor.companyId, one.id)) return { reply: `I don't see a reminder ${command.id} of yours coming up.` };
       return { reply: `Cancelled: ${this.describe(one, actor, timezone)}` };
     }
-    if (!mine.length) return msg.chatType === "group" ? { reply: "You haven't set any reminders for this group." } : undefined;
-    const wanted = command.words ? stems(command.words) : undefined;
-    const hits = wanted ? mine.filter((r) => {
-      const has = new Set(stems(r.text.replace(/^Reminder(?: from [^:]+)?: /, "")));
-      return wanted.size > 0 && [...wanted].every((w) => has.has(w));
-    }) : mine;
+    let hits = mine;
+    if (command.taskId) {
+      hits = mine.filter(r => r.repeat?.check?.kind === "task" && r.repeat.check.ticketId === command.taskId);
+      if (!hits.length) return { reply: "I couldn't find a private reminder of yours for that task." };
+    } else if (!mine.length) {
+      return msg.chatType === "group" ? { reply: "You haven't set any reminders for this group." } : undefined;
+    } else if (command.words) {
+      const wanted = stems(command.words);
+      hits = mine.filter((r) => {
+        const has = new Set(stems(r.text.replace(/^Reminder(?: from [^:]+)?: /, "")));
+        return wanted.size > 0 && [...wanted].every((w) => has.has(w));
+      });
+    }
     if (!hits.length || (hits.length > 1 && !command.all)) {
       return { reply: `Which one? Reply "cancel reminder" with its number.\n${(hits.length ? hits : mine).map((r) => this.describe(r, actor, timezone)).join("\n")}` };
     }
@@ -216,22 +312,29 @@ export class Reminders {
   /** What the channel should send now. Someone who no longer has a number is settled as failed. */
   async due(channel: Channel, limit?: number, legacyWhatsapp = false): Promise<DueMessage[]> {
     if (this.opts.replyOnly) return [];
-    const out: DueMessage[] = [];
-    for (const item of this.opts.outbox.claim(channel, limit, legacyWhatsapp)) {
-      const handle = item.employeeId ? this.opts.phoneFor(item.companyId, item.employeeId) : undefined;
+    const items = this.opts.outbox.claim(channel, limit, legacyWhatsapp);
+    // Resolve a bounded poll batch concurrently. One slow check must not add a timeout per item.
+    const results = await Promise.all(items.map(async (item): Promise<DueMessage | undefined> => {
+      const handle = item.employeeId ? this.opts.identities.phoneFor?.(item.companyId, { employeeId: item.employeeId }) : undefined;
       const toPhone = channel !== "telegram" && handle ? normalizePhone(handle) : null;
       const toTelegramUserId = channel === "telegram" && handle ? telegramUserId(handle) : undefined;
       const receipt = { attempt: item.attempts, deliveryId: item.deliveryId };
       if (item.kind === "manager_review" && !(await this.opts.messenger.managers(item.companyId))
           .some((manager) => manager.employeeId === item.employeeId)) {
         this.settle(item.id, "failed", receipt);
-        continue;
+        return;
       }
-      if (!toPhone && !toTelegramUserId && !item.conversationId) { this.settle(item.id, "failed", receipt); continue; }
+      if (!toPhone && !toTelegramUserId && !item.conversationId) { this.settle(item.id, "failed", receipt); return; }
       const address = toPhone ? { toPhone } : toTelegramUserId ? { toTelegramUserId } : { toConversation: item.conversationId };
-      out.push({ id: item.id, channel, ...receipt, text: await this.wording(item), ...address });
-    }
-    return out;
+      try {
+        const text = item.repeat?.check ? handle && await this.privateResult(item, handle) : await this.wording(item);
+        if (!text) { this.settle(item.id, "failed", receipt); return; }
+        return { id: item.id, channel, ...receipt, text, ...address };
+      } catch {
+        this.settle(item.id, "retry", receipt);
+      }
+    }));
+    return results.filter((item): item is DueMessage => !!item);
   }
 
   /** The text as sent. One that is late says when it was meant for. */

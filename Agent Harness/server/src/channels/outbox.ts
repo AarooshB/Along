@@ -67,7 +67,7 @@ const LEASE_MS = 3 * 60_000;
 
 interface Row {
   recurrence: string | null; series_id: number | null;
-  kind: OutboxKind; channel: Channel; request_id: number | null; delivery_id: string | null;
+  kind: OutboxKind; channel: Channel; request_id: number | null; delivery_id: string | null; claimed_at: string | null;
   id: number; company_id: string; to_employee_id: string | null; to_conversation_id: string | null; to_name: string; text: string;
   send_at: string; status: OutboxStatus; attempts: number; created_by_user_id: string; created_by_employee_id: string | null; created_by_name: string;
 }
@@ -142,17 +142,20 @@ export class OutboxStore {
       }
       this.db.prepare("UPDATE outbox SET status = ?, settled_at = ? WHERE id = ?").run(status, now.toISOString(), id);
       const item: OutboxItem = { ...toItem(row), status };
-      if (status === "sent" || status === "uncertain") this.advance(item, now);
+      if (status === "sent" || status === "uncertain") this.advance(item, now, row.claimed_at);
       return item;
     }).immediate();
   }
 
   /** Called inside the settlement transaction. Replayed receipts cannot create another occurrence. */
-  private advance(item: OutboxItem, now: Date): void {
+  private advance(item: OutboxItem, now: Date, checkedAt: string | null): void {
     if (item.kind !== "reminder" || !item.repeat || !item.seriesId) return;
     const sendAt = nextOccurrence(item.repeat, new Date(Math.max(Date.parse(item.sendAt), +now)));
     if (!sendAt) return;
-    this.add({ ...item, sendAt, sourceKey: "series:" + item.seriesId + ":" + sendAt.toISOString() });
+    // Do not miss uploads that arrived between checking and settlement.
+    const repeat = item.status === "sent" && item.repeat.check?.kind === "uploads" && checkedAt
+      ? { ...item.repeat, since: checkedAt } : item.repeat;
+    this.add({ ...item, repeat, sendAt, sourceKey: "series:" + item.seriesId + ":" + sendAt.toISOString() });
   }
 
   /** Lists and cancellations must never expose or drop someone else's relay. */
@@ -161,17 +164,24 @@ export class OutboxStore {
       ORDER BY send_at, id`).all(companyId, channel) as Row[]).map(toItem);
   }
 
-  /** Reply-only lines consume due reminders atomically with saving a reply to the actual recipient. */
-  takeDue(companyId: string, channel: Channel, target: OutboxTarget): OutboxItem[] {
+  /** Resolve any private checks outside the transaction that consumes a reply. */
+  dueForReply(companyId: string, channel: Channel, target: OutboxTarget): OutboxItem[] {
     if (!target.employeeId && !target.conversationId) return [];
-    const now = this.clock().toISOString();
-    const rows = this.db.prepare(`UPDATE outbox SET status = 'sent', settled_at = ? WHERE id IN (
-      SELECT id FROM outbox WHERE company_id = ? AND channel = ? AND kind = 'reminder' AND status = 'scheduled'
-        AND send_at <= ? AND to_employee_id IS ? AND to_conversation_id IS ? ORDER BY send_at, id LIMIT 5
-      ) RETURNING *`).all(now, companyId, channel, now, target.employeeId ?? null, target.conversationId ?? null) as Row[];
-    const due = rows.sort((a, b) => a.send_at.localeCompare(b.send_at) || a.id - b.id).map(toItem);
-    for (const r of due) this.advance(r, new Date(now));
-    return due;
+    return (this.db.prepare(`SELECT * FROM outbox WHERE company_id = ? AND channel = ? AND kind = 'reminder' AND status = 'scheduled'
+        AND send_at <= ? AND to_employee_id IS ? AND to_conversation_id IS ? ORDER BY send_at, id LIMIT 5`)
+      .all(companyId, channel, this.clock().toISOString(), target.employeeId ?? null, target.conversationId ?? null) as Row[]).map(toItem);
+  }
+
+  /** Called inside the reply receipt transaction. Respect cancellations and edits during the read. */
+  consumeForReply(item: OutboxItem, checkedAt: string, allowed: boolean): boolean {
+    const now = this.clock();
+    const result = this.db.prepare(`UPDATE outbox SET status = ?, settled_at = ? WHERE id = ? AND company_id = ? AND channel = ?
+      AND kind = 'reminder' AND status = 'scheduled' AND send_at = ? AND text = ? AND to_employee_id IS ? AND to_conversation_id IS ?`)
+      .run(allowed ? "sent" : "failed", now.toISOString(), item.id, item.companyId, item.channel, item.sendAt, item.text,
+        item.employeeId ?? null, item.conversationId ?? null);
+    if (!result.changes || !allowed) return false;
+    this.advance({ ...item, status: "sent" }, now, checkedAt);
+    return true;
   }
 
   focus({ actor, channel, conversationId }: FocusKey, id: number): void {

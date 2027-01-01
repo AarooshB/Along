@@ -463,6 +463,8 @@ export interface CreateTicketResult {
 export interface TicketGroup { channel: string; conversationId: string }
 
 export interface VisibleTicketsInput extends ListTicketsInput {
+  /** Private work briefing. Filter active assignments by stable roster ID before paging. */
+  briefing?: { employeeId: string; day: string; time: string };
   /** If provided, return only deadlines on/after this date, earliest first. */
   nextDueFrom?: string;
 }

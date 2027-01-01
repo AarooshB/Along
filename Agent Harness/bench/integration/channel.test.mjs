@@ -11,6 +11,7 @@ import { InteractionEngine } from "../../../Interaction Interface/src/engine.ts"
 import { HttpHarnessRelay } from "../../../Interaction Interface/src/harness.ts";
 import { ConversationStore } from "../../../Interaction Interface/src/store.ts";
 import { TelegramMessagingProvider } from "../../../Interaction Interface/src/telegram.ts";
+import { TelegramApi } from "../../../Interaction Interface/src/telegramApi.ts";
 import { WhatsAppStore } from "../../../Interaction Interface/src/whatsappStore.ts";
 import { runOutbox } from "../../../Interaction Interface/src/outbox.ts";
 
@@ -163,6 +164,82 @@ test("Telegram group, topic, asynchronous reminder, lost receipt and private app
   assert.equal(f.rt.db.prepare("SELECT count(*) n FROM channel_messages WHERE text LIKE '%Nina%'").get().n, 0);
   assert.equal(log.some((line) => /Nina|Friday|Alex|Maya|checkout/i.test(line)), false);
 });
+
+test("Telegram manager files, caption questions and approved proposals survive redelivery in the original DM topic",
+  { timeout: 15_000 }, async (t) => {
+    const f = await fixture(t, "telegram", "tg:411=crunch-manager,tg:422=crunch-employee,tg:433=cafe-manager");
+    const inbox = f.store.telegramInbox(), queue = [], downloads = [], replies = [], log = [];
+    const contents = { budget: "Budget notes for spring. The total is $84.", notes: "Maya: Order printer paper", bad: "Not a PDF" };
+    // Use the listener's real getFile and streaming code with an in-memory Bot API transport.
+    const api = new TelegramApi("123:fixture", async (url, init) => {
+      if (url.endsWith("/getFile")) {
+        const id = JSON.parse(init.body).file_id;
+        downloads.push(id);
+        return Response.json({ ok: true, result: { file_path: `documents/${id}.txt` } });
+      }
+      const id = /documents\/(\w+)\.txt$/.exec(url)[1];
+      return new Response(contents[id]);
+    });
+    const provider = new TelegramMessagingProvider({
+      connect: async () => ({ id: "123", username: "alongshop_bot", seesGroups: true, connectedAt: Date.parse(f.timestamp()) }),
+      updates: async (_, signal) => {
+        while (!queue.length) await wait(5, undefined, { signal });
+        return queue.splice(0);
+      },
+      downloadFile: (id, signal) => api.downloadFile(id, signal),
+      send: async (to, text) => { replies.push({ ...to, text }); return { id: String(700 + replies.length), date: f.timestamp() }; },
+    }, inbox, {
+      contacts: new Map([["411", "crunch-manager"], ["422", "crunch-employee"], ["433", "cafe-manager"]]), groupIds: new Set(), wakeWord: "along",
+    }, line => log.push(line));
+    provider.onMessage(item => f.engine.receive(item));
+    const run = provider.start(f.controller.signal);
+    f.cleanup.push(() => run);
+    let seq = 0;
+    const send = async (body, { id, user = 411, topic = 13 } = {}) => {
+      const n = ++seq, before = replies.length;
+      queue.push({ update_id: n, message: {
+        ...body, from: { id: user, is_bot: false }, chat: { type: "private", id: user },
+        is_topic_message: true, message_thread_id: topic, message_id: id ?? n, date: Date.parse(f.timestamp()) / 1000,
+      } });
+      await f.until(() => inbox.offset() > n && !inbox.unfinished().length, "upload or approval did not finish");
+      await f.engine.drain();
+      if (replies.length === before) return;
+      assert.equal(replies.length, before + 1);
+      assert.equal(replies.at(-1).topicId, topic);
+      assert.equal(replies.at(-1).chatId, String(user));
+      return replies.at(-1).text;
+    };
+    const doc = (file_id, file_name, caption) => ({ document: { file_id, file_name }, caption });
+    const budget = doc("budget", "Café 30%.txt", "What is the total?");
+    assert.equal(await send(budget, { user: 422 }), undefined);
+    assert.match(await send(budget, { user: 433 }), /Saved Café 30%\.txt/);
+    assert.match(await send(budget), /Saved Café 30%\.txt[\s\S]*\$84[\s\S]*Line 1/);
+    assert.match(await send(doc("bad", "Bad.pdf")), /PDF header/i);
+    assert.match(await send(doc("skip", "Archive.zip")), /named PDF/i);
+
+    const notes = doc("notes", "Handoff.txt", "Propose tasks from this file");
+    const proposal = await send(notes, { id: 111 });
+    assert.match(proposal, /Nothing created yet[\s\S]*Maya.*Order printer paper/i);
+    const command = proposal.match(/APPROVE [0-9A-F]{32}/)[0];
+    // Replaying Telegram's update is silent. A lost harness response also recovers the exact same approval.
+    assert.equal(await send(notes, { id: 111 }), undefined);
+    const retry = await f.relay.uploadTelegram({
+      provider: "telegram", chatType: "dm", senderId: "tg:411", conversationId: "telegram:123:411:topic:13", messageId: "411:111",
+    }, { name: notes.document.file_name, caption: notes.caption, bytes: Buffer.from(contents.notes) }, f.controller.signal);
+    assert.equal(retry, proposal);
+    assert.deepEqual(downloads, ["budget", "budget", "bad", "notes"]);
+    assert.deepEqual(f.rt.db.prepare("SELECT company_id, count(*) AS n FROM business_artifacts GROUP BY company_id ORDER BY company_id").all(),
+      [{ company_id: "crunch-tutor", n: 2 }, { company_id: "harbor-lane-cafe", n: 1 }]);
+    assert.equal(f.rt.db.prepare("SELECT count(*) AS n FROM tool_approvals").get().n, 1);
+    const tickets = () => f.rt.db.prepare("SELECT title, assignee_employee_id FROM tickets").all();
+    assert.match(await send({ text: command }, { topic: 14 }), /no pending action/i);
+    assert.deepEqual(tickets(), []);
+    await send({ text: command }, { id: 112 });
+    assert.equal(await send({ text: command }, { id: 112 }), undefined);
+    assert.match(await send({ text: command }), /no pending action/i);
+    assert.deepEqual(tickets(), [{ title: "Order printer paper", assignee_employee_id: "ct-t1" }]);
+    assert.doesNotMatch(log.join(" "), /\$84|Café|paper|APPROVE|fixture/);
+  });
 
 for (const channel of ["imessage", "whatsapp"]) {
   test(channel + " authenticated relay has a single path for delivery even on redelivery", { timeout: 15_000 }, async (t) => {

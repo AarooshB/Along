@@ -9,6 +9,8 @@ export interface TelegramInbound extends TelegramTarget {
   /** Recheck the operator's account mapping before replaying an unfinished turn. */
   account: string;
   message: NormalizedMessage;
+  /** Save the Telegram reference for restart recovery, never a download URL or file bytes. */
+  attachment?: { fileId: string; name: string; caption?: string } | { error: string };
 }
 
 export interface TelegramGroupChange {

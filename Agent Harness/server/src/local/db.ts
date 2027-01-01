@@ -67,6 +67,8 @@ function migrate(db: DB): void {
     );
     CREATE INDEX IF NOT EXISTS tickets_company ON tickets (company_id, id);
     CREATE INDEX IF NOT EXISTS tickets_by_status ON tickets (company_id, status, id);
+    CREATE INDEX IF NOT EXISTS tickets_active_assignments ON tickets
+      (company_id, assignee_employee_id, due_date IS NULL, due_date, COALESCE(due_time, '99:99'), id DESC) WHERE status <> 'done';
     CREATE INDEX IF NOT EXISTS tickets_deadlines ON tickets
       (company_id, status, due_date, COALESCE(due_time, '99:99'), id DESC) WHERE due_date IS NOT NULL;
 

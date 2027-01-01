@@ -68,8 +68,17 @@ export class InteractionEngine {
   private async relay(harness: HarnessRelay, incoming: IncomingMessage, signal: AbortSignal) {
     const { message } = incoming;
     const isCurrent = incoming.isCurrent?.bind(incoming);
+    // The account name says nothing about its current company role. Ask before fetching any bytes.
+    if (incoming.readFile && (!harness.uploadTelegram || !isCurrent ||
+        !await harness.canUploadTelegram?.(message, signal) || !isCurrent())) return null;
+    const file = incoming.readFile && await incoming.readFile(signal);
+    if (file && "error" in file) return file.error;
+    const call = (s: AbortSignal) => file
+      ? harness.uploadTelegram!(message, file, s, isCurrent)
+      : harness.relay(message, s, isCurrent);
     try {
-      return await harness.relay(message, signal, isCurrent);
+      if (file && !isCurrent?.()) return null;
+      return await call(signal);
     } catch (error) {
       if (!(error instanceof TurnPendingError) || !incoming.retryPending || !isCurrent || !this.accepting) throw error;
       const retry = AbortSignal.any([signal, this.stopRetries.signal, AbortSignal.timeout(15_000)]);
@@ -77,7 +86,7 @@ export class InteractionEngine {
         await wait(Math.min(2000, Math.max(250, error.retryAfterMs || 250)), undefined, { signal: retry });
         if (retry.aborted || incoming.canSend?.() === false) throw error;
         if (!isCurrent()) return null;
-        return await harness.relay(message, retry, isCurrent);
+        return await call(retry);
       } catch {
         throw error;
       }
@@ -86,6 +95,7 @@ export class InteractionEngine {
 
   private async respond(incoming: IncomingMessage): Promise<"pending" | void> {
     const { message } = incoming;
+    if (incoming.readFile && (this.replyMode.mode !== "harness" || message.provider !== "telegram" || message.chatType !== "dm")) return;
     const { signal } = this.shutdown;
     const managerMode = this.replyMode.mode === "agenttest1";
     const recoverable = managerMode || this.replyMode.mode === "harness" || !!incoming.done;

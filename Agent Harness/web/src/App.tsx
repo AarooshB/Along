@@ -161,6 +161,7 @@ export function App() {
         {
           role: result.failed ? "error" : "assistant",
           content: result.reply,
+          proposals: result.fileReview?.proposals,
           durationMs: result.durationMs,
           tools: result.toolResults.map((t) => ({ name: t.tool, ok: t.ok, errorType: t.errorType })),
         },
@@ -429,6 +430,7 @@ export function App() {
 
         <section className="panel">
           <ResultsPanel
+            sessionId={sessionId}
             actor={actor}
             schedule={scopedSchedule}
             openPlanner={() => setView("schedule")}

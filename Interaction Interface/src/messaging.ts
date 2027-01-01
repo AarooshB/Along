@@ -31,6 +31,8 @@ export type SendResult =
 
 export interface IncomingMessage {
   readonly message: NormalizedMessage;
+  /** Only fetch after durable receipt and identity checks. Never put file bytes in normalized messages. */
+  readFile?(signal: AbortSignal): Promise<InboundFile | { error: string }>;
   /** Recheck after queueing. A revoked audience permanently invalidates this turn. */
   isCurrent?(): boolean;
   /** The provider can replay the same durable inbound receipt after a busy harness response. */
@@ -46,6 +48,13 @@ export interface IncomingMessage {
   sendFile?(file: OutboundFile): Promise<SendResult["status"]>;
   /** Sends a message to another person (their own thread), by E.164 handle. Absent when unsupported. */
   sendTo?(handle: string, text: string): Promise<SendResult["status"]>;
+}
+
+export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+export interface InboundFile {
+  readonly name: string;
+  readonly caption?: string;
+  readonly bytes: Buffer;
 }
 
 export interface OutboundFile {

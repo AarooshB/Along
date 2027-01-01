@@ -1,6 +1,6 @@
 import { setTimeout as wait } from "node:timers/promises";
 import type { HarnessOutbox, OutboxMessage, OutboxResult } from "./harness.ts";
-import { addressedText, SendNotStartedError, SendRateLimitError, type IncomingMessage, type Log, type MessagingProvider, type SendResult } from "./messaging.ts";
+import { addressedText, MAX_ATTACHMENT_BYTES, SendNotStartedError, SendRateLimitError, type IncomingMessage, type Log, type MessagingProvider, type SendResult } from "./messaging.ts";
 import { runOutbox } from "./outbox.ts";
 import { TELEGRAM_BATCH_SIZE, TelegramError, type TelegramAccount, type TelegramTarget, type TelegramTransport } from "./telegramApi.ts";
 import type { TelegramInbound, TelegramMembership, TelegramStore } from "./telegramStore.ts";
@@ -77,12 +77,15 @@ function commandOrText(raw: string, bot: TelegramAccount, wake: string, group: b
 }
 
 /** Apply the same sender and chat checks to onboarding commands and staff traffic. */
-function telegramSource(raw: unknown, bot: TelegramAccount) {
+function telegramSource(raw: unknown, bot: TelegramAccount, allowFile = false) {
   const m = object(raw), from = object(m.from), chat = object(m.chat);
   if (!positive(from.id) || from.is_bot !== false || String(from.id) === bot.id || !positive(m.message_id) ||
       !positive(m.date) || m.sender_chat || m.forward_origin || m.is_automatic_forward || m.via_bot ||
       m.guest_query_id || m.sender_business_bot || m.is_from_offline || m.ephemeral_message_id ||
-      m.edit_date || m.business_connection_id || typeof m.text !== "string" || !m.text.trim()) return;
+      m.edit_date || m.business_connection_id) return;
+  const media = !!m.document || (Array.isArray(m.photo) && m.photo.length > 0);
+  const text = typeof m.text === "string" ? m.text.trim() : "";
+  if (media ? !allowFile || text : !text) return;
   const userId = String(from.id);
   if (!Number.isSafeInteger(chat.id)) return;
   const chatId = String(chat.id);
@@ -93,7 +96,31 @@ function telegramSource(raw: unknown, bot: TelegramAccount) {
   if (m.is_topic_message && !positive(topicId)) return;
   const date = new Date(m.date * 1000);
   if (!Number.isFinite(date.getTime())) return;
-  return { m, group, chatId, userId, topicId, date, text: m.text.trim() };
+  return { m, group, chatId, userId, topicId, date, text, media };
+}
+
+const uploadSizeError = "Please send a nonempty file up to 5 MiB.";
+function attachment(m: Record<string, unknown>): NonNullable<TelegramInbound["attachment"]> {
+  const caption = typeof m.caption === "string" ? m.caption.trim() : "";
+  if (caption.length > 400) return { error: "Please resend the file with a caption of 400 characters or fewer." };
+  const photos = !m.document && Array.isArray(m.photo) ? m.photo : undefined;
+  const area = (p: Record<string, unknown>) => Number(p.width) * Number(p.height);
+  // Prefer the highest-resolution rendition within the upload budget.
+  const file = photos ? photos.map(object)
+    .filter(p => !(Number(p.file_size) > MAX_ATTACHMENT_BYTES))
+    .sort((a, b) => area(b) - area(a))[0] : object(m.document);
+  if (!file || (file.file_size !== undefined && (!positive(file.file_size) || file.file_size > MAX_ATTACHMENT_BYTES))) {
+    return { error: uploadSizeError };
+  }
+  const name = photos ? `photo-${m.message_id}.jpg` : typeof file.file_name === "string" ? file.file_name.trim() : "";
+  if (!name || name.length > 180 || /[\p{Cc}\p{Cf}\\/:]/u.test(name) ||
+      !/\.(?:pdf|jpe?g|png|docx|pptx|csv|xlsx|md|txt|json|markdown)$/i.test(name)) {
+    return { error: "Send a named PDF, JPG, PNG, DOCX, PPTX, CSV, XLSX, Markdown, TXT or JSON file." };
+  }
+  if (typeof file.file_id !== "string" || !/^[\w=-]{1,1024}$/.test(file.file_id)) {
+    return { error: "I couldn't identify this file. Please send it again." };
+  }
+  return { name, fileId: file.file_id, ...(caption ? { caption } : {}) };
 }
 
 /** Operator lookup only. Never links an account or grants group access. */
@@ -105,20 +132,22 @@ export function readTelegramSetupId(raw: unknown, bot: TelegramAccount) {
   return { userId: src.userId, groupId: src.group ? src.chatId : undefined };
 }
 
-/** Only new text messages written by known people. Never act as the author of a forwarded post. */
+/** Attachments use a separate manager-only route. Captions never become staff commands. */
 export function readTelegramMessage(raw: unknown, bot: TelegramAccount, opts: TelegramOptions): TelegramInbound | undefined {
-  const src = telegramSource(raw, bot);
+  const src = telegramSource(raw, bot, true);
   if (!src) return;
   const { m, group, chatId, userId, topicId, date } = src;
   const account = opts.contacts.get(userId);
   if (!account || (group && !opts.groupIds.has(chatId))) return;
+  if (src.media && group) return;
   const reply = String(object(object(m.reply_to_message).from).id) === bot.id;
-  const text = commandOrText(src.text, bot, opts.wakeWord, group, reply);
+  const text = src.media ? "[Telegram file]" : commandOrText(src.text, bot, opts.wakeWord, group, reply);
   if (!text || text.length > 4096) return;
   const topic = positive(topicId) ? topicId : undefined;
   const conversationId = `telegram:${bot.id}:${chatId}${topic ? ":topic:" + topic : ""}`;
   return {
     chatId, userId, account, ...(topic ? { topicId: topic } : {}),
+    ...(src.media ? { attachment: attachment(m) } : {}),
     message: {
       provider: "telegram", senderId: "tg:" + userId, text, conversationId, messageId: chatId + ":" + m.message_id,
       timestamp: date.toISOString(), direction: "inbound", chatType: group ? "group" : "dm",
@@ -383,12 +412,12 @@ export class TelegramMessagingProvider implements MessagingProvider {
   }
 
   private deliver(item: TelegramInbound, bot: TelegramAccount, signal: AbortSignal, ready: readonly string[]) {
-    const { message, account, userId, chatId, topicId } = item;
+    const { message, account, userId, chatId, topicId, attachment } = item;
     const group = message.chatType === "group";
     const inRoom = () => this.options.groupIds.has(chatId) && this.store.receipts.groupLine(message.conversationId) === bot.id;
     const isCurrent = () => this.store.currentBinding(item) && account === this.options.contacts.get(userId) &&
       message.conversationId.startsWith("telegram:" + bot.id + ":") && (group ? inRoom() : chatId === userId);
-    if (!isCurrent()) {
+    if (!isCurrent() || (attachment && group)) {
       this.store.finished(message);
       return;
     }
@@ -404,6 +433,20 @@ export class TelegramMessagingProvider implements MessagingProvider {
       retryPending: true,
       canSend: () => !signal.aborted,
       done: () => { if (!signal.aborted) this.store.finished(message); },
+      ...(attachment ? { readFile: async (turn: AbortSignal) => {
+        if ("error" in attachment) return attachment;
+        const { name, fileId, caption } = attachment;
+        const deadline = AbortSignal.any([signal, turn]);
+        try {
+          if (!this.api.downloadFile) throw new TelegramError(0);
+          const bytes = await this.api.downloadFile(fileId, deadline);
+          return { name, caption, bytes };
+        } catch (error) {
+          deadline.throwIfAborted();
+          return { error: error instanceof TelegramError && error.code === 413
+            ? uploadSizeError : "I couldn't download that file from Telegram. Please send it again." };
+        }
+      } } : {}),
       send: async (text): Promise<SendResult> => {
         const subscription = group ? undefined : this.store.subscription(userId, account);
         try {

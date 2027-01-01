@@ -297,6 +297,8 @@ export interface ToolResultSummary {
 }
 
 export interface AgentTurnResult {
+  /** Only the local file reviewer can attach controls. Never parse approvals from model prose. */
+  fileReview?: { proposals?: { heading: string; items: import("./permissions").ApprovalRequest[]; note: string } };
   requestDigest?: string;
   sessionId: string;
   turnId: string;

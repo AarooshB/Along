@@ -4,6 +4,7 @@ import { scheduleStatusLabel } from "../api";
 import { BusinessArtifacts } from "./BusinessArtifacts";
 
 export function ResultsPanel(props: {
+  sessionId: string;
   actor: Actor | null;
   schedule: ScheduleResult | null;
   tickets: Ticket[];
@@ -25,7 +26,8 @@ export function ResultsPanel(props: {
       <div className="scroll results">
         {props.actor?.role === "manager" && props.artifactRevision !== undefined && (
           <Section title="Business files" id="artifacts" flash={null}>
-            <BusinessArtifacts key={props.actor.userId} userId={props.actor.userId} revision={props.artifactRevision} />
+            <BusinessArtifacts key={props.actor.userId + props.sessionId} userId={props.actor.userId}
+              sessionId={props.sessionId} revision={props.artifactRevision} />
           </Section>
         )}
         <Section title="Company profile" id="profile" flash={props.flash}>

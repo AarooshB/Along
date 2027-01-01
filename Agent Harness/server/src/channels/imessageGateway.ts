@@ -78,6 +78,8 @@ export type ImessageInbound = z.input<typeof imessageInboundSchema>;
 export type ImessageRoute =
   | "unknown_sender"
   | "booking"
+  | "briefing"
+  | "file_review"
   | "staff_text_ack"
   | "understood"
   | "agent"
@@ -227,18 +229,24 @@ export class ImessageGateway {
     if (msg.channel === "whatsapp") {
       for (const [i, o] of (outcome.outbound ?? []).entries()) await this.noteSent(o.toPhone, o.text, `${msg.messageId}:${i}`);
     }
+    const consumeDue = await this.opts.reminders?.prepareReply(actor, msg.channel,
+      msg.chatType === "group" ? { conversationId: msg.conversationId } : { employeeId: actor.employeeId }, handle);
+    let memoryReply = outcome.reply;
     // A provider retry replays even a failed answer. A person trying again sends a new message ID.
     this.opts.db.transaction(() => {
       if (held.length) this.opts.messenger.shown(actor, held);
-      const due = this.opts.reminders?.dueOnReply(actor.companyId, msg.channel,
-        msg.chatType === "group" ? { conversationId: msg.conversationId } : { employeeId: actor.employeeId });
-      if (due?.length) outcome.reply = [outcome.reply, ...due.map((r) => r.text)].filter(Boolean).join("\n\n");
+      const due = consumeDue?.();
+      if (due?.length) {
+        memoryReply = [outcome.reply, ...due.filter(r => !r.private).map(r => r.text)].filter(Boolean).join("\n\n") || null;
+        const extras = due.filter(r => !r.private || r.text !== outcome.reply);
+        outcome.reply = [outcome.reply, ...extras.map(r => r.text)].filter(Boolean).join("\n\n");
+      }
       this.receipts.finish(actor.companyId, key, outcome);
     }).immediate();
     // Customer names and confirmation codes belong only in the booking book and the
     // short-lived replay receipt. Never add them to searchable chat or model history.
     // On an exception before routing finishes we don't know whether this text was private booking input.
-    if (this.opts.memory && routed && outcome.route !== "booking") {
+    if (this.opts.memory && routed && outcome.route !== "booking" && outcome.route !== "briefing" && outcome.route !== "file_review") {
       try {
         this.opts.memory.recordExchange({
           actor,
@@ -248,7 +256,7 @@ export class ImessageGateway {
           messageId: msg.messageId,
           text: msg.text,
           sentAt: msg.sentAt ? new Date(msg.sentAt).toISOString() : this.opts.clock().toISOString(),
-          reply: outcome.reply,
+          reply: memoryReply,
         });
       } catch (err) {
         this.log(`memory: could not save the exchange: ${String(err)}`);
@@ -289,7 +297,7 @@ export class ImessageGateway {
 
   async outboxResult(id: number, result: SendReport, receipt?: ClaimReceipt): Promise<void> {
     const item = this.opts.db.transaction(() => this.opts.reminders?.settle(id, result, receipt)).immediate();
-    if (!item || item.status !== "sent") return;
+    if (!item || item.status !== "sent" || item.repeat?.check) return;
     if (item.conversationId) {
       this.opts.memory?.transcript.record(item.companyId, {
         channel: item.channel, conversationId: item.conversationId, messageId: `sent:outbox:${item.id}`,
@@ -354,8 +362,21 @@ export class ImessageGateway {
       const reply = text === "/stop" ? "Proactive DMs are off. You can still ask me questions. Send /start to turn them back on."
         : greeting + (room
           ? 'Tag me, reply to me or try “remind us in 15 minutes to check the front desk”. DM me for private requests.'
-          : 'Try “remind me tomorrow at 9am to open up”, “when do I work?”, “what are our hours?” or “bookings tomorrow”. Send /stop to pause proactive DMs.');
-      return { reply, route: "understood", sender };
+          : 'Try “my day” for your assignments, “my tasks every weekday at 9am” for private updates, “when do I work?” or “bookings tomorrow”. Send /stop to pause proactive DMs.');
+      const files = !room && actor.role === "manager" && this.opts.harness.fileRequests && text === "/help"
+        ? '\nSend a document or photo here. Try “propose tasks from this file” or “check for new files every weekday at 9am”.' : "";
+      return { reply: reply + files, route: "understood", sender };
+    }
+    // Handle pasted notes before a line in them can be interpreted as a booking or reminder.
+    if (addressed && this.opts.harness.fileRequests) {
+      const answer = await this.opts.harness.fileRequests.handle(text, {
+        actor, now: this.opts.clock(), sessionId: sessionFor(msg), source: "direct",
+      });
+      if (answer !== undefined) return { reply: answer, route: "file_review", sender };
+    }
+    if (addressed && this.opts.reminders) {
+      const reply = await this.opts.reminders.briefing({ ...msg, actor, text });
+      if (reply !== undefined) return { reply, route: "briefing", sender };
     }
     const notices: Outbound[] = [];
     const booking = await this.opts.bookings?.handle({

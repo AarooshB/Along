@@ -37,13 +37,29 @@ Every integration follows the same interface shape. Each provides capability dis
 | Provider | Implementation | Tools |
 | --- | --- | --- |
 | DocumentProvider | `LocalDocumentProvider`: Markdown, TXT, DOCX (`docx`), PDF (`pdfkit`), CSV, XLSX. Templates for reports, meeting summaries, instructions, onboarding guides, proposals, invoices, SOPs, weekly summaries and comparisons. The model supplies structured sections and code renders them. | `create_document` |
-| FileProvider | `LocalFileProvider`: PDF (`unpdf` in a worker), DOCX, TXT, MD, CSV, XLSX and JSON. It validates magic bytes and size, and rejects zip bombs and XML entities. Content is chunked and keyword-indexed with source tracking. Retrieved text is labelled untrusted. | `file_list`, `file_search`, `file_read` |
+| FileProvider | `LocalFileProvider` reads PDF, DOCX, PPTX, PNG, JPEG, TXT, Markdown, CSV, XLSX and JSON. It checks size and format and limits Office archive expansion. The local index records source locations and marks excerpts as untrusted. | `file_list`, `file_search`, `file_read` |
 | SpreadsheetProvider | `LocalSpreadsheetProvider`: revisioned workbooks in the artifact workspace. Code runs the filter, sort, sum, average, count and group-by operations. Cells that start with `= + - @` are neutralized on write and export. Appends and cell updates check the expected revision. | `sheet_list`, `sheet_query`, `sheet_create`, `sheet_append`, `sheet_update`, `sheet_export`, `sheet_chart` |
 | EmailProvider | `MockEmailProvider`: a SQLite mailbox. Reading, drafting and sending are separate tools. `email_send` is `external_communication` and needs approval. The receipt is stored and verified. Message bodies are untrusted. | `email_search`, `email_read`, `email_thread`, `email_draft`, `email_drafts`, `email_send` |
 | BrowserProvider | `RestrictedBrowserProvider`: `fixture` mode for tests, or `playwright-core` with a local Chromium. Hosts must be on an exact allowlist, requests pass a private-network check, each session is isolated by tenant and conversation, and sessions have an action budget and timeouts. Pages come back as a compact title, text, ≤ 8 links and ≤ 8 fields. Form fills are staged locally, and a submission counts as external and needs approval. | `browser_open`, `browser_inspect`, `browser_follow`, `browser_fill` |
 | Search, Scheduling, Memory | The existing Phase 1 search providers, the CP-SAT `SchedulingService` and read-only long-term memory, all unchanged. | unchanged |
 
-Generated and uploaded files live in the **artifact workspace** (`business/workspace.ts`, SQLite). Each one is company-scoped, typed, size-limited (`MAX_ARTIFACT_BYTES`) and carries metadata (creator, kind, source turn). Managers retrieve them via `GET /api/business/artifacts[/:id]` (Playground) or `GET /api/manager/artifacts[/:id]` (Photon manager API, served with `Content-Disposition: attachment`). Uploads go through `POST /api/business/artifacts`. The Photon listener currently relays text only. Sending the artifact link, or uploading the bytes through Photon's attachment API, is the next step for returning documents in iMessage.
+Generated and uploaded files live in the company's SQLite artifact workspace (`business/workspace.ts`). Managers retrieve them via `GET /api/business/artifacts[/:id]` in the playground or `GET /api/manager/artifacts[/:id]` in the Photon manager API. Upload a file through the playground's Business files panel or send it in a [linked manager Telegram DM](telegram.md#private-checks-and-uploads). The maximum upload size is 5 MiB. Managers at the same company share the workspace.
+
+### Reading a file
+
+Try “What is the total in this file?”, “Read page 6 of estimate.pdf” or “What does slide 4 of briefing.pptx say?”. “This file” follows the latest upload in that conversation for 24 hours. Name a file explicitly to select another one. If names collide, attach the intended copy again. The `file_read` tool also accepts a file ID, a one-based `page` for PDFs or decks, and an `offset` from the previous result's `nextOffset`. Keep other arguments unchanged.
+
+- PDF extraction reads up to 80 pages or 180,000 characters. Selectable text works without OCR. Older PDF and Word indexes refresh on the next explicit read.
+- Printed English scans use local Tesseract with English language data. Scanned PDFs also need Poppler's `pdftoppm` on the server PATH. The server considers up to 12 scan pages, with 7.5 seconds for OCR and up to two OCR jobs at once. Images have a 20-megapixel limit and a 10,000-pixel side limit. Check OCR amounts and names against the original. A warning identifies unread or skipped pages when possible.
+- Word extraction includes table rows and linked headers and footers. PowerPoint uses visible slide text in presentation order. Export an image-only deck to PDF first. For a long file ask about a specific page or topic. A direct summary uses at most 16 excerpts. Local task extraction can scan the entire bounded index without sending it to a model.
+
+### Approving follow-up work
+
+In a manager DM or playground chat, ask “Propose tasks from this file” or “Propose tasks from this message: Maya will order paper. Jordan will check stock.” Along shows up to five proposed tasks with the source and assignee. Clear lines and bullets work best. A unique roster name selects that person. Otherwise review the proposed assignment to yourself. Date wording stays in the title. Set a deadline separately if needed.
+
+Use **Approve** or **Cancel** beside each item in the playground. In a DM send `APPROVE <code>` or `CANCEL <code>` within 15 minutes in the same conversation. A single pending action also accepts a bare `APPROVE` or `CANCEL`. Each approval applies only to the displayed task.
+
+For a clear, outstanding invoice with an explicit future due date and amount, Along suggests a private 9am review in company time. Check both values and send the suggested line in a DM to schedule it. Uploading the invoice never schedules a reminder or makes a payment.
 
 ### Gmail (evaluated, not implemented)
 

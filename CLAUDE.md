@@ -84,6 +84,8 @@ Each project has its own guide. Follow it when you edit:
 
 ## Current state
 
+- 2026-12-31. Local `main` in `Along-main` supports opt-in [private briefings and task reminders](Agent%20Harness/docs/telegram.md#private-checks-and-uploads) and [file questions and approvals](Agent%20Harness/docs/business-integrations.md#reading-a-file). Manager uploads in the playground and Telegram need business mode and a business API token. Printed English scans use local Tesseract and Poppler. A clear invoice can suggest a reminder. It requires a separate DM to schedule. No payments are made.
+- Verification used a temporary playground in Chrome, PDF and image fixtures, the local model and simulated messaging transports. Live services remain in `Along-whatsapp` with their existing databases. No push or live cutover was performed.
 - 2026-12-31. Local `main` includes `multi-channel` through `1fe92c2`. Fixes cover Telegram profiles and replies, busy message retries, reminder times, bookings, swap requests, task visibility and deadlines. Exact business questions can use saved profile facts directly. Numbered message search and large staff histories are faster.
 - Verification used isolated databases, simulated messaging providers, the local solver and Ollama. The existing Photon and Telegram processes continued on `Along-whatsapp`. Each checkout has its own data. Starting a different checkout stops the running services and does not transfer their databases.
 

@@ -118,9 +118,9 @@ export const api = {
   health: () => request<Health>("/api/health").then(ok),
   tools: () => request<ToolInfo[]>("/api/tools").then(ok),
   artifacts: (userId: string) => request<ArtifactRef[]>("/api/business/artifacts", { userId }).then(ok),
-  uploadArtifact: (userId: string, file: File) => request<ArtifactRef>("/api/business/artifacts", {
+  uploadArtifact: (userId: string, file: File, sessionId: string) => request<ArtifactRef & { metadata: import("../../server/src/business/files").FileMetadata; suggestion?: string }>("/api/business/artifacts", {
     method: "POST", userId, body: file,
-    headers: { "content-type": "application/octet-stream", "x-artifact-name": encodeURIComponent(file.name) },
+    headers: { "content-type": "application/octet-stream", "x-artifact-name": encodeURIComponent(file.name), "x-playground-session": sessionId },
   }).then(ok),
   downloadArtifact: async (userId: string, id: string) => {
     const response = await playgroundFetch(`/api/business/artifacts/${encodeURIComponent(id)}`, { userId });

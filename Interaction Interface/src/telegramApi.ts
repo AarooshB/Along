@@ -1,5 +1,5 @@
 import { setTimeout as wait } from "node:timers/promises";
-import { SendNotStartedError, type OutboundFile } from "./messaging.ts";
+import { MAX_ATTACHMENT_BYTES, SendNotStartedError, type OutboundFile } from "./messaging.ts";
 
 export type TelegramAccount = {
   id: string; username: string; aliases?: readonly string[];
@@ -28,6 +28,7 @@ export class TelegramError extends Error {
 export interface TelegramTransport {
   connect(signal: AbortSignal): Promise<TelegramAccount>;
   updates(offset: number | undefined, signal: AbortSignal, catchingUp?: boolean): Promise<TelegramUpdate[]>;
+  downloadFile?(fileId: string, signal: AbortSignal): Promise<Buffer>;
   send(target: TelegramTarget, content: string | OutboundFile, signal: AbortSignal, permitted?: () => boolean): Promise<TelegramSent>;
 }
 
@@ -72,6 +73,35 @@ export class TelegramApi implements TelegramTransport {
       .normalize("NFKC").replace(/[\p{Cc}\p{Cf}]/gu, " ").replace(/\s+/g, " ").trim();
     if (!name || name.length > 100 || /[<>{}]/.test(name)) throw new TelegramError(0);
     return name;
+  }
+
+  async downloadFile(fileId: string, signal: AbortSignal): Promise<Buffer> {
+    const file = asRecord((await this.post("getFile", { file_id: fileId }, signal)).result);
+    const path = file.file_path;
+    if (typeof path !== "string" || !/^(?:[\w-]+\/)+[\w-]+(?:\.[\w-]+)*$/.test(path)) throw new TelegramError(0);
+    if (Number(file.file_size) > MAX_ATTACHMENT_BYTES) throw new TelegramError(413);
+    try {
+      const response = await this.request("https://api.telegram.org/file/bot" + this.#token + "/" + path, {
+        method: "GET", redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+      });
+      if (!response.ok || !response.body || Number(response.headers.get("content-length")) > MAX_ATTACHMENT_BYTES) {
+        await response.body?.cancel();
+        throw new TelegramError(response.ok ? 413 : response.status);
+      }
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      for await (const chunk of response.body) {
+        size += chunk.length;
+        if (size > MAX_ATTACHMENT_BYTES) throw new TelegramError(413);
+        chunks.push(chunk);
+      }
+      if (!size || (file.file_size !== undefined && size !== file.file_size)) throw new TelegramError(0);
+      return Buffer.concat(chunks, size);
+    } catch (error) {
+      // Fetch and stream exceptions may contain the private file URL.
+      if (error instanceof TelegramError) throw error;
+      throw new TelegramError(0);
+    }
   }
 
   async connect(signal: AbortSignal): Promise<TelegramAccount> {

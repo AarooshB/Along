@@ -12,7 +12,7 @@ export type ReminderCommand =
   | { kind: "set"; who: string; what: string; at: Date; date: string; time: string; rest?: string; repeat?: ReminderRepeat }
   | { kind: "problem"; reply: string }
   | { kind: "list" }
-  | { kind: "cancel"; id?: number; all?: boolean; words?: string };
+  | { kind: "cancel"; id?: number; taskId?: number; all?: boolean; words?: string };
 
 // Leave quote and blockquote markers intact, even after a greeting.
 const LEAD = /^(?:(?:hey|hi|ok(?:ay)?|@?along|please|pls|can|could|would|will|you|u|also|and|just)\b[\s,:!.-]*)*/i;
@@ -134,6 +134,13 @@ function cancelCommand(words: string): ReminderCommand {
   if (revised(words)) return problem(HOLD);
   if (/\b\d+\b.*\b\d+\b|\b(?:except|unless|but|instead|if)\b/i.test(words)) {
     return problem("Please cancel one reminder number at a time.");
+  }
+  // "Reminder #7" and "reminder for task #7" refer to different records.
+  if (/\b(?:task|ticket)\s*#/i.test(words)) {
+    const task = /^(all )?(?:(?:my|the) )?reminders? (?:about |for )?(?:my )?(?:task|ticket)\s*#\s*(\d+)[\s,.!]*$/i.exec(words);
+    const taskId = Number(task?.[2]);
+    if (!task || !Number.isSafeInteger(taskId) || taskId < 1) return problem(HOLD);
+    return { kind: "cancel", taskId, all: !!task[1] };
   }
   const match = /(?:#\s*|\breminder\s+)(\d+)\b/i.exec(words);
   if (match) {

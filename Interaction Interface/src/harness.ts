@@ -1,5 +1,5 @@
 import { setTimeout as wait } from "node:timers/promises";
-import type { NormalizedMessage, OutboundFile } from "./messaging.ts";
+import { MAX_ATTACHMENT_BYTES, type InboundFile, type NormalizedMessage, type OutboundFile } from "./messaging.ts";
 
 /** A workspace file the harness created or was asked for, sent after the reply. */
 export interface HarnessAttachment {
@@ -24,6 +24,8 @@ export interface HarnessReply {
 /** Relays one inbound text to the Agent Harness and returns the reply, or null to stay silent. */
 export interface HarnessRelay {
   relay(message: NormalizedMessage, signal: AbortSignal, isCurrent?: () => boolean): Promise<string | HarnessReply | null>;
+  canUploadTelegram?(message: NormalizedMessage, signal: AbortSignal): Promise<boolean>;
+  uploadTelegram?(message: NormalizedMessage, file: InboundFile, signal: AbortSignal, isCurrent?: () => boolean): Promise<string | null>;
   /** Fetches an attachment's bytes from the harness, scoped to the sender who was sent them. */
   download?(attachment: HarnessAttachment, signal: AbortSignal, sender?: string): Promise<OutboundFile>;
 }
@@ -48,7 +50,6 @@ export interface HarnessOutbox {
 }
 
 const MAX_ATTACHMENTS = 5;
-const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function parseAttachments(value: unknown): HarnessAttachment[] {
@@ -85,6 +86,16 @@ const RETRYABLE_STATUSES = new Set([408, 429, 502, 503, 504]);
 type RelayMode = "harness" | "agenttest1";
 
 class RetryableRelayError extends Error {}
+
+async function pendingOrConflict(response: Response): Promise<null> {
+  const conflict = await response.json().catch(() => null) as { code?: unknown } | null;
+  const seconds = Number(response.headers.get("retry-after"));
+  if (conflict?.code === "busy" || (!conflict && seconds > 0)) {
+    const delay = Number.isFinite(seconds) ? Math.min(MAX_BUSY_DELAY_MS, seconds * 1000) : 0;
+    throw new TurnPendingError("The conversation is busy.", delay);
+  }
+  return null;
+}
 
 /** The owner may still be processing a turn. Keep its receipt eligible for redelivery. */
 export class TurnPendingError extends Error {
@@ -224,6 +235,54 @@ export class HttpHarnessRelay implements HarnessRelay, HarnessOutbox {
       ...(message.provider === "whatsapp" || message.provider === "telegram" ? { channel: message.provider } : {}),
       ...(ready ? { telegramReady: ready.slice(0, 1000) } : {}),
     });
+    return this.withRetry(deadline => this.relayOnce(body, deadline), signal, isCurrent);
+  }
+
+  private telegramUploadHeaders(message: NormalizedMessage) {
+    const user = /^tg:([1-9]\d{0,15})$/.exec(message.senderId)?.[1];
+    if (this.mode !== "harness" || !this.apiKey || message.provider !== "telegram" || message.chatType !== "dm" || !user) return;
+    return {
+      ...this.authHeaders(), "x-telegram-user-id": user,
+      "x-telegram-message-id": encodeURIComponent(message.messageId),
+      "x-telegram-conversation-id": encodeURIComponent(message.conversationId),
+    };
+  }
+
+  async canUploadTelegram(message: NormalizedMessage, signal: AbortSignal): Promise<boolean> {
+    const headers = this.telegramUploadHeaders(message);
+    if (!headers) return false;
+    const response = await this.request(this.baseUrl + "/api/channels/imessage/artifacts", {
+      method: "HEAD", redirect: "error", headers, signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+    });
+    if (response.status >= 500) throw new Error("Upload access check unavailable.");
+    return response.status === 204;
+  }
+
+  async uploadTelegram(message: NormalizedMessage, file: InboundFile, signal: AbortSignal, isCurrent?: () => boolean): Promise<string | null> {
+    const identity = this.telegramUploadHeaders(message);
+    if (!identity || !file.bytes.length || file.bytes.length > MAX_ATTACHMENT_BYTES || (file.caption?.length ?? 0) > 400) return null;
+    const headers = {
+      ...identity, "content-type": "application/octet-stream", "x-artifact-name": encodeURIComponent(file.name),
+      ...(file.caption ? { "x-artifact-caption": encodeURIComponent(file.caption) } : {}),
+    };
+    const body = new Uint8Array(file.bytes);
+    return this.withRetry(async deadline => {
+      const response = await this.request(this.baseUrl + "/api/channels/imessage/artifacts", {
+        method: "POST", redirect: "error", headers, body, signal: deadline,
+      });
+      if (response.status === 409) return pendingOrConflict(response);
+      if (![200, 400, 413, 415].includes(response.status)) {
+        await response.body?.cancel();
+        if (response.status >= 500 || RETRYABLE_STATUSES.has(response.status)) throw new RetryableRelayError();
+        return "I couldn't accept that file. Check that uploads are enabled for your manager account.";
+      }
+      const data = await response.json() as { reply?: unknown } | null;
+      if (typeof data?.reply !== "string" || !data.reply.trim()) throw new Error("Missing upload confirmation.");
+      return data.reply.trim();
+    }, signal, isCurrent);
+  }
+
+  private async withRetry<T>(attempt: (deadline: AbortSignal) => Promise<T>, signal: AbortSignal, isCurrent?: () => boolean): Promise<T | null> {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]);
     let observedBusy = false;
     let retriedFailure = false;
@@ -235,7 +294,7 @@ export class HttpHarnessRelay implements HarnessRelay, HarnessOutbox {
         // Keep this local check outside the serialized request and receipt.
         if (isCurrent && !isCurrent()) return null;
         try {
-          return await this.relayOnce(body, deadline);
+          return await attempt(deadline);
         } catch (error) {
           if (error instanceof TurnPendingError) {
             observedBusy = true;
@@ -275,15 +334,7 @@ export class HttpHarnessRelay implements HarnessRelay, HarnessOutbox {
       body,
     });
     if (!response.ok) {
-      if (response.status === 409) {
-        const conflict = await response.json().catch(() => null) as { code?: unknown } | null;
-        const seconds = Number(response.headers.get("retry-after"));
-        if (conflict?.code === "busy" || (!conflict && seconds > 0)) {
-          const delay = Number.isFinite(seconds) ? Math.min(MAX_BUSY_DELAY_MS, seconds * 1000) : 0;
-          throw new TurnPendingError("The conversation is busy.", delay);
-        }
-        return null;
-      }
+      if (response.status === 409) return pendingOrConflict(response);
       await response.body?.cancel();
       if (this.mode === "agenttest1" && (response.status === 401 || response.status === 403)) return null;
       if (RETRYABLE_STATUSES.has(response.status) || (this.mode === "harness" && response.status === 500)) {

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import type { Actor } from "../api";
+import type { Actor, AgentTurnResult } from "../api";
 
 export interface ChatEntry {
   role: "user" | "assistant" | "error";
   content: string;
+  proposals?: NonNullable<AgentTurnResult["fileReview"]>["proposals"];
   durationMs?: number;
   tools?: { name: string; ok: boolean; errorType?: string }[];
 }
@@ -28,6 +29,12 @@ export function ChatPanel(props: {
   companyName: string | null;
 }) {
   const [draft, setDraft] = useState("");
+  const decisions = new Map<string, string>();
+  props.messages.forEach((message, index) => {
+    if (message.role !== "user" || props.messages[index + 1]?.role !== "assistant") return;
+    const decision = /^(approve|cancel)\s+([a-f0-9]{32})$/i.exec(message.content);
+    if (decision) decisions.set(decision[2].toUpperCase(), decision[1].toLowerCase());
+  });
   const endRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -76,7 +83,27 @@ export function ChatPanel(props: {
               {m.role === "user" ? "You" : m.role === "error" ? "Error" : "Agent"}
               {m.durationMs !== undefined && <span className="muted"> · {(m.durationMs / 1000).toFixed(1)}s</span>}
             </div>
-            <div className="msg-body">{m.content}</div>
+            {m.proposals ? (
+              <>
+                <div className="msg-body">{m.proposals.heading}</div>
+                {m.proposals.items.map(({ token, summary }) => (
+                  <div key={token} className="task-proposal">
+                    <div>{summary}</div>
+                    {decisions.has(token) ? (
+                      <span className="small muted">Decision submitted</span>
+                    ) : (
+                      <div className="chips">
+                        <button disabled={props.busy} onClick={() => props.onSend("APPROVE " + token)}>Approve</button>
+                        <button disabled={props.busy} className="chip" onClick={() => props.onSend("CANCEL " + token)}>Cancel</button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+                <div className="small muted">{m.proposals.note}</div>
+              </>
+            ) : (
+              <div className="msg-body">{m.role === "user" ? m.content.replace(/^(approve|cancel)\s+[a-f0-9]{32}$/i, "$1") : m.content}</div>
+            )}
             {m.tools && m.tools.length > 0 && (
               <div className="msg-tools">
                 {m.tools.map((t, j) => (

@@ -8,6 +8,7 @@ import type { Actor, CompanyProfile, CompanyProfileService, ServiceContext } fro
 import { companyIdSchema, timezoneSchema } from "./contracts/schemas";
 import { createContextBuilder } from "./context/contextBuilder";
 import { AgentHarness } from "./harness/agent";
+import { FileRequests } from "./business/fileRequests";
 import { ToolRegistry } from "./harness/toolRegistry";
 import { PermissionPolicy, SqliteApprovalStore, parseCompanyPolicies } from "./harness/permissions";
 import { SqliteExecutionLedger } from "./harness/executionLedger";
@@ -37,6 +38,8 @@ import { SqliteStaffTextStore, type StaffTextStore } from "./channels/staffTexts
 import { SqlitePendingRelayStore } from "./channels/pendingRelays";
 import { OutboxStore } from "./channels/outbox";
 import { Reminders } from "./reminders/service";
+import { WorkBriefings } from "./reminders/briefing";
+import { SourceChecks } from "./reminders/sources";
 import { PeopleMessenger } from "./channels/messenger";
 import { RequestStore } from "./channels/requests";
 import { TelegramTeam } from "./channels/telegramTeam";
@@ -189,13 +192,6 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
     revokeTimeOff: services.employees === local.directory
       ? (companyId, employeeId, date) => local.directory.revokeTimeOff(companyId, employeeId, date) : undefined,
   });
-  // A reply-only line can show due reminders the next time the recipient texts.
-  const reminders = !overrides.managerOnly
-    ? new Reminders({
-        outbox: new OutboxStore(db, clock), messenger, clock, timezoneOf, replyOnly: config.imessage.relay !== "instant",
-        phoneFor: (companyId, employeeId) => services.identities.phoneFor?.(companyId, { employeeId }),
-      })
-    : undefined;
   const memory = config.memory.enabled
     ? new LongTermMemory({
         db,
@@ -208,9 +204,10 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
         log: config.traceLog ? (line) => console.log(`[memory] ${line}`) : undefined,
       })
     : undefined;
+  const approvals = new SqliteApprovalStore(db);
   const registry = registerDefaultTools(new ToolRegistry({
     policy: new PermissionPolicy(parseCompanyPolicies(config.business?.companyPolicies)),
-    approvals: new SqliteApprovalStore(db),
+    approvals,
     ledger: new SqliteExecutionLedger(db),
   }), services, {
     profileMode: config.profileContextMode,
@@ -226,7 +223,22 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
   const business = config.business?.enabled ? createBusinessIntegrations(config.business, db, registry, clock, overrides.business) : undefined;
   for (const name of config.external.disabledTools) registry.unregister(name);
 
+  const identities = services.identities.resolvePhone ? services.identities : local.directory;
+  const reminders = !overrides.managerOnly
+    ? new Reminders({
+        outbox: new OutboxStore(db, clock), messenger, clock, timezoneOf, replyOnly: config.imessage.relay !== "instant",
+        identities,
+        briefings: new WorkBriefings({
+          registry, messenger, clock, tickets: services.tickets,
+          sources: new SourceChecks({ registry, clock, employees: services.employees, business }),
+        }),
+      })
+    : undefined;
+
   const harness = new AgentHarness({
+    fileRequests: business && !overrides.managerOnly ? new FileRequests({
+      db, business, registry, approvals, llm, employees: services.employees, timezoneOf,
+    }) : undefined,
     llm,
     registry,
     clock,
@@ -276,7 +288,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
 
   const imessage = new ImessageGateway({
     // Phone lookup comes from the identity service when it supports it, else the local contact table.
-    identities: services.identities.resolvePhone ? services.identities : local.directory,
+    identities,
     employees: services.employees,
     scheduling: services.scheduling,
     companyProfile: services.companyProfile,
@@ -348,7 +360,7 @@ export function createRuntime(config: AppConfig, overrides: RuntimeOverrides = {
       const actor = await resolveActor(req.userId);
       const result = await harness.handleMessage({ sessionId: req.sessionId, actor, text: req.message, messageId: req.messageId });
       // Playground chats are remembered too (as a DM with the assistant), so facts said there carry over.
-      if (memory && !result.replayed) {
+      if (memory && !result.replayed && !result.fileReview && !/^(?:approve|cancel)\s+[a-f\d]{32}$/i.test(req.message.trim())) {
         memory.recordExchange({
           actor,
           channel: "playground",

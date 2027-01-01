@@ -57,6 +57,23 @@ Use imaginary data. Send one instruction at a time. For these examples Kit is th
 
 For ordinary ambient mode, try `lol see you there` (silence) then `what time do we open on Saturday?` (regular hours if known). Also try `/help`, `/tasks`, [availability corrections](staff-availability.md) and [draft shift swaps](shift-swaps.md). Regular group members may set one-time reminders for the group. Recurring reminders for other people require lead or manager access.
 
+## Private checks and uploads
+
+Each person can opt in by DM and choose a time in the company's time zone. Send `my reminders` to see scheduled checks. Use `cancel reminder 3` with the reminder number to stop one. In reply-only iMessage mode a due check waits for the next DM.
+
+| Send in a DM | Result |
+| --- | --- |
+| `my day` | A one-time briefing with up to eight active assignments grouped by deadline, plus unanswered-question counts when available. |
+| `send me a daily briefing at 8:15am` | A fresh private briefing each morning. Use `my tasks every weekday at 9am` for workdays. |
+| `remind me about task #7 every weekday at 9am` | Checks the current assignment and title at delivery. Stops at the next check if the task is finished, reassigned, deleted or no longer readable. |
+| `check Maya's tasks every Monday at 10am` | A lead or manager can check a teammate's permitted assignments. Omit the schedule to check once. |
+| `check for new files every day at 11am` | Managers see the count and up to five new filenames in the company workspace. A one-time check covers 24 hours. External inboxes and folders are outside this check. |
+| `check public mentions of Acme Bikes every weekday at 9am` | With web search enabled, returns up to three matching links in the top results. Use a public name and omit private details. Links can repeat. |
+
+For document uploads, the dedicated Telegram harness needs `BUSINESS_ENABLED=true` and a private `BUSINESS_API_TOKEN`. The launcher forwards that token to the listener alongside the separate channel key. The listener checks manager access before downloading a file. The server checks again on upload. Only linked manager DMs can add files this way. The workspace is shared with authorized company managers.
+
+Send a [supported document or photo](business-integrations.md#reading-a-file) up to 5 MiB. Add a caption of up to 400 characters, such as “What is the total on page 3?” or “Propose tasks from this file”. Keep follow-ups and approvals in the same DM topic. Review the amount and date of an invoice before sending any suggested reminder. See [approving follow-up work](business-integrations.md#approving-follow-up-work).
+
 ## Keeping it running
 
 - Keep the Mac awake and the listener online for prompt delivery. `./Along-whatsapp/launch.sh logs listener` shows connection status. `./Along-whatsapp/launch.sh stop` stops the current stack. Use the same launch command and roster to resume. A repeated reminder catches up once after downtime, then returns to its local clock time. Telegram [retains incoming updates for up to 24 hours](https://core.telegram.org/bots/api#getting-updates).

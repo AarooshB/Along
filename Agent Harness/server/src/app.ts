@@ -12,6 +12,7 @@ import express, { type NextFunction, type Request, type Response } from "express
 import { z } from "zod";
 import { UnknownUserError, type Runtime } from "./bootstrap";
 import { canReadArtifacts, sendArtifact } from "./adapters/http/businessArtifacts";
+import { telegramUploads } from "./adapters/http/telegramUploads";
 import { MAX_ARTIFACT_BYTES } from "./business/workspace";
 import type { Actor } from "./contracts";
 import { schedulePeriodSchema } from "./contracts/schemas";
@@ -64,13 +65,14 @@ function toolHttpStatus(result: ToolExecutionResult): number {
 export function createApp(rt: Runtime) {
   const app = express();
   const dedicated = rt.config.staffChannel;
+  const channelPath = /^\/channels\/imessage\/(inbound|team|artifacts(?:\/[^/]+)?|outbox\/claim|outbox\/\d+\/result)\/?$/i;
   if (dedicated) {
     if (!["imessage", "whatsapp", "telegram"].includes(dedicated) || !rt.config.imessage.apiKey) {
       throw new Error("A staff server needs a supported STAFF_CHANNEL and CHANNEL_API_KEY.");
     }
     app.use("/api", (req, res, next) => {
       res.set("Cache-Control", "no-store");
-      if (!/^\/channels\/imessage\/(inbound|team|artifacts\/[^/]+|outbox\/claim|outbox\/\d+\/result)\/?$/i.test(req.path)) {
+      if (!channelPath.test(req.path)) {
         return void res.sendStatus(404);
       }
       next();
@@ -88,7 +90,7 @@ export function createApp(rt: Runtime) {
       // Channel routes (inbound text, artifact download) are a trusted server-to-server path: the
       // listener proves itself to this middleware with the business token header and to the route with
       // the channel key. The browser playground uses the Authorization bearer instead.
-      const usesChannelKey = !!rt.config.imessage.apiKey && /^\/channels\/imessage\/(inbound|team|artifacts\/[^/]+|outbox\/claim|outbox\/\d+\/result)\/?$/i.test(req.path);
+      const usesChannelKey = !!rt.config.imessage.apiKey && channelPath.test(req.path);
       const supplied = usesChannelKey ? req.header("x-along-business-token")
         : /^Bearer ([^\s]+)$/i.exec(req.header("authorization") ?? "")?.[1];
       if (!matchesSecret(supplied, key)) {
@@ -264,15 +266,20 @@ export function createApp(rt: Runtime) {
           return void res.status(400).json({ error: "The file name header is invalid." });
         }
         const bytes: Buffer = req.body;
+        const sessionId = req.header("x-playground-session");
         const signal = disconnectSignal(res);
         const prepared = await business.files.prepare(name, bytes, signal);
+        const suggestion = await rt.harness.fileRequests?.uploadSuggestion(actor, prepared, rt.clock());
         signal.throwIfAborted();
         const ref = rt.db.transaction(() => {
           const artifact = business.workspace.put(actor, { name, mimeType: prepared.mimeType, bytes, kind: "upload" });
           business.files.commitIndex(actor, artifact.id, prepared);
+          if (sessionId && /^web-[a-f\d]{8}$/i.test(sessionId)) {
+            rt.harness.fileRequests?.focus(actor, sessionId, artifact.id, rt.clock());
+          }
           return artifact;
         }).immediate();
-        res.status(201).json(ref);
+        res.status(201).json({ ...ref, metadata: prepared.metadata, suggestion });
       },
     );
   }
@@ -380,6 +387,16 @@ export function createApp(rt: Runtime) {
     res.status(401).json({ error: "Missing or wrong channel API key." });
     return false;
   };
+  if (dedicated === "telegram" && business) {
+    const upload = telegramUploads(rt);
+    app.head("/api/channels/imessage/artifacts", (req, res) => {
+      if (channelOnly(req, res)) return upload(req, res, disconnectSignal(res));
+    });
+    app.post("/api/channels/imessage/artifacts", (req, res, next) => {
+      if (channelOnly(req, res)) next();
+    }, express.raw({ type: "application/octet-stream", limit: MAX_ARTIFACT_BYTES, inflate: false }),
+    (req, res) => upload(req, res, disconnectSignal(res)));
+  }
   app.post("/api/channels/imessage/team", (req, res) => {
     if (!channelOnly(req, res)) return;
     if (!rt.telegramTeam || dedicated !== "telegram") return void res.sendStatus(404);

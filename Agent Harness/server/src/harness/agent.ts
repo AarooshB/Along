@@ -60,6 +60,7 @@ export interface RoutedCall {
 }
 
 export interface AgentHarnessOptions {
+  fileRequests?: import("../business/fileRequests").FileRequests;
   /** Recovery for old group sessions without trusted live channel metadata. */
   groupForSession?: (actor: HarnessActor, sessionId: string) => HarnessActor["group"] | null;
   llm: LLMClient;
@@ -146,6 +147,7 @@ const FINAL_ANSWER_NUDGE =
  *   -> feed result back -> ... -> reply guard -> natural-language reply.
  */
 export class AgentHarness {
+  readonly fileRequests: AgentHarnessOptions["fileRequests"];
   readonly llm: LLMClient;
   readonly registry: ToolRegistry;
   readonly sessions: SessionStore & Partial<ProcessedMessageStore>;
@@ -172,6 +174,7 @@ export class AgentHarness {
   private readonly onTrace?: AgentHarnessOptions["onTrace"];
 
   constructor(opts: AgentHarnessOptions) {
+    this.fileRequests = opts.fileRequests;
     this.llm = opts.llm;
     this.registry = opts.registry;
     this.sessions = opts.sessions ?? new InMemorySessionStore();
@@ -289,13 +292,15 @@ export class AgentHarness {
 
     record({ type: "user_message", content: userText });
 
-    const directAnswer = (text: string, answer: string) => {
+    const directAnswer = (text: string, answer: string, fileReview?: AgentTurnResult["fileReview"]) => {
       const result = finish(false, answer);
+      if (fileReview) result.fileReview = fileReview;
       record({ type: "final_response", content: answer, status: result.status, totalDurationMs: result.durationMs });
-      const messages: ChatMessage[] = [{ role: "user", content: text }, { role: "assistant", content: answer }];
+      // Keep excerpts, pasted notes and private review codes out of subsequent model prompts.
+      const messages: ChatMessage[] = fileReview ? [] : [{ role: "user", content: text }, { role: "assistant", content: answer }];
       if (input.saveTurn) input.saveTurn(result, messages);
       else {
-        this.sessions.append(key, messages);
+        if (messages.length) this.sessions.append(key, messages);
         if (messageId) this.sessions.putProcessed?.(key, messageId, result);
       }
       return result;
@@ -308,6 +313,11 @@ export class AgentHarness {
         const resolution = await resolveToolApproval(this.registry, command, { actor, now, sessionId, source: "direct", turnId, signal });
         if (resolution.toolResult) toolResults.push(summarizeToolResult("approval", resolution.toolResult));
         return directAnswer(`${command.action} a pending action`, resolution.reply);
+      }
+      if (this.fileRequests && !input.allowedTools && !actor.group && !sessionId.startsWith("imessage:")) {
+        const fileReview = {};
+        const answer = await this.fileRequests.handle(userText, { actor, now, sessionId, source: "direct", turnId, signal, fileReview });
+        if (answer !== undefined) return directAnswer(userText, answer, fileReview);
       }
       const permissions = this.registry.partition(actor, sessionId);
       // A group never inherits the sender's full set of private tools by default.
@@ -833,6 +843,7 @@ export class AgentHarness {
 
   resetSession(key: SessionKey): void {
     this.sessions.reset(key);
+    this.fileRequests?.reset(key);
   }
 
   private async chatWithRetry(

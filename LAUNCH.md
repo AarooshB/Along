@@ -1,22 +1,40 @@
 # Launching Along
 
-For Telegram and the updated staff checks use the launcher **from this checkout**. On the owner's Mac
-run `cd ~/Desktop/HarnessPlaygroundAlong/Along-whatsapp` first. The shortcut one folder up points to
-`Along/launch.sh` on another branch. Starting a mode replaces the currently running mode.
+Use the launcher **from the checkout with the capabilities shown below**. The shortcut one folder up
+points to `Along/launch.sh` on another branch. Starting a mode replaces the current launch.
 
 ```bash
 ./launch.sh <branch>               # manager mode: text the Photon number as the manager
 ./launch.sh <branch> staff         # staff iMessage channel (DMs + group chats)
 ./launch.sh telegram-ids           # print IDs from pending /id commands, without sending texts
 ./launch.sh multi-channel telegram      # staff Telegram bot, group topics, reminders and proactive DMs
+./launch.sh <branch> paired        # Photon staff and Telegram together
 ./launch.sh multi-channel whatsapp      # the same over WhatsApp (GREEN-API); see Agent Harness/docs/whatsapp.md
 ./launch.sh <branch> playground    # browser playground at http://localhost:5173, no Photon
 
 ./launch.sh status                 # what's running, from which folder
-./launch.sh logs agent             # also: solver, listener
+./launch.sh logs agent             # also solver, listener, telegram-agent and telegram-listener
 ./launch.sh stop
 ./launch.sh branches               # every branch and the folder it lives in
 ```
+
+## Photon and Telegram together
+
+`./launch.sh <branch> paired` uses the same Photon staff configuration and Telegram bot configuration
+as the separate modes. Photon uses `PORT` from `Agent Harness/.env` (default `3001`). Telegram uses
+loopback port `55153` by default. Set `TELEGRAM_HARNESS_PORT` in the private `.along-env/telegram.env`
+to select another port. Both share the solver on port `8001`.
+
+Photon uses the branch's staff `DB_PATH` (default `Agent Harness/server/data/harness.db`). Telegram
+uses `Agent Harness/server/data/telegram-<botID>.db`. The listeners keep their existing provider-specific
+databases under `Interaction Interface/.data/`. Each worktree has its own databases. Launch from the
+worktree that holds the pilot data you intend to use, or select that worktree's branch as `<branch>`.
+
+The launcher checks both channels before stopping the previous launch. If either channel fails to
+start, it stops the new processes. `./launch.sh status` shows the solver, each API and each listener.
+Use `./launch.sh logs listener` for Photon and `./launch.sh logs telegram-listener` for Telegram.
+`./launch.sh stop` drains both listeners before stopping the APIs and solver. Stop the Telegram
+listener before using `./launch.sh telegram-ids`.
 
 ## Telegram pilot
 
@@ -116,6 +134,7 @@ assistant once first.
   attachments. "send it here" or "send me the PDF" re-sends the latest file.
 - **Tests** never read `.env` (the harness skips it under Vitest). Run them from `Agent Harness/`:
   `npm test`, `npm run typecheck`, `npm run test:solver`, `npm run test:channels`. Run `npm test` and `npm run typecheck` in `Interaction Interface/` with Node 24.15 or newer in the 24 series.
+- `bash tests/launch-paired.sh` exercises the launcher with temporary fixtures and simulated services.
 - The top-level `server/`, `web/`, `docs/` in `HarnessPlaygroundAlong/` are an **old copy**. Don't run or edit them.
 
 ## First-time setup on a new Mac for Photon manager mode

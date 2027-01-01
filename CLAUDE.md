@@ -66,6 +66,7 @@ When you fix something on one branch and newer branches have the same code, port
 cd ~/Desktop/HarnessPlaygroundAlong
 ./launch.sh reliability-autonomy          # manager mode: text the Photon number
 ./launch.sh <branch> staff                # staff DMs + group chats
+./launch.sh <branch> paired               # Photon staff and Telegram together
 ./launch.sh <branch> playground           # browser only, http://localhost:5173
 ./launch.sh status | logs agent | stop | branches
 ```
@@ -84,6 +85,9 @@ Each project has its own guide. Follow it when you edit:
 
 ## Current state
 
+- 2027-01-01. `./launch.sh <branch> paired` runs Photon staff and Telegram together. Each keeps its
+  configured identities and database, and both use the same local scheduling solver. Use
+  `./launch.sh logs telegram-listener` for the Telegram connection. See [Launching Along](LAUNCH.md).
 - 2026-12-31. Local `main` in `Along-main` supports opt-in [private briefings and task reminders](Agent%20Harness/docs/telegram.md#private-checks-and-uploads) and [file questions and approvals](Agent%20Harness/docs/business-integrations.md#reading-a-file). Manager uploads in the playground and Telegram need business mode and a business API token. Printed English scans use local Tesseract and Poppler. A clear invoice can suggest a reminder. It requires a separate DM to schedule. No payments are made.
 - Verification used a temporary playground in Chrome, PDF and image fixtures, the local model and simulated messaging transports. Live services remain in `Along-whatsapp` with their existing databases. No push or live cutover was performed.
 - 2026-12-31. Local `main` includes `multi-channel` through `1fe92c2`. Fixes cover Telegram profiles and replies, busy message retries, reminder times, bookings, swap requests, task visibility and deadlines. Exact business questions can use saved profile facts directly. Numbered message search and large staff histories are faster.

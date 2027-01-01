@@ -114,6 +114,10 @@ export class InteractionEngine {
       text = "I couldn't read that message. Could you send the text again?";
     } else if (this.replyMode.mode === "harness" || managerMode) {
       let reply: string | HarnessReply | null;
+      let stopFeedback: (() => void) | undefined;
+      try {
+        stopFeedback = incoming.onProcessing?.(AbortSignal.any([signal, this.stopRetries.signal]));
+      } catch { /* Optional feedback must never prevent a turn. */ }
       try {
         reply = await this.relay(this.replyMode.harness, incoming, signal);
       } catch (error) {
@@ -127,6 +131,8 @@ export class InteractionEngine {
         if (managerMode && !this.store.hasAcceptedReply(message)) return;
         if (message.chatType === "group") return;
         reply = managerMode ? MANAGER_FAILURE_REPLY : HARNESS_FAILURE_REPLY;
+      } finally {
+        try { stopFeedback?.(); } catch { /* Preserve the harness result. */ }
       }
       if (reply === null) {
         this.store.finishSilent(message);

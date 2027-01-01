@@ -28,12 +28,14 @@ export class TelegramError extends Error {
 export interface TelegramTransport {
   connect(signal: AbortSignal): Promise<TelegramAccount>;
   updates(offset: number | undefined, signal: AbortSignal, catchingUp?: boolean): Promise<TelegramUpdate[]>;
+  typing?(target: TelegramTarget, signal: AbortSignal): Promise<void>;
   downloadFile?(fileId: string, signal: AbortSignal): Promise<Buffer>;
   send(target: TelegramTarget, content: string | OutboundFile, signal: AbortSignal, permitted?: () => boolean): Promise<TelegramSent>;
 }
 
 const asRecord = (v: unknown): Record<string, unknown> => v && typeof v === "object" ? v as Record<string, unknown> : {};
 const username = (v: unknown): v is string => typeof v === "string" && /^\w{1,64}$/.test(v);
+const addressOf = (target: TelegramTarget) => ({ chat_id: target.chatId, ...(target.topicId ? { message_thread_id: target.topicId } : {}) });
 
 /** Fixed-origin Bot API client. No web server, webhook, paid broadcasting or model-supplied URL. */
 export class TelegramApi implements TelegramTransport {
@@ -41,6 +43,7 @@ export class TelegramApi implements TelegramTransport {
   private readonly request: typeof fetch;
   private readonly nextChat = new Map<string, number>();
   private nextBot = 0;
+  private nextTyping = 0;
   constructor(token: string, request: typeof fetch = fetch) {
     this.#token = token;
     this.request = request;
@@ -146,8 +149,24 @@ export class TelegramApi implements TelegramTransport {
     }
   }
 
+  /** Skip feedback during a cooldown. Never queue it behind messages or reserve a send slot. */
+  async typing(target: TelegramTarget, signal: AbortSignal): Promise<void> {
+    const now = Date.now();
+    if (signal.aborted || now < Math.max(this.nextTyping, this.nextBot, this.nextChat.get(target.chatId) ?? 0)) return;
+    this.nextTyping = now + 100;
+    try {
+      const { result } = await this.post("sendChatAction", { ...addressOf(target), action: "typing" }, signal, 2000);
+      if (result !== true) throw new TelegramError(0);
+    } catch (error) {
+      if (error instanceof TelegramError && error.code === 429) {
+        this.nextTyping = Math.max(this.nextTyping, Date.now() + (error.retryAfterMs || 3000));
+      }
+      throw error;
+    }
+  }
+
   async send(target: TelegramTarget, content: string | OutboundFile, signal: AbortSignal, permitted?: () => boolean): Promise<TelegramSent> {
-    const address = { chat_id: target.chatId, ...(target.topicId ? { message_thread_id: target.topicId } : {}) };
+    const address = addressOf(target);
     let payload: object, method: string;
     if (typeof content === "string") {
       if (!content.trim() || content.length > 4096) throw new TelegramError(400);

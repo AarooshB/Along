@@ -35,6 +35,8 @@ export interface IncomingMessage {
   readFile?(signal: AbortSignal): Promise<InboundFile | { error: string }>;
   /** Recheck after queueing. A revoked audience permanently invalidates this turn. */
   isCurrent?(): boolean;
+  /** Transient provider feedback while the harness computes a reply. Returns its cleanup function. */
+  onProcessing?(signal: AbortSignal): () => void;
   /** The provider can replay the same durable inbound receipt after a busy harness response. */
   readonly retryPending?: boolean;
   /** The provider returned an unreadable-message marker in place of the person's text. */

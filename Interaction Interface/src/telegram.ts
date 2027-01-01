@@ -172,6 +172,7 @@ export class TelegramMessagingProvider implements MessagingProvider {
   private guestHistory = new Map<string, ChatTurn[]>();
   private guestQueue = Promise.resolve();
   private waiting = 0;
+  private readonly activeTyping = new Map<string, AbortController>();
 
   // Guests never enter staff routing, subscriptions, memory or the business tool registry.
   private guestReply(raw: unknown, bot: TelegramAccount, signal: AbortSignal) {
@@ -231,6 +232,9 @@ export class TelegramMessagingProvider implements MessagingProvider {
       if (contacts.has(id)) continue;
       contacts.set(id, account);
       this.dynamic.add(id);
+    }
+    for (const [id, action] of this.activeTyping) {
+      if (contacts.get(id) !== this.options.contacts.get(id)) action.abort();
     }
     this.options.contacts = contacts;
     return result.reply;
@@ -335,6 +339,8 @@ export class TelegramMessagingProvider implements MessagingProvider {
     let caughtUp = false, started = false;
     const available = () => caughtUp && !signal.aborted;
     const pending = this.store.unfinished();
+    // Only newly received staff DMs may show feedback. A recovered turn never acquires a fresh opt-in.
+    const live = new WeakMap<TelegramInbound, () => boolean>();
     let stopOutbox: (() => Promise<void>) | undefined;
     try {
       while (!signal.aborted) {
@@ -363,8 +369,12 @@ export class TelegramMessagingProvider implements MessagingProvider {
             }
             const item = this.store.inCurrentRoom(readTelegramMessage(update.message, bot, this.options));
             const change = membership(update.my_chat_member, bot, this.options);
-            if (this.store.accept(bot.id, update.update_id, item, change) && item) pending.push(item);
-            else if (fresh && !item && this.options.guest) this.guestReply(update.message, bot, signal);
+            if (this.store.accept(bot.id, update.update_id, item, change) && item) {
+              pending.push(item);
+              const permitted = this.typingConsent(item, bot, available);
+              if (permitted) live.set(item, permitted);
+            } else if (fresh && !item && this.options.guest) this.guestReply(update.message, bot, signal);
+            if (fresh && change.blocked) this.activeTyping.get(change.blocked.userId)?.abort();
           }
           retryMs = 1000;
           caughtUp = updates.length < TELEGRAM_BATCH_SIZE;
@@ -372,7 +382,7 @@ export class TelegramMessagingProvider implements MessagingProvider {
           if (signal.aborted) return;
           if (pending.length) {
             const ready = this.store.readyUsers(this.options.contacts);
-            for (const item of pending) this.deliver(item, bot, signal, ready);
+            for (const item of pending) this.deliver(item, bot, signal, ready, live.get(item));
             pending.length = 0;
           }
           if (!started) {
@@ -407,11 +417,58 @@ export class TelegramMessagingProvider implements MessagingProvider {
         }
       }
     } finally {
+      caughtUp = false;
+      for (const action of this.activeTyping.values()) action.abort();
       await stopOutbox?.();
     }
   }
 
-  private deliver(item: TelegramInbound, bot: TelegramAccount, signal: AbortSignal, ready: readonly string[]) {
+  private typingConsent(item: TelegramInbound, bot: TelegramAccount, available: () => boolean) {
+    const { message, userId, account, attachment } = item;
+    if (message.chatType !== "dm" || !this.api.typing) return;
+    if (message.text === "/stop") this.activeTyping.get(userId)?.abort();
+    if (message.text.startsWith("/") || (attachment && "error" in attachment) ||
+        Date.parse(message.timestamp) < (bot.connectedAt ?? 0) - 1000) return;
+    // Capture before queueing. A /stop followed by /start is a different subscription.
+    try {
+      const version = this.store.subscription(userId, account);
+      if (version !== undefined) return () => available() && this.store.subscription(userId, account) === version;
+    } catch { /* Missing consent suppresses the indicator, never the reply. */ }
+  }
+
+  private showTyping(target: TelegramTarget, permitted: () => boolean, listener: AbortSignal, turn: AbortSignal) {
+    const control = new AbortController();
+    const signal = AbortSignal.any([listener, turn, control.signal]);
+    // Telegram clears typing after at most five seconds. Refresh serially for about a minute at most.
+    let remaining = 15;
+    let timer: NodeJS.Timeout;
+    const refresh = async () => {
+      try {
+        if (signal.aborted || !permitted()) return control.abort();
+        // The engine serializes by topic, while Telegram's chat limits span all topics.
+        const active = this.activeTyping.get(target.chatId);
+        if (!active || active === control) {
+          this.activeTyping.set(target.chatId, control);
+          await this.api.typing!(target, signal);
+        }
+        if (!signal.aborted && --remaining > 0) timer = setTimeout(refresh, 4000);
+        else control.abort();
+      } catch {
+        // Feedback is optional. A rejected hint must not retry, revoke access, or affect delivery.
+        control.abort();
+      }
+    };
+    if (!signal.aborted) {
+      timer = setTimeout(refresh, 1300);
+      signal.addEventListener("abort", () => {
+        clearTimeout(timer);
+        if (this.activeTyping.get(target.chatId) === control) this.activeTyping.delete(target.chatId);
+      }, { once: true });
+    }
+    return () => control.abort();
+  }
+
+  private deliver(item: TelegramInbound, bot: TelegramAccount, signal: AbortSignal, ready: readonly string[], live?: () => boolean) {
     const { message, account, userId, chatId, topicId, attachment } = item;
     const group = message.chatType === "group";
     const inRoom = () => this.options.groupIds.has(chatId) && this.store.receipts.groupLine(message.conversationId) === bot.id;
@@ -430,6 +487,7 @@ export class TelegramMessagingProvider implements MessagingProvider {
     this.handler!({
       message: { ...message, telegramReady: ready },
       isCurrent,
+      onProcessing: live && ((turn) => this.showTyping(target, () => live() && isCurrent(), signal, turn)),
       retryPending: true,
       canSend: () => !signal.aborted,
       done: () => { if (!signal.aborted) this.store.finished(message); },
